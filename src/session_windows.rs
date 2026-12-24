@@ -2226,6 +2226,89 @@ mod launcher_tests {
     }
 
     #[test]
+    fn a_single_click_on_a_switcher_row_opens_or_switches_to_its_connection() {
+        use crate::connection_profiles::{ConnectionKind, Profile};
+        let mut harness = Harness::new();
+        // The first is too long for its row: cut short, tagged, and whole on hover.
+        let names = [
+            "Quarry ledger, the reporting replica of the second region",
+            "Scratch",
+        ];
+        let ids = names.map(|name| {
+            let mut profile = Profile::draft(
+                name.into(),
+                ConnectionKind::SQLite {
+                    path: ":memory:".into(),
+                },
+            );
+            profile.environment = "Production".into();
+            harness
+                .manager
+                .root
+                .saved_connections_mut()
+                .add_profile(profile)
+                .unwrap()
+        });
+        // Every row with this name, from the top: an open connection is listed
+        // above the saved ones.
+        fn rows(output: &egui::FullOutput, value: &str) -> Vec<egui::Pos2> {
+            fn collect(shape: &egui::Shape, value: &str, found: &mut Vec<egui::Pos2>) {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.text() == value => {
+                        found.push(text.visual_bounding_rect().center());
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        shapes.iter().for_each(|shape| collect(shape, value, found));
+                    }
+                    _ => {}
+                }
+            }
+            let mut found = Vec::new();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, value, &mut found);
+            }
+            found.sort_by(|a, b| a.y.total_cmp(&b.y));
+            found
+        }
+        let showing = |harness: &Harness| {
+            let showing = harness.manager.showing();
+            harness
+                .manager
+                .windows
+                .iter()
+                .find(|window| Some(window.id) == showing)
+                .and_then(|window| window.profile_id())
+        };
+        // With nothing open, one click on a saved row opens it.
+        for (opened, name) in names.into_iter().enumerate() {
+            harness.manager.open_switcher();
+            harness.frame(vec![]);
+            let output = harness.frame(vec![]);
+            let saved = *rows(&output, name).last().expect("the saved row");
+            harness.click(saved);
+            assert!(harness.manager.switcher.is_none(), "{name}");
+            harness.settle();
+            assert_eq!(harness.manager.windows.len(), opened + 1, "{name}");
+            assert_eq!(showing(&harness), Some(ids[opened]), "{name}");
+        }
+        // One click on an open connection's row switches to it and opens nothing.
+        harness.manager.open_switcher();
+        harness.frame(vec![]);
+        let output = harness.frame(vec![]);
+        // Past the strip, whose tile carries the name too.
+        let listed: Vec<_> = rows(&output, names[0])
+            .into_iter()
+            .filter(|row| row.x > 100.0)
+            .collect();
+        assert_eq!(listed.len(), 2, "open, then saved");
+        harness.click(listed[0]);
+        assert!(harness.manager.switcher.is_none());
+        harness.settle();
+        assert_eq!(harness.manager.windows.len(), 2);
+        assert_eq!(showing(&harness), Some(ids[0]));
+    }
+
+    #[test]
     fn edit_request_opens_the_manager_and_a_plain_request_the_switcher() {
         let directory = tempfile::tempdir().unwrap();
         let mut harness = Harness::new();

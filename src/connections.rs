@@ -4975,6 +4975,314 @@ mod tests {
         }
     }
 
+    /// Save a connection from its own form, as a user does: `action` opens the form
+    /// and `edit` fills it in.
+    fn save_from_the_form(
+        app: &mut Rustable,
+        action: Action,
+        name: &str,
+        edit: impl FnOnce(&mut Profile),
+    ) -> ProfileId {
+        app.connection_action(action).unwrap();
+        let draft = app.connection_manager.draft.as_mut().unwrap();
+        draft.name = name.into();
+        edit(draft);
+        app.connection_action(Action::Save(false)).unwrap();
+        settle_credentials(app);
+        app.connection_manager.draft.as_ref().unwrap().id
+    }
+    /// The manager as it starts: the saved connections listed, none selected and no
+    /// form open, reading passwords from `backend`.
+    fn start_the_manager(
+        app: &mut Rustable,
+        backend: std::sync::Arc<dyn crate::credential_store::Backend>,
+    ) {
+        settle_credentials(app);
+        app.connection_manager = Manager {
+            credentials: Some(CredentialWorker::with_backend(backend)),
+            ..Default::default()
+        };
+        app.connections = true;
+    }
+    /// A double-click as egui gets one from the pointer: press, release, press and
+    /// release at one position, a frame apart, well inside its double-click time.
+    fn manager_double_click(ctx: &egui::Context, app: &mut Rustable, pos: egui::Pos2) {
+        for _ in 0..2 {
+            manager_click(ctx, app, pos, egui::PointerButton::Primary);
+        }
+    }
+    fn opened(app: &Rustable) -> Vec<ProfileId> {
+        app.window_requests
+            .iter()
+            .map(|request| request.identity.as_ref().unwrap().id)
+            .collect()
+    }
+    const DOUBLE_CLICK_TARGET: &str = "Quarry ledger, the reporting replica of the second region";
+    fn memory_sqlite(draft: &mut Profile) {
+        draft.connection = ConnectionKind::SQLite {
+            path: PathBuf::from(":memory:"),
+        };
+    }
+
+    #[test]
+    fn double_click_opens_a_saved_connection_whatever_untouched_form_is_up() {
+        use crate::connector_catalog::Connector;
+        // No form at all, then every connector's form twice: showing a saved
+        // connection that a click selected, and showing a new one nobody typed in.
+        let mut states = vec![None];
+        for connector in Connector::ALL {
+            states.extend([Some((connector, true)), Some((connector, false))]);
+        }
+        let mut saved_kinds = 0;
+        for state in states {
+            let ctx = egui::Context::default();
+            let mut app = app();
+            let backend = std::sync::Arc::new(crate::credential_store::MemoryBackend::default());
+            app.connection_manager.credentials =
+                Some(CredentialWorker::with_backend(backend.clone()));
+            let target = save_from_the_form(
+                &mut app,
+                Action::New(false),
+                DOUBLE_CLICK_TARGET,
+                memory_sqlite,
+            );
+            let other = match state {
+                Some((connector, true)) => {
+                    app.connection_action(connector_action(connector).unwrap())
+                        .unwrap();
+                    let draft = app.connection_manager.draft.as_mut().unwrap();
+                    draft.name = "Other".into();
+                    // A form that cannot be saved as it opens has no saved
+                    // connection to stand for.
+                    if app.connection_action(Action::Save(false)).is_err() {
+                        continue;
+                    }
+                    saved_kinds += 1;
+                    settle_credentials(&mut app);
+                    Some(app.prefs.saved_connections.profiles.last().unwrap().id)
+                }
+                _ => None,
+            };
+            start_the_manager(&mut app, backend);
+            manager_frame(&ctx, &mut app, vec![]);
+            let output = manager_frame(&ctx, &mut app, vec![]);
+            match state {
+                None => assert!(app.connection_manager.draft.is_none()),
+                Some((_, true)) => {
+                    let row = painted_text(&output, "Other").unwrap();
+                    manager_click(&ctx, &mut app, row, egui::PointerButton::Primary);
+                }
+                Some((connector, false)) => app
+                    .connection_action(connector_action(connector).unwrap())
+                    .unwrap(),
+            }
+            // The form is drawn, and a saved password read, before the double-click.
+            for _ in 0..3 {
+                manager_frame(&ctx, &mut app, vec![]);
+                settle_credentials(&mut app);
+            }
+            let shown = app.connection_manager.draft.as_ref().map(|draft| draft.id);
+            assert_eq!(shown, state.map(|_| other.unwrap_or(ProfileId(0))));
+            assert!(opened(&app).is_empty(), "{state:?}");
+            let output = manager_frame(&ctx, &mut app, vec![]);
+            let row = painted_text(&output, DOUBLE_CLICK_TARGET).unwrap();
+            manager_double_click(&ctx, &mut app, row);
+            assert_eq!(
+                opened(&app),
+                [target],
+                "{state:?}: {:?}",
+                app.connection_manager.error
+            );
+        }
+        // Some forms open too bare to save: the rest stood for saved connections.
+        assert!(saved_kinds >= 10, "{saved_kinds}");
+    }
+
+    #[test]
+    fn double_click_with_an_unsaved_edit_in_the_form_opens_nothing_and_loses_nothing() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let backend = std::sync::Arc::new(crate::credential_store::MemoryBackend::default());
+        app.connection_manager.credentials = Some(CredentialWorker::with_backend(backend.clone()));
+        let target = save_from_the_form(
+            &mut app,
+            Action::New(false),
+            DOUBLE_CLICK_TARGET,
+            memory_sqlite,
+        );
+        let edited = save_from_the_form(&mut app, Action::New(false), "Edited", memory_sqlite);
+        start_the_manager(&mut app, backend);
+        manager_frame(&ctx, &mut app, vec![]);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        let row = painted_text(&output, "Edited").unwrap();
+        manager_click(&ctx, &mut app, row, egui::PointerButton::Primary);
+        manager_frame(&ctx, &mut app, vec![]);
+        app.connection_manager.draft.as_mut().unwrap().name = "Edited, not saved".into();
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        let row = painted_text(&output, DOUBLE_CLICK_TARGET).unwrap();
+        manager_double_click(&ctx, &mut app, row);
+        // The notice names what to do, and the form still holds the edit.
+        let notice = "Save or discard the connection form before switching.";
+        assert!(opened(&app).is_empty());
+        assert_eq!(app.connection_manager.error.as_deref(), Some(notice));
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(painted_text(&output, notice).is_some());
+        let draft = app.connection_manager.draft.as_ref().unwrap();
+        assert_eq!(
+            (draft.id, draft.name.as_str()),
+            (edited, "Edited, not saved")
+        );
+        assert_eq!(
+            app.prefs.saved_connections.profile(edited).unwrap().name,
+            "Edited"
+        );
+        // Discard gives the form up, and the same double-click then opens.
+        let discard = painted_text(&output, "Discard").unwrap();
+        manager_click(&ctx, &mut app, discard, egui::PointerButton::Primary);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        let row = painted_text(&output, DOUBLE_CLICK_TARGET).unwrap();
+        manager_double_click(&ctx, &mut app, row);
+        assert_eq!(opened(&app), [target]);
+    }
+
+    #[test]
+    fn enter_opens_the_selected_connection_from_the_search_field_and_not_from_its_row() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let backend = std::sync::Arc::new(crate::credential_store::MemoryBackend::default());
+        app.connection_manager.credentials = Some(CredentialWorker::with_backend(backend.clone()));
+        let target = save_from_the_form(
+            &mut app,
+            Action::New(false),
+            DOUBLE_CLICK_TARGET,
+            memory_sqlite,
+        );
+        start_the_manager(&mut app, backend);
+        manager_frame(&ctx, &mut app, vec![]);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        let row = painted_text(&output, DOUBLE_CLICK_TARGET).unwrap();
+        let enter = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        // A click selects the row and gives it the keyboard: Enter there selects
+        // it again and opens nothing.
+        manager_click(&ctx, &mut app, row, egui::PointerButton::Primary);
+        manager_frame(&ctx, &mut app, vec![]);
+        assert!(!ctx.memory(|memory| memory.has_focus(egui::Id::new("connection-search"))));
+        for _ in 0..2 {
+            manager_frame(&ctx, &mut app, enter());
+            manager_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(opened(&app).is_empty());
+        assert_eq!(
+            app.connection_manager.draft.as_ref().map(|draft| draft.id),
+            Some(target)
+        );
+        // With the search field focused, Enter opens the selected connection.
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("connection-search")));
+        manager_frame(&ctx, &mut app, vec![]);
+        manager_frame(&ctx, &mut app, enter());
+        assert_eq!(opened(&app), [target]);
+    }
+
+    #[test]
+    fn double_click_opens_a_row_with_hover_text_up_once_the_pointer_has_arrived() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Pointer {
+            /// Resting on the row, whose own hover text is up.
+            OnTheRow,
+            /// Come from the row above, whose hover text lies over this row, a
+            /// frame before the first press: a pointer moved by hand.
+            Arrived,
+            /// The same, with the first press in the frame the pointer lands in:
+            /// input injected without a pause.
+            Landing,
+        }
+        let size = [1400.0, 900.0];
+        for pointer in [Pointer::OnTheRow, Pointer::Arrived, Pointer::Landing] {
+            let ctx = egui::Context::default();
+            let mut app = app();
+            let backend = std::sync::Arc::new(crate::credential_store::MemoryBackend::default());
+            app.connection_manager.credentials =
+                Some(CredentialWorker::with_backend(backend.clone()));
+            save_from_the_form(&mut app, Action::New(false), "Above", memory_sqlite);
+            let target = save_from_the_form(
+                &mut app,
+                Action::New(false),
+                DOUBLE_CLICK_TARGET,
+                memory_sqlite,
+            );
+            start_the_manager(&mut app, backend);
+            sized_frame(&ctx, &mut app, size, 0.0, 0.0, vec![]);
+            let output = sized_frame(&ctx, &mut app, size, 0.0, 0.0, vec![]);
+            let (above, row) = (
+                painted_text(&output, "Above").unwrap(),
+                painted_text(&output, DOUBLE_CLICK_TARGET).unwrap(),
+            );
+            let own = pointer == Pointer::OnTheRow;
+            let output =
+                hover_until_tooltip(&ctx, &mut app, size, if own { row } else { above }, 1.0);
+            // Where the hover text is: the last painting of its words, after the rows.
+            fn find(shape: &egui::Shape, value: &str) -> Option<egui::Rect> {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.text() == value => {
+                        Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        shapes.iter().rev().find_map(|shape| find(shape, value))
+                    }
+                    _ => None,
+                }
+            }
+            let hover = if own {
+                format!("{DOUBLE_CLICK_TARGET}\n:memory:")
+            } else {
+                ":memory:".to_owned()
+            };
+            let painted: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| find(&clipped.shape, &hover))
+                .collect();
+            assert_eq!(
+                painted.len(),
+                if own { 1 } else { 3 },
+                "the hover text is up"
+            );
+            let pos = if own {
+                row
+            } else {
+                // A point of the row that the neighbour's hover text lies over.
+                let tooltip = *painted.last().unwrap();
+                assert!(tooltip.y_range().contains(row.y), "{tooltip:?} {row:?}");
+                egui::pos2(tooltip.center().x, row.y)
+            };
+            if pointer == Pointer::Arrived {
+                manager_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos)]);
+            }
+            manager_double_click(&ctx, &mut app, pos);
+            if pointer == Pointer::Landing {
+                // egui gives that first press to the hover text still lying there, so
+                // the row gets one click of the two, and one click selects. The
+                // double-click rule counts clicks on one target: see Native pointer
+                // conventions in docs/UI-STYLE-GUIDE.md.
+                assert!(opened(&app).is_empty());
+                assert_eq!(
+                    app.connection_manager.draft.as_ref().map(|draft| draft.id),
+                    Some(target)
+                );
+            } else {
+                assert_eq!(opened(&app), [target], "{pointer:?}");
+            }
+        }
+    }
+
     #[test]
     fn first_launch_offers_engines_without_an_empty_connection_list() {
         let ctx = egui::Context::default();
