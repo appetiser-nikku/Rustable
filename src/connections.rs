@@ -3484,17 +3484,20 @@ fn connection_row(
     let width = (right - left - 8.0).max(1.0);
     let foreground = connection_title_color(ui, selected);
     // The tag is the list's only mark of a production connection, so it is always
-    // drawn and the name is cut short, with an ellipsis, to leave it room.
+    // drawn and the name is cut short, with an ellipsis, to leave it room. A
+    // connection with no environment has no tag, and its name has the whole line.
+    let tagged = !profile.environment.trim().is_empty();
     let tag = ui.painter().layout_no_wrap(
         profile.environment.to_lowercase(),
         egui::FontId::proportional(10.0),
         foreground,
     );
+    let tag_room = if tagged { tag.size().x + 10.0 } else { 0.0 };
     let mut title = egui::text::LayoutJob::simple(
         profile.name.clone(),
         egui::FontId::new(14.0, egui::TextStyle::Button.resolve(ui.style()).family),
         foreground,
-        (width - tag.size().x - 10.0).max(1.0),
+        (width - tag_room).max(1.0),
     );
     title.wrap.max_rows = 1;
     title.wrap.break_anywhere = true;
@@ -3515,9 +3518,11 @@ fn connection_row(
         egui::pos2(tag_x, title_top + 1.0),
         tag.size() + egui::vec2(8.0, 4.0),
     );
-    let tint = Color32::from_rgb(profile.color[0], profile.color[1], profile.color[2]);
-    painter.rect_filled(tag_rect, 4.0, tint.gamma_multiply(0.3));
-    painter.galley(tag_rect.min + egui::vec2(4.0, 2.0), tag, foreground);
+    if tagged {
+        let tint = Color32::from_rgb(profile.color[0], profile.color[1], profile.color[2]);
+        painter.rect_filled(tag_rect, 4.0, tint.gamma_multiply(0.3));
+        painter.galley(tag_rect.min + egui::vec2(4.0, 2.0), tag, foreground);
+    }
     // A name too long for the row is given whole on hover, above the address.
     let hover = if title.elided {
         format!("{}\n{endpoint}", profile.name)
@@ -8118,6 +8123,69 @@ mod tests {
                 assert!(painted_text(&output, "Short\n/fixtures/Short.sqlite").is_none());
                 time += 20.0;
             }
+        }
+    }
+
+    #[test]
+    fn a_connection_with_no_environment_has_no_tag_and_its_name_has_the_line() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let names = [
+            "Bare",
+            "A bare connection whose name is far too long for one line of the list",
+        ];
+        for name in names {
+            let mut profile = Profile::draft(
+                name.into(),
+                ConnectionKind::SQLite {
+                    path: PathBuf::from(format!("/fixtures/{name}.sqlite")),
+                },
+            );
+            profile.environment = "  ".into();
+            app.prefs.saved_connections.add_profile(profile).unwrap();
+        }
+        app.connections = true;
+        // Painted text with its galley, and the small filled boxes a tag is drawn on.
+        type Texts = Vec<(egui::Rect, std::sync::Arc<egui::Galley>)>;
+        fn collect(shape: &egui::Shape, texts: &mut Texts, chips: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(text) => texts.push((
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                    text.galley.clone(),
+                )),
+                egui::Shape::Rect(rect) if rect.fill.a() > 0 && rect.rect.height() < 20.0 => {
+                    chips.push(rect.rect)
+                }
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|shape| collect(shape, texts, chips))
+                }
+                _ => {}
+            }
+        }
+        for _ in 0..3 {
+            sized_frame(&ctx, &mut app, [1400.0, 900.0], 0.0, 0.0, vec![]);
+        }
+        let output = sized_frame(&ctx, &mut app, [1400.0, 900.0], 0.0, 0.0, vec![]);
+        let (mut texts, mut chips) = (Vec::new(), Vec::new());
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut texts, &mut chips);
+        }
+        let find = |value: &str| {
+            texts
+                .iter()
+                .find(|(_, galley)| galley.text() == value)
+                .unwrap_or_else(|| panic!("{value} is painted"))
+                .clone()
+        };
+        for name in names {
+            let (title, galley) = find(name);
+            let chip = chips.iter().find(|chip| {
+                title.y_range().contains(chip.center().y) && chip.left() > title.left()
+            });
+            assert_eq!(chip, None, "{name} has an empty tag");
+            // The name is cut where the address is, not short of a tag that is not there.
+            let (_, address) = find(&format!("/fixtures/{name}.sqlite"));
+            assert_eq!(galley.job.wrap.max_width, address.job.wrap.max_width);
         }
     }
 
