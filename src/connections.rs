@@ -269,7 +269,16 @@ struct CredentialPending {
     purpose: CredentialPurpose,
     generation: u64,
     kind: CredentialKind,
+    /// When the store was asked, and whether its silence has been reported.
+    asked: Instant,
+    late: bool,
 }
+/// How long the secure store may take to hand over a saved password before the
+/// form says that it is waiting.
+const STORE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+/// The read stays wanted after this is said: a store that asks to be unlocked
+/// answers once the user has done so.
+const STORE_SILENT: &str = "The secure credential store has not answered yet. Unlock it if it asks, or enter the password for this session.";
 #[derive(Clone, Debug, PartialEq)]
 enum FieldStatus {
     Running,
@@ -364,6 +373,8 @@ impl Manager {
             purpose,
             generation: self.generation,
             kind,
+            asked: Instant::now(),
+            late: false,
         });
     }
     fn loading_password(&self) -> bool {
@@ -1200,6 +1211,9 @@ impl Rustable {
                     {
                         continue;
                     }
+                    if manager.error.as_deref() == Some(STORE_SILENT) {
+                        manager.error = None;
+                    }
                     match response.result {
                         Ok(Some(password)) => match pending.purpose {
                             CredentialPurpose::Database => {
@@ -1281,6 +1295,27 @@ impl Rustable {
                     }
                 }
             }
+        }
+        // A store that never answers reports no error of its own, and the form
+        // would wait on it without a word: say so once for the password it is
+        // still reading.
+        let manager = &mut self.connection_manager;
+        let (generation, password, sentinel) = (
+            manager.generation,
+            manager.password_revision,
+            manager.sentinel_password_revision,
+        );
+        if let Some(read) = manager.credential_pending.iter_mut().find(|pending| {
+            !pending.late
+                && pending.generation == generation
+                && matches!(pending.kind, CredentialKind::Read(revision) if revision == match pending.purpose {
+                    CredentialPurpose::Database => password,
+                    CredentialPurpose::RedisSentinel => sentinel,
+                })
+                && pending.asked.elapsed() >= STORE_PATIENCE
+        }) {
+            read.late = true;
+            manager.error = Some(STORE_SILENT.into());
         }
         if profiles_changed {
             self.profiles_changed();
@@ -5427,6 +5462,79 @@ mod tests {
     }
 
     #[test]
+    fn a_store_that_does_not_answer_is_said_so_and_its_late_answer_is_still_taken() {
+        let ctx = egui::Context::default();
+        let (mut app, store, target, row) = slow_store_manager(&ctx);
+        store.answer(false);
+        manager_double_click(&ctx, &mut app, row);
+        for _ in 0..3 {
+            manager_frame(&ctx, &mut app, vec![]);
+        }
+        // Within the store's time nothing is wrong: the form is reading.
+        assert_eq!(app.connection_manager.error, None);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(painted_text(&output, "Reading saved password…").is_some());
+        // Past it, the form says what it is waiting for. The clock is the read's own.
+        for pending in &mut app.connection_manager.credential_pending {
+            pending.asked = pending.asked.checked_sub(STORE_PATIENCE).unwrap();
+        }
+        manager_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.connection_manager.error.as_deref(), Some(STORE_SILENT));
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(painted_text(&output, STORE_SILENT).is_some());
+        assert!(opened(&app).is_empty() && app.connection_manager.loading_password());
+        // A store that was only slow, or waited to be unlocked, still gives its
+        // answer: the notice goes with the wait, and the double-click is kept.
+        store.answer(true);
+        for _ in 0..5 {
+            settle_credentials(&mut app);
+            manager_frame(&ctx, &mut app, vec![]);
+        }
+        assert_eq!(app.connection_manager.error, None);
+        assert_eq!(opened(&app), [target]);
+        let crate::session_windows::WindowConnection::Mysql(config) =
+            &app.window_requests[0].connection
+        else {
+            panic!()
+        };
+        assert_eq!(config.password, "quarry-secret");
+
+        // The notice is given once: dismissed, it does not come back for that read.
+        let (mut app, store, target, row) = slow_store_manager(&ctx);
+        store.answer(false);
+        manager_click(&ctx, &mut app, row, egui::PointerButton::Primary);
+        for pending in &mut app.connection_manager.credential_pending {
+            pending.asked = pending.asked.checked_sub(STORE_PATIENCE).unwrap();
+        }
+        manager_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.connection_manager.error.as_deref(), Some(STORE_SILENT));
+        app.connection_manager.error = None;
+        for _ in 0..3 {
+            manager_frame(&ctx, &mut app, vec![]);
+        }
+        assert_eq!(app.connection_manager.error, None);
+        store.answer(true);
+        settle_credentials(&mut app);
+        assert_eq!(app.connection_manager.password, "quarry-secret");
+        assert!(opened(&app).is_empty(), "one click only selects");
+
+        // From the strip or the switcher, which wait for the password themselves,
+        // the same silence ends the wait with the notice.
+        start_the_manager(&mut app, store.clone());
+        store.answer(false);
+        app.select_saved_connection(target).unwrap();
+        assert_eq!(app.open_selected_connection(target), Ok(false));
+        for pending in &mut app.connection_manager.credential_pending {
+            pending.asked = pending.asked.checked_sub(STORE_PATIENCE).unwrap();
+        }
+        assert_eq!(
+            app.open_selected_connection(target),
+            Err(STORE_SILENT.to_owned())
+        );
+        store.answer(true);
+    }
+
+    #[test]
     fn enter_opens_the_selected_connection_from_the_search_field_and_not_from_its_row() {
         let ctx = egui::Context::default();
         let mut app = app();
@@ -5689,6 +5797,8 @@ mod tests {
                 purpose: CredentialPurpose::Database,
                 generation: app.connection_manager.generation,
                 kind: CredentialKind::Read(app.connection_manager.password_revision),
+                asked: Instant::now(),
+                late: false,
             });
         enter(&mut app);
         assert!(
