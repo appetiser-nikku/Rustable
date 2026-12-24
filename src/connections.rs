@@ -93,6 +93,32 @@ fn list_icon_button(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Respons
     response.on_hover_text(label)
 }
 
+/// An icon-only button in a row of text buttons, drawn as they are: their frame
+/// and fill on a square of their height, the icon at its centre. Named in its
+/// hover text and to assistive technology.
+fn framed_icon_button(ui: &mut egui::Ui, icon: &str, label: &str, side: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    let visuals = ui.style().interact(&response);
+    ui.painter().rect(
+        rect.expand(visuals.expansion),
+        visuals.corner_radius,
+        visuals.weak_bg_fill,
+        visuals.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    crate::icons::paint(
+        ui.painter(),
+        rect.center(),
+        icon,
+        16.0,
+        visuals.text_color(),
+    );
+    response.on_hover_text(label)
+}
+
 /// Why an import or export entry is switched off while another one is under way.
 #[cfg(not(target_arch = "wasm32"))]
 const TRANSFER_BUSY: &str = "Finish the open file dialog first.";
@@ -1703,8 +1729,9 @@ impl Rustable {
                     let tiles_height = rows as f32 * Connector::TILE_SIZE.y + (rows - 1) as f32 * gap;
                     let all_types = format!("All {} connection types…", Connector::ALL.len());
                     let button_width = |ui: &egui::Ui, label: &str| ui.painter().layout_no_wrap(label.to_owned(), egui::TextStyle::Button.resolve(ui.style()), Color32::PLACEHOLDER).size().x + 2.0 * ui.spacing().button_padding.x;
-                    // The Settings button ends the row, and is as tall as the row.
-                    let buttons = egui::vec2(button_width(ui, &all_types) + 8.0 + if cfg!(target_arch = "wasm32") { 0.0 } else { button_width(ui, "Import…") + 8.0 } + 28.0, 28.0);
+                    // The Settings button ends the row, a square as tall as the text buttons.
+                    let button_height = (ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y).max(ui.spacing().interact_size.y);
+                    let buttons = egui::vec2(button_width(ui, &all_types) + 8.0 + if cfg!(target_arch = "wasm32") { 0.0 } else { button_width(ui, "Import…") + 8.0 } + button_height, button_height);
                     let heading = egui::FontId::new(WELCOME_HEADING, egui::TextStyle::Heading.resolve(ui.style()).family);
                     let line = egui::FontId::new(WELCOME_LINE, egui::TextStyle::Body.resolve(ui.style()).family);
                     let height = WELCOME_MARK + 20.0 + ui.fonts_mut(|fonts| fonts.row_height(&heading) + 14.0 + fonts.row_height(&line)) + 30.0 + tiles_height + 28.0 + buttons.y;
@@ -1747,7 +1774,7 @@ impl Rustable {
                             // The list footer's Settings button and its menu, for want of a
                             // footer. New group joins the menu here: nothing else on this
                             // screen leads to it while no connection is saved.
-                            let settings = list_icon_button(ui, "sliders-horizontal", "Settings");
+                            let settings = framed_icon_button(ui, "sliders-horizontal", "Settings", button_height);
                             #[cfg(test)]
                             ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("connection-settings-button"), settings.rect));
                             egui::Popup::menu(&settings).show(|ui| {
@@ -8225,10 +8252,12 @@ mod tests {
                 let settings = test_rect(&ctx, "connection-settings-button");
                 for button in [all_types, import] {
                     assert!(
-                        near(button.center().y, settings.center().y),
-                        "{at}: {button:?} is beside {settings:?}"
+                        near(button.top(), settings.top())
+                            && near(button.bottom(), settings.bottom()),
+                        "{at}: {button:?} is beside {settings:?} and as tall"
                     );
                 }
+                assert!(near(settings.width(), settings.height()), "{at}");
                 assert!(near(import.left() - all_types.right(), 8.0), "{at}");
                 assert!(near(settings.left() - import.right(), 8.0), "{at}");
                 assert!(
@@ -8332,6 +8361,92 @@ mod tests {
             (mark - 283.0 / 76.0).abs() < 0.3,
             "the heading is {mark} marks wide"
         );
+    }
+
+    /// How the rectangle painted at `rect` is drawn: its fill, stroke and corners.
+    fn painted_frame(
+        output: &egui::FullOutput,
+        rect: egui::Rect,
+    ) -> Option<(Color32, egui::Stroke, egui::CornerRadius)> {
+        fn find(
+            shape: &egui::Shape,
+            rect: egui::Rect,
+        ) -> Option<(Color32, egui::Stroke, egui::CornerRadius)> {
+            match shape {
+                egui::Shape::Rect(shape)
+                    if (shape.rect.min - rect.min).length() < 1.5
+                        && (shape.rect.max - rect.max).length() < 1.5 =>
+                {
+                    Some((shape.fill, shape.stroke, shape.corner_radius))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, rect)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| find(&clipped.shape, rect))
+    }
+
+    #[test]
+    fn welcome_settings_button_is_framed_as_the_buttons_beside_it() {
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let ctx = egui::Context::default();
+            ctx.set_theme(theme);
+            let mut app = app();
+            app.connections = true;
+            for _ in 0..3 {
+                manager_frame(&ctx, &mut app, vec![]);
+            }
+            let output = manager_frame(&ctx, &mut app, vec![]);
+            let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+            let settings = test_rect(&ctx, "connection-settings-button");
+            let all_types = button_rect(&output, &all_types_label());
+            let import = button_rect(&output, "Import…");
+
+            // One row of three: the same height, frame and fill, in this theme's colours.
+            let frame = painted_frame(&output, settings)
+                .unwrap_or_else(|| panic!("{theme:?}: the Settings button has a frame"));
+            let widgets = &ctx.style().visuals.widgets;
+            assert_eq!(frame.0, widgets.inactive.weak_bg_fill, "{theme:?}");
+            for button in [all_types, import] {
+                assert!(
+                    near(button.top(), settings.top()) && near(button.bottom(), settings.bottom()),
+                    "{theme:?}: {button:?} beside {settings:?}"
+                );
+                assert_eq!(painted_frame(&output, button), Some(frame), "{theme:?}");
+            }
+            assert!(near(settings.width(), settings.height()), "{theme:?}");
+            // The icon at its centre.
+            let icon = painted_icon(&ctx, &output, "sliders-horizontal", 16)
+                .unwrap_or_else(|| panic!("{theme:?}: the Settings icon is drawn"));
+            assert!(
+                near(icon.x, settings.center().x) && near(icon.y, settings.center().y),
+                "{theme:?}: {icon:?} in {settings:?}"
+            );
+
+            // Under the pointer it answers as its neighbours do, and says what it is.
+            let output =
+                hover_until_tooltip(&ctx, &mut app, [1400.0, 900.0], settings.center(), 100.0);
+            assert!(painted_text(&output, "Settings").is_some(), "{theme:?}");
+            let hovered = painted_frame(&output, settings).unwrap();
+            assert_eq!(hovered.0, widgets.hovered.weak_bg_fill, "{theme:?}");
+            assert_eq!(hovered.1, widgets.hovered.bg_stroke, "{theme:?}");
+
+            // And it still opens the menu it had.
+            manager_click(
+                &ctx,
+                &mut app,
+                settings.center(),
+                egui::PointerButton::Primary,
+            );
+            let output = manager_frame(&ctx, &mut app, vec![]);
+            assert!(egui::Popup::is_any_open(&ctx), "{theme:?}");
+            for label in ["New group", "Settings…"] {
+                assert!(painted_text(&output, label).is_some(), "{theme:?}: {label}");
+            }
+        }
     }
 
     #[test]
