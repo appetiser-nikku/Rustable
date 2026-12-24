@@ -592,13 +592,18 @@ impl Rustable {
                         .iter()
                         .map(|measured| measured.width + spacing)
                         .sum::<f32>();
-                    // The divider follows the last pinned tab, wherever that one is.
-                    let divider_width = if divider { 1.0 + spacing } else { 0.0 };
-                    let (fixed_taken, taken) = if fixed == pinned {
-                        (fixed_total + divider_width, 0.0)
-                    } else {
-                        (fixed_total, scrolled_total + divider_width)
-                    };
+                    // A divider ends the pinned tabs that stay put, when tabs scroll
+                    // after them. One follows the last pinned tab, wherever that one is:
+                    // the same line when every pinned tab stays put.
+                    let boundary = fixed > 0 && fixed < count;
+                    let divider_width = 1.0 + spacing;
+                    let fixed_taken = fixed_total + if boundary { divider_width } else { 0.0 };
+                    let taken = scrolled_total
+                        + if divider && fixed < pinned {
+                            divider_width
+                        } else {
+                            0.0
+                        };
                     // `taken` is where the unpinned tabs start in the scrolling part.
                     let tab_width =
                         workspace_tab_width(strip_width - fixed_taken - taken, unpinned, spacing);
@@ -697,7 +702,7 @@ impl Rustable {
                             draw(ui, position, place(x, measured.width));
                             x += measured.width + spacing;
                         }
-                        if divider && fixed == pinned {
+                        if boundary {
                             workspace_tab_divider(ui, place(x, 1.0));
                         }
                         if fixed == count {
@@ -941,6 +946,27 @@ mod tests {
             .into_iter()
             .find(|(painted, _)| painted == title)
             .map(|(_, rect)| rect)
+    }
+
+    /// Where the strip's dividers are painted, left to right: its only upright lines.
+    fn dividers(output: &egui::FullOutput) -> Vec<f32> {
+        let mut lines: Vec<_> = painted(output)
+            .into_iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::LineSegment { points, .. }
+                    if points[0].x == points[1].x && points[0].y < 50.0 =>
+                {
+                    Some(points[0].x)
+                }
+                _ => None,
+            })
+            .collect();
+        lines.sort_by(f32::total_cmp);
+        lines
+    }
+
+    fn ui_spacing(strip: &Strip) -> f32 {
+        strip.ctx.style().spacing.item_spacing.x
     }
 
     /// The tab and the part of the window it was painted in: a tab that reaches out of
@@ -1589,19 +1615,11 @@ mod tests {
             (first.top(), first.bottom())
         );
         assert!(tab_rect(&output, "table_00").is_none());
-        // A divider stands between the two groups.
-        let dividers = painted(&output)
-            .into_iter()
-            .filter(|shape| match shape {
-                egui::Shape::LineSegment { points, .. } => {
-                    points[0].x == points[1].x
-                        && points[0].x > second.right()
-                        && points[0].x < scrolling.left()
-                }
-                _ => false,
-            })
-            .count();
-        assert_eq!(dividers, 1);
+        // One divider stands between the two groups.
+        let lines = dividers(&output);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0] > second.right() && lines[0] < scrolling.left());
+        assert_eq!(lines[0] - second.right(), ui_spacing(&strip) + 0.5);
 
         // Scrolled to the other end, the pinned tabs have not moved.
         strip.app.activate_strip_tab(tabs[0]);
@@ -1657,6 +1675,16 @@ mod tests {
         for name in &names[fixed.len()..12] {
             assert!(tab_rect(&output, name).is_none(), "{name}");
         }
+        // A divider ends the ones that stay, as far from the last of them as the divider
+        // after the last pinned tab is from that tab. That one has scrolled out of view.
+        let lines = dividers(&output);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let boundary = lines[0];
+        assert_eq!(
+            boundary - fixed.last().unwrap().right(),
+            ui_spacing(&strip) + 0.5
+        );
+        assert!(boundary < scrolling.left());
 
         // Showing a pinned tab that scrolls brings it into view, clear of the ones that
         // stay, which do not move.
@@ -1674,11 +1702,24 @@ mod tests {
         }
         assert_eq!(drawn(&strip, &tabs), titles(&output).len());
 
+        // With the first tab that is not pinned showing, the last pinned tab is beside
+        // it and the divider between those two is in view as well: two lines, no more.
+        strip.app.activate_strip_tab(tabs[12]);
+        let output = strip.settled();
+        let last_pinned = tab_rect(&output, "table_11").unwrap();
+        let first_other = tab_rect(&output, "table_12").unwrap();
+        let lines = dividers(&output);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], boundary);
+        assert_eq!(lines[1] - last_pinned.right(), ui_spacing(&strip) + 0.5);
+        assert!(lines[1] < first_other.left());
+
         // A strip too narrow to spare room keeps no pinned tab in place: they all
         // scroll, and the tab showing has two tabs' width to be seen in.
         strip.width = 400.0;
         strip.app.activate_strip_tab(tabs[29]);
         let output = strip.settled();
+        assert!(dividers(&output).is_empty());
         let (showing, scrolling) = tab_and_clip(&output, "table_29").unwrap();
         assert!(
             scrolling.contains_rect(showing),
