@@ -115,12 +115,14 @@ fn workspace_tab_fixed_pins(
     (fixed, taken)
 }
 
-/// Thin line between the pinned tabs and the rest, down the middle of `line`.
+/// Thin line between the pinned tabs and the rest, down the middle of `line`. It is the
+/// rule `controls::segments` draws between its segments: quiet, and seen on the strip's
+/// own fill in every theme, where the frame stroke of the themes is all but that fill.
 fn workspace_tab_divider(ui: &egui::Ui, line: egui::Rect) {
     ui.painter().vline(
         line.center().x,
         line.shrink2(egui::vec2(0.0, 6.0)).y_range(),
-        ui.visuals().widgets.noninteractive.bg_stroke,
+        Stroke::new(1.0_f32, ui.visuals().weak_text_color().gamma_multiply(0.7)),
     );
 }
 
@@ -985,6 +987,100 @@ mod tests {
             .collect();
         lines.sort_by(f32::total_cmp);
         lines
+    }
+
+    /// How each of the strip's dividers stands out from what is painted behind it, as a
+    /// contrast of relative luminances, left to right, with the colour behind it: the
+    /// last fill painted under the line before it, and the line's own colour laid over
+    /// that with its opacity.
+    fn divider_contrasts(output: &egui::FullOutput) -> Vec<(f32, Color32)> {
+        let over = |above: Color32, below: Color32| {
+            let through = (255 - above.a()) as f32 / 255.0;
+            let channel =
+                |above: u8, below: u8| (above as f32 + below as f32 * through).round() as u8;
+            Color32::from_rgb(
+                channel(above.r(), below.r()),
+                channel(above.g(), below.g()),
+                channel(above.b(), below.b()),
+            )
+        };
+        let luminance = |color: Color32| {
+            let linear = |channel: u8| {
+                let channel = channel as f32 / 255.0;
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+        };
+        let mut found = Vec::new();
+        for (index, clipped) in output.shapes.iter().enumerate() {
+            let egui::Shape::LineSegment { points, stroke } = &clipped.shape else {
+                continue;
+            };
+            if points[0].x != points[1].x || points[0].y > 50.0 {
+                continue;
+            }
+            let middle = points[0] + (points[1] - points[0]) / 2.0;
+            let mut behind = Color32::BLACK;
+            for under in &output.shapes[..index] {
+                if let egui::Shape::Rect(rect) = &under.shape
+                    && rect.rect.contains(middle)
+                    && under.clip_rect.contains(middle)
+                {
+                    behind = over(rect.fill, behind);
+                }
+            }
+            let (line, behind_it) = (luminance(over(stroke.color, behind)), luminance(behind));
+            let contrast = (line.max(behind_it) + 0.05) / (line.min(behind_it) + 0.05);
+            found.push((points[0].x, contrast, behind));
+        }
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        found
+            .into_iter()
+            .map(|(_, contrast, behind)| (contrast, behind))
+            .collect()
+    }
+
+    #[test]
+    fn the_dividers_are_seen_against_the_strip_in_every_theme() {
+        for (appearance, strip_fill) in [
+            (Appearance::Dark, Some(Color32::from_rgb(48, 48, 48))),
+            (Appearance::Light, Some(Color32::from_rgb(226, 228, 231))),
+            (Appearance::SolarizedDark, None),
+            (Appearance::SolarizedLight, None),
+        ] {
+            let mut strip = strip();
+            apply_theme(&strip.ctx, appearance);
+            let tabs: Vec<_> = (0..30)
+                .map(|index| strip.table(&format!("table_{index:02}")))
+                .collect();
+            for tab in &tabs[..12] {
+                strip.app.set_strip_tab_pinned(*tab, true);
+            }
+            // The first tab that is not pinned shows: the divider that ends the pinned
+            // tabs that stay put is in view, and so is the one after the last pinned tab.
+            strip.app.activate_strip_tab(tabs[12]);
+            let output = strip.settled();
+            let dividers = divider_contrasts(&output);
+            assert_eq!(dividers.len(), 2, "{appearance:?}");
+            for (contrast, behind) in dividers {
+                // Behind each is the strip's own fill, not the panel's.
+                assert_eq!(
+                    behind,
+                    strip_fill.unwrap_or(strip.ctx.style().visuals.faint_bg_color),
+                    "{appearance:?}"
+                );
+                assert_ne!(behind, strip.ctx.style().visuals.panel_fill);
+                // Clearly there, and still quiet.
+                assert!(
+                    (1.5..=3.0).contains(&contrast),
+                    "{appearance:?}: {contrast} on {behind:?}"
+                );
+            }
+        }
     }
 
     fn ui_spacing(strip: &Strip) -> f32 {
