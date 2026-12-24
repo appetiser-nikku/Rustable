@@ -2696,6 +2696,11 @@ mod launcher_tests {
     fn specialized_connections_off_screen_read_their_replies_and_then_stay_idle() {
         let mut harness = Harness::new();
         let first = harness.open_demo("First");
+        // The connection on screen has finished loading before the others start.
+        // While it loads it asks for frame after frame to turn its spinner, and
+        // those would read the others' replies whether or not a worker woke the
+        // window, as many of them as the load on the machine left time for.
+        harness.settle();
         for (title, connection) in rejected_requests() {
             harness.open_demo(title);
             harness.manager.windows.last_mut().unwrap().request = Some(WindowRequest {
@@ -2743,23 +2748,34 @@ mod launcher_tests {
         }
         assert_eq!(harness.manager.showing(), Some(first));
         assert_eq!(browsers(&harness), [(false, true); 5]);
-        // The strip shows the outcome, and then nothing asks for another frame.
-        for _ in 0..20 {
+        // The strip shows the outcome, and then nothing asks for another frame. A
+        // worker sends its reply and then wakes the window, so a reply read on
+        // another's wake has its own still to come: one each at the most, drawn
+        // like any other. Only a window that goes on asking has idle connections
+        // that keep it repainting.
+        let mut late = 0;
+        loop {
+            for _ in 0..20 {
+                if !harness.ctx.has_requested_repaint() {
+                    break;
+                }
+                harness.frame(vec![]);
+                frames += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(60));
             if !harness.ctx.has_requested_repaint() {
                 break;
             }
-            harness.frame(vec![]);
-            frames += 1;
+            late += 1;
+            assert!(
+                late < harness.manager.windows.len(),
+                "idle connections keep the window repainting: {:?}",
+                harness.ctx.repaint_causes()
+            );
         }
         assert!(frames < 200, "{frames} frames for five replies");
         let failed = harness.manager.tiles();
         assert!(failed[1..].iter().all(|tile| tile.failed) && !failed[0].failed);
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        assert!(
-            !harness.ctx.has_requested_repaint(),
-            "idle connections keep the window repainting: {:?}",
-            harness.ctx.repaint_causes()
-        );
         assert!(!harness.exited);
     }
 
