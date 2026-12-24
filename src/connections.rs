@@ -2166,11 +2166,13 @@ impl Rustable {
                         // A double-click or Enter can come before the saved password has been read.
                         // It is kept while this form stays up, and connects once the password is in.
                         // Not if the read failed: that would connect, and save, without the password.
+                        // Nor once the form is edited: a password typed in its place ends the wait
+                        // for the saved one, and must not connect at its first letter.
                         let (generation, frame) = (self.connection_manager.generation, ui.ctx().cumulative_frame_nr());
                         let waiting = self.connection_manager.connect_when_loaded.take()
                             .is_some_and(|(asked, drawn)| asked == generation && drawn.saturating_add(1) >= frame);
                         if password_loading && (waiting || keyboard_connect) { self.connection_manager.connect_when_loaded = Some((generation, frame)); }
-                        let keyboard_connect = keyboard_connect || (waiting && self.connection_manager.error.is_none());
+                        let keyboard_connect = keyboard_connect || (waiting && !has_changes && self.connection_manager.error.is_none());
                         if ui.add_enabled(can_connect, crate::controls::primary_button(ui, "Connect"))
                             .on_hover_text("Save and open connection · Enter from connection search").clicked()
                             || (can_connect && keyboard_connect) { action = Some(Action::Save(true)); }
@@ -5361,6 +5363,67 @@ mod tests {
             let error = app.connection_manager.error.as_deref().unwrap_or_default();
             assert!(error.contains("the store is locked"), "{error}");
         }
+    }
+
+    /// The manager started on a MySQL connection saved with a password, in a store
+    /// that the test makes answer or not. Returns the connection and its row.
+    fn slow_store_manager(
+        ctx: &egui::Context,
+    ) -> (Rustable, std::sync::Arc<SlowStore>, ProfileId, egui::Pos2) {
+        let mut app = app();
+        let store = std::sync::Arc::new(SlowStore {
+            inner: Default::default(),
+            answering: std::sync::Mutex::new(true),
+            changed: std::sync::Condvar::new(),
+            failing: Default::default(),
+        });
+        app.connection_manager.credentials = Some(CredentialWorker::with_backend(store.clone()));
+        app.connection_action(Action::NewMysql(false)).unwrap();
+        app.connection_manager.password = "quarry-secret".into();
+        let draft = app.connection_manager.draft.as_mut().unwrap();
+        draft.name = DOUBLE_CLICK_TARGET.into();
+        let ConnectionKind::Mysql(config) = &mut draft.connection else {
+            panic!()
+        };
+        config.host = "127.0.0.1".into();
+        config.user = "quarry".into();
+        app.connection_action(Action::Save(false)).unwrap();
+        settle_credentials(&mut app);
+        let target = app.connection_manager.draft.as_ref().unwrap().id;
+        start_the_manager(&mut app, store.clone());
+        manager_frame(ctx, &mut app, vec![]);
+        let output = manager_frame(ctx, &mut app, vec![]);
+        let row = painted_text(&output, DOUBLE_CLICK_TARGET).unwrap();
+        (app, store, target, row)
+    }
+
+    #[test]
+    fn a_password_typed_while_a_double_click_waits_for_the_saved_one_does_not_connect() {
+        let ctx = egui::Context::default();
+        let (mut app, store, _, row) = slow_store_manager(&ctx);
+        store.answer(false);
+        manager_double_click(&ctx, &mut app, row);
+        manager_frame(&ctx, &mut app, vec![]);
+        assert!(app.connection_manager.loading_password());
+        assert!(app.connection_manager.connect_when_loaded.is_some());
+        // The first letter typed in the password field ends the wait for the saved
+        // password, as the form does it. It must not open the connection.
+        app.connection_manager.password = "t".into();
+        app.connection_manager.password_revision += 1;
+        for _ in 0..3 {
+            manager_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(!app.connection_manager.loading_password());
+        assert!(opened(&app).is_empty());
+        assert_eq!(app.connection_manager.connect_when_loaded, None);
+        // Nor does the saved password, when it comes after all.
+        store.answer(true);
+        for _ in 0..5 {
+            settle_credentials(&mut app);
+            manager_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(opened(&app).is_empty());
+        assert_eq!(app.connection_manager.password, "t");
     }
 
     #[test]
