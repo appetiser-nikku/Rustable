@@ -4470,7 +4470,8 @@ impl Rustable {
             .default_width(if compact { width } else { 220.0 })
             .width_range(if compact { width..=width } else { 160.0..=360.0 })
             .show(ctx, |ui| {
-                if self.dialog_owns_workspace_shortcuts() {
+                let dialog_open = self.dialog_owns_workspace_shortcuts();
+                if dialog_open {
                     #[cfg(unix)]
                     if self.matrix_interaction_locked() { ui.visuals_mut().disabled_alpha=0.82; }
                     ui.disable();
@@ -4560,6 +4561,7 @@ impl Rustable {
                 let changed_tables: std::collections::HashSet<&str> =
                     self.changes.iter().map(Change::table).collect();
                 let mut open = None;
+                let mut keep = None;
                 let mut export = false;
                 let mut table_action = None;
                 let can_modify = self.supports_table_export() && !self.safe_mode_active() && !self.has_pending_edits();
@@ -4627,8 +4629,27 @@ impl Rustable {
                             } else {
                                 response
                             };
-                            if same_target_double_click(&response, egui::Id::new(("sidebar-table", &object.name)))
-                                && let Some(tab) = self.table_tabs.iter_mut().find(|tab| Some(tab.id) == self.active_table_tab && tab.browse.table == object.name) { tab.kept = true; }
+                            // The first press of a double-click opens the table, and this list takes no clicks
+                            // until its rows arrive, nor on the frame after. The rest of the double-click often
+                            // falls in that wait, so the row of the table that is open reads its clicks from the
+                            // pointer over it.
+                            let open_row = response.contains_pointer()
+                                && self.browse.table == object.name && self.view != View::Query
+                                && !dialog_open;
+                            let (clicked, double_clicked) = if open_row {
+                                ui.input(|input| (
+                                    input.pointer.button_clicked(egui::PointerButton::Primary),
+                                    input.pointer.button_double_clicked(egui::PointerButton::Primary),
+                                ))
+                            } else {
+                                (response.clicked(), response.double_clicked())
+                            };
+                            // Both clicks on one frame, as an automated pointer delivers them, are both on this row.
+                            let at_once = clicked && double_clicked && ui.input(|input| input.events.iter().filter(|event| matches!(event,
+                                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, .. })).count() > 1);
+                            if same_target_clicks(&response, egui::Id::new(("sidebar-table", &object.name)), clicked, double_clicked) || at_once {
+                                keep = Some(object.name.clone());
+                            }
                             if primary_pressed(&response) {
                                 let modifiers = ui.input(|i| i.modifiers);
                                 if (modifiers.command || modifiers.shift) && self.sidebar_selection.names.is_empty() && self.view != View::Query && !self.browse.table.is_empty() {
@@ -4691,6 +4712,9 @@ impl Rustable {
                 if let Some(name) = open {
                     self.open_table(name);
                 }
+                // After the table is open: both clicks of a double-click can come on one frame.
+                if let Some(name) = keep
+                    && let Some(tab) = self.table_tabs.iter_mut().find(|tab| Some(tab.id) == self.active_table_tab && tab.browse.table == name) { tab.kept = true; }
                 if export { self.begin_sidebar_export(); }
                 if let Some(action) = table_action { self.sidebar_table_action(action); }
             });
@@ -9809,7 +9833,23 @@ fn workspace_tab_pinned_width(ui: &egui::Ui, title: &str) -> f32 {
 /// Preserve semantic identity when a recycled widget displays a different cell/tab.
 /// Timing, position, button and sequence classification belong to shared egui input.
 fn same_target_double_click(response: &egui::Response, target: egui::Id) -> bool {
-    if !response.clicked() {
+    same_target_clicks(
+        response,
+        target,
+        response.clicked(),
+        response.double_clicked(),
+    )
+}
+
+/// `same_target_double_click` for a widget whose clicks are read for it: one that is
+/// disabled for a moment reports none of its own.
+fn same_target_clicks(
+    response: &egui::Response,
+    target: egui::Id,
+    clicked: bool,
+    double_clicked: bool,
+) -> bool {
+    if !clicked {
         return false;
     }
     let key = egui::Id::new((response.ctx.viewport_id(), "last-workspace-click-target"));
@@ -9818,7 +9858,7 @@ fn same_target_double_click(response: &egui::Response, target: egui::Id) -> bool
         data.insert_temp(key, target);
         previous.is_none_or(|previous| previous == target)
     });
-    same_target && response.double_clicked()
+    same_target && double_clicked
 }
 
 /// One tab of the workspace strip, on the response the strip made for its place.

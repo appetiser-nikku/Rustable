@@ -2102,6 +2102,164 @@ mod tests {
         assert!(strip.app.tab_strip_order.pinned_widths.is_empty());
     }
 
+    impl Strip {
+        /// The sidebar and the workspace together, as the window draws them.
+        fn window(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.time += 0.05;
+            let app = &mut self.app;
+            self.ctx.run(
+                egui::RawInput {
+                    time: Some(self.time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(self.width, 500.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.sidebar(ctx);
+                    app.workspace(ctx);
+                },
+            )
+        }
+
+        /// The primary button goes down or comes up at `pos`: one pointer event each,
+        /// through egui's own click and double-click classification.
+        fn button(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        }
+
+        /// Where the table's row is in the sidebar.
+        fn sidebar_row(&mut self, name: &str) -> egui::Pos2 {
+            let output = self.window(vec![]);
+            painted(&output)
+                .into_iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Text(text)
+                        if text.galley.text() == name
+                            && text.pos.x < 200.0
+                            && text.pos.y > 60.0 =>
+                    {
+                        Some(text.pos + egui::vec2(4.0, 4.0))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no sidebar row {name}"))
+        }
+
+        /// Whether the table's tab is kept; `None` when it has no tab.
+        fn kept(&self, name: &str) -> Option<bool> {
+            self.app
+                .table_tabs
+                .iter()
+                .find(|tab| tab.browse.table == name)
+                .map(|tab| tab.kept)
+        }
+    }
+
+    /// A window on a database with these tables and none of them open.
+    fn window(tables: &[&str]) -> Strip {
+        let mut strip = strip();
+        strip.app.connections = false;
+        strip.app.objects = tables
+            .iter()
+            .map(|name| Object {
+                name: (*name).into(),
+                kind: "table".into(),
+                schema: None,
+                display_name: None,
+                foreign_keys: vec![],
+                metadata_error: None,
+                columns: Vec::new(),
+                ddl: String::new(),
+            })
+            .collect();
+        strip
+    }
+
+    /// Clicks the table's sidebar row `clicks` times, 100 ms from press to press. The
+    /// first press opens the table and asks for its rows, which arrive after
+    /// `rows_after` of the button events; the list takes no clicks until then.
+    fn click_sidebar_table(strip: &mut Strip, name: &str, clicks: usize, rows_after: usize) {
+        let row = strip.sidebar_row(name);
+        let opens = strip.app.browse.table != name;
+        for event in 0..2 * clicks {
+            strip.window(Strip::button(row, event % 2 == 0));
+            if event == 0 && opens {
+                assert_eq!(strip.app.browse.table, name, "the press opens the table");
+                strip.app.pending = Some(Pending::Table);
+                strip.app.table_loaded = false;
+            }
+            if event + 1 == rows_after {
+                strip.app.pending = None;
+                strip.app.table_loaded = true;
+            }
+        }
+        strip.app.pending = None;
+        strip.app.table_loaded = true;
+        // Past the time in which another click would count with these.
+        strip.time += 1.0;
+        strip.window(vec![]);
+    }
+
+    #[test]
+    fn a_click_on_a_sidebar_table_opens_a_preview_and_a_double_click_a_kept_tab() {
+        let mut strip = window(&["customers", "orders", "payments"]);
+        click_sidebar_table(&mut strip, "orders", 1, 1);
+        assert_eq!(strip.kept("orders"), Some(false));
+        assert_eq!(strip.app.strip_tabs().len(), 1);
+        // The double-click's own table takes the preview's place, and is kept.
+        click_sidebar_table(&mut strip, "customers", 2, 1);
+        assert_eq!(strip.kept("customers"), Some(true));
+        assert_eq!(strip.kept("orders"), None);
+        // A click on a third opens it beside the kept one, as a preview again.
+        click_sidebar_table(&mut strip, "payments", 1, 1);
+        assert_eq!(strip.kept("payments"), Some(false));
+        assert_eq!(strip.kept("customers"), Some(true));
+        assert_eq!(strip.app.strip_tabs().len(), 2);
+        // A double-click on the row of a preview that is already open keeps it.
+        click_sidebar_table(&mut strip, "payments", 2, 0);
+        assert_eq!(strip.kept("payments"), Some(true));
+    }
+
+    #[test]
+    fn a_double_click_on_a_sidebar_table_keeps_it_while_its_rows_are_on_their_way() {
+        // The rows arrive after the first release, between the clicks, after the second
+        // press, and after the double-click is over.
+        for rows_after in 2..=5 {
+            let mut strip = window(&["customers", "orders"]);
+            // An earlier click, on another row.
+            click_sidebar_table(&mut strip, "orders", 1, 1);
+            click_sidebar_table(&mut strip, "customers", 2, rows_after);
+            assert_eq!(
+                strip.kept("customers"),
+                Some(true),
+                "rows after {rows_after} button events"
+            );
+            assert_eq!(strip.app.strip_tabs().len(), 1);
+        }
+
+        // Both clicks delivered on one frame, as an automated pointer can.
+        let mut strip = window(&["customers", "orders"]);
+        click_sidebar_table(&mut strip, "orders", 1, 1);
+        let row = strip.sidebar_row("customers");
+        let events = [true, false, true, false]
+            .into_iter()
+            .flat_map(|pressed| Strip::button(row, pressed))
+            .collect();
+        strip.window(events);
+        assert_eq!(strip.kept("customers"), Some(true));
+    }
+
     #[test]
     fn a_pinned_editor_is_restored_pinned_and_older_files_load_unpinned() {
         let mut strip = strip();
