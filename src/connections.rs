@@ -220,6 +220,10 @@ pub(super) struct Manager {
     credential_delete_retry: std::collections::HashSet<(ProfileId, CredentialPurpose)>,
     password_revision: u64,
     saved_password_revision: Option<u64>,
+    /// A double-click or Enter that came while the connection's saved password was
+    /// still being read: the form it was for, as its generation, and the frame that
+    /// form was last drawn in. The connection opens once the password is in.
+    connect_when_loaded: Option<(u64, u64)>,
 }
 #[derive(Clone, Copy)]
 enum CredentialKind {
@@ -2124,6 +2128,14 @@ impl Rustable {
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let can_connect = valid && !password_loading && self.pending.is_none();
+                        // A double-click or Enter can come before the saved password has been read.
+                        // It is kept while this form stays up, and connects once the password is in.
+                        // Not if the read failed: that would connect, and save, without the password.
+                        let (generation, frame) = (self.connection_manager.generation, ui.ctx().cumulative_frame_nr());
+                        let waiting = self.connection_manager.connect_when_loaded.take()
+                            .is_some_and(|(asked, drawn)| asked == generation && drawn.saturating_add(1) >= frame);
+                        if password_loading && (waiting || keyboard_connect) { self.connection_manager.connect_when_loaded = Some((generation, frame)); }
+                        let keyboard_connect = keyboard_connect || (waiting && self.connection_manager.error.is_none());
                         if ui.add_enabled(can_connect, crate::controls::primary_button(ui, "Connect"))
                             .on_hover_text("Save and open connection · Enter from connection search").clicked()
                             || (can_connect && keyboard_connect) { action = Some(Action::Save(true)); }
@@ -2454,6 +2466,13 @@ impl Rustable {
             Action::SelectAndOpen(id) => {
                 self.connection_action(Action::Select(id))?;
                 if self.pending.is_none() {
+                    // Selecting it started the read of its saved password: the form
+                    // opens the connection once that is in.
+                    if self.connection_manager.loading_password() {
+                        self.connection_manager.connect_when_loaded =
+                            Some((self.connection_manager.generation, u64::MAX));
+                        return Ok(());
+                    }
                     return self.connection_action(Action::OpenWindow);
                 }
             }
@@ -5143,6 +5162,168 @@ mod tests {
         let row = painted_text(&output, DOUBLE_CLICK_TARGET).unwrap();
         manager_double_click(&ctx, &mut app, row);
         assert_eq!(opened(&app), [target]);
+    }
+
+    /// A store whose reads wait until the test lets them through.
+    struct SlowStore {
+        inner: crate::credential_store::MemoryBackend,
+        answering: std::sync::Mutex<bool>,
+        changed: std::sync::Condvar,
+        failing: std::sync::atomic::AtomicBool,
+    }
+    impl SlowStore {
+        fn answer(&self, answering: bool) {
+            *self.answering.lock().unwrap() = answering;
+            self.changed.notify_all();
+        }
+    }
+    impl crate::credential_store::Backend for SlowStore {
+        fn read(&self, account: &str) -> Result<Option<String>, String> {
+            let mut answering = self.answering.lock().unwrap();
+            while !*answering {
+                answering = self.changed.wait(answering).unwrap();
+            }
+            drop(answering);
+            if self.failing.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("the store is locked".into());
+            }
+            self.inner.read(account)
+        }
+        fn write(&self, account: &str, password: &str) -> Result<(), String> {
+            self.inner.write(account, password)
+        }
+        fn delete(&self, account: &str) -> Result<(), String> {
+            self.inner.delete(account)
+        }
+    }
+
+    #[test]
+    fn double_click_on_a_connection_with_a_saved_password_opens_it_with_the_password() {
+        // Batched: both clicks in one frame, as a native double-click can arrive.
+        for (slow, batched) in [(false, false), (true, false), (true, true)] {
+            let ctx = egui::Context::default();
+            let mut app = app();
+            let store = std::sync::Arc::new(SlowStore {
+                inner: Default::default(),
+                answering: std::sync::Mutex::new(true),
+                changed: std::sync::Condvar::new(),
+                failing: Default::default(),
+            });
+            app.connection_manager.credentials =
+                Some(CredentialWorker::with_backend(store.clone()));
+            app.connection_action(Action::NewMysql(false)).unwrap();
+            app.connection_manager.password = "quarry-secret".into();
+            let draft = app.connection_manager.draft.as_mut().unwrap();
+            draft.name = DOUBLE_CLICK_TARGET.into();
+            let ConnectionKind::Mysql(config) = &mut draft.connection else {
+                panic!()
+            };
+            config.host = "127.0.0.1".into();
+            config.user = "quarry".into();
+            config.database = "ledger".into();
+            app.connection_action(Action::Save(false)).unwrap();
+            settle_credentials(&mut app);
+            let target = app.connection_manager.draft.as_ref().unwrap().id;
+            let other = save_from_the_form(&mut app, Action::New(false), "Other", memory_sqlite);
+            start_the_manager(&mut app, store.clone());
+            manager_frame(&ctx, &mut app, vec![]);
+            let output = manager_frame(&ctx, &mut app, vec![]);
+            let row = painted_text(&output, DOUBLE_CLICK_TARGET).unwrap();
+            store.answer(!slow);
+            if batched {
+                let mut events = vec![egui::Event::PointerMoved(row)];
+                for pressed in [true, false, true, false] {
+                    events.push(egui::Event::PointerButton {
+                        pos: row,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                manager_frame(&ctx, &mut app, events);
+            } else {
+                manager_click(&ctx, &mut app, row, egui::PointerButton::Primary);
+                if !slow {
+                    // The store answers between the two clicks.
+                    let start = Instant::now();
+                    while app.connection_manager.loading_password() {
+                        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        app.poll_credentials();
+                    }
+                }
+                manager_click(&ctx, &mut app, row, egui::PointerButton::Primary);
+            }
+            if slow {
+                // Nothing opens without the password, and nothing is said to be wrong.
+                for _ in 0..3 {
+                    manager_frame(&ctx, &mut app, vec![]);
+                }
+                assert!(opened(&app).is_empty(), "{batched}");
+                assert_eq!(app.connection_manager.error, None, "{batched}");
+                assert!(app.connection_manager.loading_password());
+                store.answer(true);
+                let start = Instant::now();
+                while opened(&app).is_empty() {
+                    assert!(
+                        start.elapsed() < std::time::Duration::from_secs(3),
+                        "the double-click was dropped while the password was read: {batched}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    manager_frame(&ctx, &mut app, vec![]);
+                }
+            }
+            assert_eq!(opened(&app), [target], "{slow} {batched}");
+            let crate::session_windows::WindowConnection::Mysql(config) =
+                &app.window_requests[0].connection
+            else {
+                panic!()
+            };
+            assert_eq!(config.password, "quarry-secret", "{slow} {batched}");
+            // It opens once: later frames ask for nothing more.
+            for _ in 0..3 {
+                manager_frame(&ctx, &mut app, vec![]);
+            }
+            assert_eq!(opened(&app), [target]);
+
+            // A double-click still waiting for a password gives way to the next selection.
+            store.answer(false);
+            app.window_requests.clear();
+            start_the_manager(&mut app, store.clone());
+            manager_frame(&ctx, &mut app, vec![]);
+            let output = manager_frame(&ctx, &mut app, vec![]);
+            manager_double_click(&ctx, &mut app, row);
+            let elsewhere = painted_text(&output, "Other").unwrap();
+            manager_click(&ctx, &mut app, elsewhere, egui::PointerButton::Primary);
+            store.answer(true);
+            for _ in 0..5 {
+                settle_credentials(&mut app);
+                manager_frame(&ctx, &mut app, vec![]);
+            }
+            assert!(opened(&app).is_empty());
+            assert_eq!(
+                app.connection_manager.draft.as_ref().map(|draft| draft.id),
+                Some(other)
+            );
+
+            // A password that cannot be read is said so, and nothing opens without it.
+            store.answer(false);
+            start_the_manager(&mut app, store.clone());
+            manager_frame(&ctx, &mut app, vec![]);
+            manager_frame(&ctx, &mut app, vec![]);
+            manager_double_click(&ctx, &mut app, row);
+            store
+                .failing
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            store.answer(true);
+            for _ in 0..5 {
+                settle_credentials(&mut app);
+                manager_frame(&ctx, &mut app, vec![]);
+            }
+            assert!(opened(&app).is_empty());
+            let error = app.connection_manager.error.as_deref().unwrap_or_default();
+            assert!(error.contains("the store is locked"), "{error}");
+        }
     }
 
     #[test]
