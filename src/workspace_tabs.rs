@@ -55,6 +55,8 @@ pub(super) struct StripOrder {
     /// How far the tab showing reached out of view on the last frame; nothing when it was
     /// in full view. `None` once the strip has been scrolled away from it by hand.
     showing_out: Option<f32>,
+    /// The tab that took the strip's last click, unless a close control took it.
+    clicked: Option<StripTab>,
 }
 
 /// What decides where the tab showing stands in the strip. While none of it changes,
@@ -554,6 +556,7 @@ impl Rustable {
                     title,
                     showing_at,
                     showing_out,
+                    clicked,
                     ..
                 } = &mut order;
                 let (count, pinned) = (slots.len(), *pinned);
@@ -673,13 +676,32 @@ impl Rustable {
                                 action = Some((slot.tab, chosen));
                             }
                         });
+                        // A click that shows a tab has the strip bring it into view, and
+                        // that can put its close control under the pointer before the
+                        // second click of a double-click. That click is on the tab as well.
+                        let on_tab = closed
+                            && *clicked == Some(slot.tab)
+                            && ui.input(|input| {
+                                input
+                                    .pointer
+                                    .button_double_clicked(egui::PointerButton::Primary)
+                            });
+                        if response.clicked() {
+                            *clicked = Some(slot.tab);
+                        } else if closed {
+                            *clicked = None;
+                        }
                         // A pinned tab closes only from its menu or the shortcut.
-                        if closed
+                        if (closed && !on_tab)
                             || (!tab_pinned && response.clicked_by(egui::PointerButton::Middle))
                         {
                             action = Some((slot.tab, StripAction::Close));
                         } else if let StripTab::Table(id) = slot.tab
-                            && same_target_double_click(&response, egui::Id::new(("table-tab", id)))
+                            && (on_tab
+                                || same_target_double_click(
+                                    &response,
+                                    egui::Id::new(("table-tab", id)),
+                                ))
                         {
                             action = Some((slot.tab, StripAction::Keep));
                         } else if response.clicked() {
@@ -2258,6 +2280,107 @@ mod tests {
             .collect();
         strip.window(events);
         assert_eq!(strip.kept("customers"), Some(true));
+    }
+
+    /// Double-clicks at `pos` in the strip, 200 ms from click to click on frames 10 ms
+    /// apart: time enough for the strip to have scrolled a tab into view in between.
+    fn double_click(strip: &mut Strip, pos: egui::Pos2) {
+        strip.time += 2.0;
+        let frame = |strip: &mut Strip, events| {
+            strip.time -= 0.04;
+            strip.frame(events);
+        };
+        for click in 0..2 {
+            frame(strip, Strip::button(pos, true));
+            frame(strip, Strip::button(pos, false));
+            for _ in 0..18 * (1 - click) {
+                frame(strip, vec![]);
+            }
+        }
+        strip.settled();
+    }
+
+    /// A point on the title of a tab that is cut off at the end of the strip, chosen so
+    /// that once the strip has brought the tab into view its close control is there.
+    fn title_that_the_close_control_replaces(
+        strip: &Strip,
+        output: &egui::FullOutput,
+        title: &str,
+    ) -> egui::Pos2 {
+        let (tab, clip) = tab_and_clip(output, title).unwrap();
+        let scrolls = tab.right() - clip.right() + ui_spacing(strip);
+        assert!(scrolls > 30.0, "{tab:?} in {clip:?}");
+        let pos = egui::pos2(tab.right() - 19.0 - scrolls, tab.center().y);
+        assert!(pos.x > tab.left() + 12.0 && pos.x < clip.right());
+        pos
+    }
+
+    #[test]
+    fn a_double_click_on_a_tab_keeps_it_even_when_the_strip_scrolls_it_into_view() {
+        // The preview that is showing: both clicks land on its title.
+        let mut strip = strip();
+        strip.app.prepare_table("preview".into());
+        strip.app.table_loaded = true;
+        let output = strip.settled();
+        assert_eq!(strip.kept("preview"), Some(false));
+        double_click(&mut strip, tab_rect(&output, "preview").unwrap().center());
+        assert_eq!(strip.kept("preview"), Some(true));
+
+        // A preview cut off at the end of the strip while another tab shows. The first
+        // click shows it, the strip brings it into view, and that puts its close control
+        // where its title was: the second click is still a click on this tab.
+        let mut strip = self::strip();
+        let tabs: Vec<_> = (0..12)
+            .map(|index| strip.table(&format!("table_{index:02}")))
+            .collect();
+        strip.app.table_tabs[6].kept = false;
+        strip.app.activate_strip_tab(tabs[0]);
+        let output = strip.settled();
+        let title = title_that_the_close_control_replaces(&strip, &output, "table_06");
+        double_click(&mut strip, title);
+        let output = strip.frame(vec![]);
+        let moved = tab_rect(&output, "table_06").expect("the tab is still open");
+        // The close control did come under the pointer.
+        assert!((moved.right() - 19.0 - title.x).abs() < 1.0, "{moved:?}");
+        assert_eq!(strip.kept("table_06"), Some(true));
+        assert_eq!(strip.app.showing_strip_tab(), Some(tabs[6]));
+        assert_eq!(strip.app.strip_tabs().len(), 12);
+
+        // An editor's tab has nothing to keep, and is not closed that way either.
+        let mut strip = self::strip();
+        for index in 0..6 {
+            strip.table(&format!("table_{index:02}"));
+        }
+        let editor = strip.query();
+        strip.query();
+        strip.query();
+        let first = strip.app.strip_tabs()[0];
+        strip.app.activate_strip_tab(first);
+        let output = strip.settled();
+        // Table tabs come first in the strip: the first editor is the last tab in view.
+        let name = titles(&output).pop().unwrap();
+        assert!(name.starts_with("SQL Query"), "{name}");
+        let title = title_that_the_close_control_replaces(&strip, &output, &name);
+        double_click(&mut strip, title);
+        let output = strip.frame(vec![]);
+        let moved = tab_rect(&output, &name).expect("the tab is still open");
+        assert!((moved.right() - 19.0 - title.x).abs() < 1.0, "{moved:?}");
+        assert_eq!(strip.app.showing_strip_tab(), Some(editor));
+        assert_eq!(strip.app.strip_tabs().len(), 9);
+
+        // Clicks on a close control in quick succession still close a run of tabs: each
+        // tab's neighbour comes under the pointer in its place.
+        let mut strip = self::strip();
+        let tabs: Vec<_> = (0..12)
+            .map(|index| strip.table(&format!("table_{index:02}")))
+            .collect();
+        strip.app.activate_strip_tab(tabs[0]);
+        let output = strip.settled();
+        let tab = tab_rect(&output, "table_02").unwrap();
+        double_click(&mut strip, egui::pos2(tab.right() - 19.0, tab.center().y));
+        assert_eq!(strip.app.strip_tabs().len(), 10);
+        assert_eq!(strip.kept("table_02"), None);
+        assert_eq!(strip.kept("table_03"), None);
     }
 
     #[test]
