@@ -173,6 +173,12 @@ const WELCOME_ENGINES: [(crate::connector_catalog::Connector, &str); 8] = {
 };
 /// The side of the app's mark above the welcome heading.
 const WELCOME_MARK: f32 = 72.0;
+/// The welcome heading's size: the mock-up's, where the heading is 0.46 of the
+/// tile rows wide under the mark. Nothing else in the app is set this large.
+const WELCOME_HEADING: f32 = 28.0;
+/// The size of the line under the welcome heading, also the mock-up's: that of
+/// the section headings in Settings.
+const WELCOME_LINE: f32 = 15.0;
 
 /// The top of a block `height` tall at the optical centre of `area`: its middle a
 /// little above the area's, with 45% of the spare room over it. A block taller
@@ -1699,7 +1705,9 @@ impl Rustable {
                     let button_width = |ui: &egui::Ui, label: &str| ui.painter().layout_no_wrap(label.to_owned(), egui::TextStyle::Button.resolve(ui.style()), Color32::PLACEHOLDER).size().x + 2.0 * ui.spacing().button_padding.x;
                     // The Settings button ends the row, and is as tall as the row.
                     let buttons = egui::vec2(button_width(ui, &all_types) + 8.0 + if cfg!(target_arch = "wasm32") { 0.0 } else { button_width(ui, "Import…") + 8.0 } + 28.0, 28.0);
-                    let height = WELCOME_MARK + 20.0 + ui.text_style_height(&egui::TextStyle::Heading) + 14.0 + ui.text_style_height(&egui::TextStyle::Body) + 30.0 + tiles_height + 28.0 + buttons.y;
+                    let heading = egui::FontId::new(WELCOME_HEADING, egui::TextStyle::Heading.resolve(ui.style()).family);
+                    let line = egui::FontId::new(WELCOME_LINE, egui::TextStyle::Body.resolve(ui.style()).family);
+                    let height = WELCOME_MARK + 20.0 + ui.fonts_mut(|fonts| fonts.row_height(&heading) + 14.0 + fonts.row_height(&line)) + 30.0 + tiles_height + 28.0 + buttons.y;
                     let above = (optical_top(area, height) - ui.cursor().top()).max(0.0);
                     egui::ScrollArea::vertical().id_salt("welcome").auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -1708,9 +1716,9 @@ impl Rustable {
                         let (mark, _) = ui.allocate_exact_size(egui::Vec2::splat(WELCOME_MARK), egui::Sense::hover());
                         egui::Image::new(egui::include_image!("../assets/rustable-mark.svg")).paint_at(ui, mark);
                         ui.add_space(20.0);
-                        ui.heading("Welcome to Rustable");
+                        ui.label(RichText::new("Welcome to Rustable").font(heading));
                         ui.add_space(14.0);
-                        ui.weak("Choose a database to create your first connection.");
+                        ui.label(RichText::new("Choose a database to create your first connection.").font(line).weak());
                         ui.add_space(30.0 - gap);
                         for row in WELCOME_ENGINES.chunks(columns) {
                             ui.add_space(gap);
@@ -8161,6 +8169,22 @@ mod tests {
                     "Choose a database to create your first connection.",
                 );
 
+                // The heading is set as the screen's heading, larger than its line.
+                let font_size = |value: &str| {
+                    let galley = painted_galleys(&output)
+                        .into_iter()
+                        .find(|galley| galley.text() == value)
+                        .unwrap();
+                    galley.job.sections[0].format.font_id.size
+                };
+                assert_eq!(font_size("Welcome to Rustable"), WELCOME_HEADING, "{at}");
+                assert_eq!(
+                    font_size("Choose a database to create your first connection."),
+                    WELCOME_LINE,
+                    "{at}"
+                );
+                assert!(heading.height() > line.height() * 1.6, "{at}: {heading:?}");
+
                 // Eight engines, four to a row, in the agreed order.
                 let tiles = welcome_tiles(&output);
                 assert_eq!(tiles.len(), 8, "{at}");
@@ -8258,6 +8282,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn welcome_heading_and_its_line_have_the_mock_up_s_proportions_in_the_app_s_fonts() {
+        let ctx = egui::Context::default();
+        // The app's own faces: the widths below are theirs.
+        crate::fonts::install(&ctx);
+        let mut app = app();
+        app.connections = true;
+        let size = [1280.0, 820.0];
+        for _ in 0..3 {
+            sized_frame(&ctx, &mut app, size, 0.0, 0.0, vec![]);
+        }
+        let output = sized_frame(&ctx, &mut app, size, 0.0, 0.0, vec![]);
+        let font = |value: &str| {
+            let galley = painted_galleys(&output)
+                .into_iter()
+                .find(|galley| galley.text() == value)
+                .unwrap();
+            galley.job.sections[0].format.font_id.clone()
+        };
+        let heading = "Welcome to Rustable";
+        let line = "Choose a database to create your first connection.";
+        // The heading keeps the heading face and the line the body face.
+        assert_eq!(
+            font(heading),
+            egui::FontId::new(
+                WELCOME_HEADING,
+                egui::FontFamily::Name("Inter-SemiBold".into())
+            )
+        );
+        assert_eq!(font(line), egui::FontId::proportional(WELCOME_LINE));
+        // In Welcome.png the heading is 283 px and its line 359 px wide over tile
+        // rows of 620 px, under a mark of 76 px.
+        let tiles = welcome_tiles(&output);
+        let row = tiles[3].right() - tiles[0].left();
+        let heading = text_rect(&output, heading);
+        let line = text_rect(&output, line);
+        for (text, mock) in [(heading, 283.0 / 620.0), (line, 359.0 / 620.0)] {
+            let share = text.width() / row;
+            assert!(
+                (share - mock).abs() < 0.03,
+                "{text:?} is {share} of the tile rows, {mock} in the mock-up"
+            );
+        }
+        let mark = heading.width() / WELCOME_MARK;
+        assert!(
+            (mark - 283.0 / 76.0).abs() < 0.3,
+            "the heading is {mark} marks wide"
+        );
     }
 
     #[test]
