@@ -3511,7 +3511,9 @@ fn connection_row(
         egui::FontId::proportional(10.0),
         foreground,
     );
-    let tag_room = if tagged { tag.size().x + 10.0 } else { 0.0 };
+    // The gap before the tag and its own padding: it ends where the address line
+    // may, with its text under the end of a group's count.
+    let tag_room = if tagged { tag.size().x + 16.0 } else { 0.0 };
     let mut title = egui::text::LayoutJob::simple(
         profile.name.clone(),
         egui::FontId::new(14.0, egui::TextStyle::Button.resolve(ui.style()).family),
@@ -8751,6 +8753,7 @@ mod tests {
                 .filter(|(_, galley)| galley.text() == "production")
                 .collect();
             assert_eq!(tags.len(), names.len(), "every row keeps its tag");
+            let (count, _) = find(&texts, &names.len().to_string());
             for name in names {
                 let (title, galley) = find(&texts, name);
                 assert_eq!(galley.rows.len(), 1);
@@ -8769,8 +8772,20 @@ mod tests {
                 });
                 assert_eq!(
                     galley.elided,
-                    whole.size().x + tag.width() + 10.0 > address.job.wrap.max_width,
+                    whole.size().x + tag.width() + 16.0 > address.job.wrap.max_width,
                     "{name} at {size:?}"
+                );
+                // The tag's box, 4 points around its text, ends no further right
+                // than the address line may, and its text no further than the
+                // count on the group's heading. A name cut short leaves the tag
+                // there, less only what one more letter would have taken.
+                let inset = title.left() + address.job.wrap.max_width;
+                let spare = inset - (tag.right() + 4.0);
+                assert!(spare > -0.01, "{name} at {size:?}: {spare} past the inset");
+                assert!(tag.right() < count.right() + 0.01, "{tag:?} {count:?}");
+                assert!(
+                    !galley.elided || spare < 16.0,
+                    "{name} at {size:?}: {spare}"
                 );
                 gave_way |= galley.elided && whole.size().x <= address.job.wrap.max_width;
                 // A name cut short is given whole on hover, above the address.
