@@ -205,6 +205,25 @@ fn application_icon() -> eframe::egui::IconData {
         .expect("embedded Rustable application icon must be a valid PNG")
 }
 
+/// Wayland matches a window to its desktop entry, and so to its launcher name
+/// and icon, by app ID. Without one the dock shows a generic icon. Linux only:
+/// eframe also names the storage directory after the app ID. It lowercases the
+/// name and drops spaces there, so these values keep each build's directory.
+pub(crate) fn with_desktop_app_id(
+    builder: eframe::egui::ViewportBuilder,
+) -> eframe::egui::ViewportBuilder {
+    if !cfg!(target_os = "linux") {
+        return builder;
+    }
+    builder.with_app_id(if cfg!(feature = "qa") {
+        "rustableqa"
+    } else if cfg!(debug_assertions) {
+        "rustabledevelopment"
+    } else {
+        "rustable"
+    })
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() -> eframe::Result {
     run_native_mode(
@@ -299,11 +318,13 @@ fn run_native_mode(#[cfg(unix)] matrix_socket: Option<std::path::PathBuf>) -> ef
             "Rustable"
         },
         eframe::NativeOptions {
-            viewport: eframe::egui::ViewportBuilder::default()
-                .with_icon(application_icon())
-                .with_title("Rustable")
-                .with_inner_size(session_windows::LAUNCHER_SIZE)
-                .with_min_inner_size([760.0, 560.0]),
+            viewport: with_desktop_app_id(
+                eframe::egui::ViewportBuilder::default()
+                    .with_icon(application_icon())
+                    .with_title("Rustable")
+                    .with_inner_size(session_windows::LAUNCHER_SIZE)
+                    .with_min_inner_size([760.0, 560.0]),
+            ),
             vsync: true,
             ..Default::default()
         },

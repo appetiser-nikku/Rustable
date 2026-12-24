@@ -196,10 +196,12 @@ impl SessionWindow {
     fn viewport_builder(&self) -> egui::ViewportBuilder {
         // Keep the creation size stable. Feeding observed sizes back into this
         // builder emits InnerSize commands and can fight native resize/DPI events.
-        egui::ViewportBuilder::default()
-            .with_title("Rustable")
-            .with_inner_size(self.initial_size)
-            .with_min_inner_size([960.0, 640.0])
+        crate::with_desktop_app_id(
+            egui::ViewportBuilder::default()
+                .with_title("Rustable")
+                .with_inner_size(self.initial_size)
+                .with_min_inner_size([960.0, 640.0]),
+        )
     }
 
     fn remember_size(
