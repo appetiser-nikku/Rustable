@@ -1859,6 +1859,202 @@ mod tests {
         assert_eq!(app.changes, staged);
     }
 
+    // ---- Re-check of the fixes (3811473..6d27fad) ----
+
+    /// Sound: an editor may now be shown while a table tab's rows load. The reply
+    /// lands under the editor, on the tab it was asked for, and the tab's parked
+    /// changes are neither the editor's nor touched.
+    #[test]
+    fn recheck_rows_that_arrive_under_an_editor_reach_their_own_tab_and_leave_its_changes() {
+        let (_ctx, _file, observer, mut app) = store();
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let staged = app.changes.clone();
+        let customers = app.active_table_tab.unwrap();
+        show(&mut app, "orders");
+        app.invalidate_context_table_snapshots(&["customers".into()]);
+        app.activate_table_tab_id(customers);
+        assert!(matches!(app.pending, Some(Pending::Table)));
+        assert_eq!(app.changes, staged);
+
+        app.show_query();
+        assert!(app.view == View::Query, "not held back by the row load");
+        assert!(matches!(app.pending, Some(Pending::Table)), "still loading");
+        assert!(app.changes.is_empty() && parked(&app, customers));
+        settle(&mut app);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.view == View::Query);
+        assert!(app.changes.is_empty() && parked(&app, customers));
+        assert_eq!(app.active_table_tab, Some(customers));
+        assert!(app.table_loaded && app.browse.table == "customers");
+
+        // Closing the editor shows the tab, loaded, with its changes.
+        app.close_tab(app.tab);
+        assert!(app.view != View::Query && app.pending.is_none());
+        assert_eq!(app.table.rows.len(), 2);
+        assert_eq!(app.changes, staged);
+        save(&mut app);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(value(&observer, CUSTOMER_1), "Acme Ltd");
+        assert_eq!(value(&observer, ORDER_10), "Atlas");
+    }
+
+    /// Sound: the same when the load fails under the editor. The tab is not left
+    /// loading, keeps its changes, and asks for its rows again when shown.
+    #[test]
+    fn recheck_a_row_load_that_fails_under_an_editor_leaves_the_tab_its_changes_and_a_way_back() {
+        let (_ctx, _file, observer, mut app) = store();
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let staged = app.changes.clone();
+        let customers = app.active_table_tab.unwrap();
+        show(&mut app, "orders");
+        app.invalidate_context_table_snapshots(&["customers".into()]);
+        observer
+            .execute_batch("ALTER TABLE customers RENAME TO clients")
+            .unwrap();
+        app.activate_table_tab_id(customers);
+        assert!(matches!(app.pending, Some(Pending::Table)));
+        app.show_query();
+        assert!(app.view == View::Query);
+        settle(&mut app);
+        assert!(app.error.is_some(), "the table is gone");
+        assert!(app.view == View::Query && app.pending.is_none());
+        assert!(app.changes.is_empty() && parked(&app, customers));
+
+        observer
+            .execute_batch("ALTER TABLE clients RENAME TO customers")
+            .unwrap();
+        app.error = None;
+        app.activate_table_tab_id(customers);
+        assert!(
+            matches!(app.pending, Some(Pending::Table)),
+            "its rows are asked for again"
+        );
+        settle(&mut app);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(app.table.rows.len(), 2);
+        assert_eq!(app.changes, staged);
+    }
+
+    /// Sound: a save in flight still holds its tab on screen, by every way to an
+    /// editor, and its reply clears the changes that were sent.
+    #[test]
+    fn recheck_no_editor_is_shown_while_a_save_is_prepared_or_applied() {
+        let (ctx, _file, observer, mut app) = store();
+        let library = tempfile::tempdir().unwrap();
+        app.prefs.query_directory = Some(library.path().to_owned());
+        app.prefs.favorites = vec!["SELECT 'Atlas'".into()];
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let customers = app.active_table_tab.unwrap();
+        app.confirm_changes_for_test();
+        assert!(app.saving(), "the plan is being prepared");
+        app.show_query();
+        app.new_tab();
+        let mut time = 0.0;
+        library_click(&ctx, &mut app, &mut time, "Recovered unsaved queries", 1);
+        library_click(&ctx, &mut app, &mut time, "Recovered query 1", 2);
+        assert!(app.view != View::Query);
+        assert_eq!(app.changes.len(), 1);
+        assert!(!parked(&app, customers));
+        settle(&mut app);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(value(&observer, CUSTOMER_1), "Acme Ltd");
+        assert!(!app.has_pending_edits());
+    }
+
+    /// A structure-details reply caches the selection on screen with the loaded
+    /// tab. Under an editor that selection is the editor's. Selection only, and the
+    /// same before the fix for a tab with nothing staged: the fix lets it happen to
+    /// a tab that has changes.
+    #[test]
+    #[ignore = "selection only; not new in kind"]
+    fn recheck_table_details_that_arrive_under_an_editor_do_not_give_the_tab_the_editors_selection()
+    {
+        let (_ctx, _file, _observer, mut app) = store();
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let customers = app.active_table_tab.unwrap();
+        // As the Indexes view asks for them.
+        app.dispatch(Command::TableDetails("customers".into()), Pending::Export);
+        assert!(app.pending.is_some());
+        app.show_query();
+        assert!(app.view == View::Query && parked(&app, customers));
+        // A row of the editor's result is clicked meanwhile.
+        app.selected = Some(1);
+        settle(&mut app);
+        app.activate_table_tab_id(customers);
+        settle(&mut app);
+        assert_eq!(
+            app.selected, None,
+            "the row selected in the editor is selected in the table tab"
+        );
+    }
+
+    /// Fix 505229c: `resume_tab_edits` now replaces the history on screen whenever
+    /// nothing is staged. Closing the last SQL editor from the strip calls it with
+    /// the table tab already on screen, and that tab's own undo history is gone: a
+    /// discard can no longer be undone, an undone change no longer redone.
+    #[test]
+    fn recheck_closing_the_last_editor_from_a_table_tab_keeps_that_tabs_undo_history() {
+        let mut app = app();
+        app.pending = None;
+        let first = loaded(&mut app, "first");
+        app.new_tab();
+        app.activate_table_tab_id(first);
+        assert!(app.view != View::Query);
+        insert(&mut app, 100);
+        app.discard_changes();
+        assert!(app.changes.is_empty() && !app.change_history.is_empty());
+
+        // The editor's tab in the strip, closed with its close control.
+        let editor = app.tabs.iter().position(|tab| tab.open).unwrap();
+        app.close_tab(editor);
+        assert!(app.view != View::Query);
+        assert_eq!(app.active_table_tab, Some(first));
+        undo(&mut app);
+        assert!(
+            matches!(app.changes.as_slice(), [Change::InsertRow { id: 100, .. }]),
+            "the tab on screen lost its undo history to the editor that closed"
+        );
+    }
+
+    /// Fix c36c711: "untouched" is read from the row's fields. A column that was
+    /// staged, opened again with its pencil and left with the name erased reads as
+    /// untouched, and leaving the tab drops it with nothing said. Before, the tab
+    /// stayed with "Enter a column name and data type."
+    #[test]
+    fn recheck_a_staged_column_reopened_and_left_unnamed_is_not_dropped_in_silence() {
+        let (_ctx, _file, _observer, mut app) = store();
+        let customers = app.active_table_tab.unwrap();
+        app.view = View::Structure;
+        app.add_column = Some(ColumnDraft {
+            name: "city".into(),
+            ..ColumnDraft::new("customers".into())
+        });
+        assert!(app.finish_cell_edit());
+        assert!(matches!(app.changes.as_slice(), [Change::AddColumn { .. }]));
+        // The pencil on the pending column (sql_inline_column.rs): the staged change
+        // becomes the row being edited.
+        let Change::AddColumn { table, definition } = app.changes.remove(0) else {
+            unreachable!()
+        };
+        app.record_changes();
+        app.add_column = Some(ColumnDraft {
+            name: definition.name,
+            data_type: definition.data_type,
+            ..ColumnDraft::new(table)
+        });
+        // The name is selected and deleted, to type another; then a table is clicked.
+        app.add_column.as_mut().unwrap().name.clear();
+        app.open_table("orders".into());
+        settle(&mut app);
+        let kept = app.browse.table == "customers"
+            || app.navigation_confirmation.is_some()
+            || parked(&app, customers);
+        assert!(
+            kept,
+            "the tab was left and the column that had been staged is gone, unasked"
+        );
+    }
+
     fn history_key(ctx: &egui::Context, app: &mut Rustable, redo: bool) {
         let modifiers = if redo {
             egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
@@ -2411,24 +2607,19 @@ mod tests {
                             "refresh schema".into()
                         }
                     }
-                    24 | 25
-                        if self.app.edit.is_some()
-                            || (self.app.pending.is_some() && !self.pending_routes) =>
-                    {
+                    24 | 25 if self.app.pending.is_some() && !self.pending_routes => {
                         return;
                     }
+                    // As the history window and the sidebar's recovered queries do it
+                    // since the fix: through `activate_query`.
                     24 => {
                         let index = self.app.tab;
-                        self.app.tabs[index].open = true;
-                        self.app.park_tab_edits();
-                        self.app.view = View::Query;
+                        self.app.activate_query(index);
                         "history window puts its query in the editor".into()
                     }
                     25 => {
                         self.app.tabs.push(QueryTab::new("SELECT 1".into()));
-                        self.app.tab = self.app.tabs.len() - 1;
-                        self.app.park_tab_edits();
-                        self.app.view = View::Query;
+                        self.app.activate_query(self.app.tabs.len() - 1);
                         "query library opens a saved query".into()
                     }
                     26 | 27 => {
@@ -2583,6 +2774,33 @@ mod tests {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(300);
             run_with(from..to, true, true);
+        }
+
+        /// Re-check of the fixes: every rule at once. A closed tab's changes never
+        /// come back, the changes staged in a SQL editor are placed too, and an
+        /// editor is shown while a request runs. Nothing is left out.
+        #[test]
+        #[ignore = "exploration"]
+        fn random_navigation_with_every_rule() {
+            let from: u64 = std::env::var("PROBE_FROM")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
+            let to: u64 = std::env::var("PROBE_TO")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(400);
+            for seed in from..to {
+                let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+                let mut probe = Probe::new(seed, false);
+                probe.extended = true;
+                probe.pending_routes = true;
+                probe.editor_strict = true;
+                probe.skip = String::new();
+                for _ in 0..250 {
+                    probe.step(&mut rng);
+                }
+            }
         }
     }
 }
