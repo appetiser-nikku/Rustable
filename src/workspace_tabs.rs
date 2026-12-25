@@ -35,6 +35,8 @@ struct StripSlot {
 struct PinnedWidth {
     tab: StripTab,
     title: String,
+    /// The dot for unsaved changes takes room before the title.
+    unsaved: bool,
     width: f32,
 }
 
@@ -183,9 +185,9 @@ fn workspace_tab_count_button(ui: &mut egui::Ui, count: usize) -> egui::Response
     response.on_hover_text("All tabs")
 }
 
-/// One row of the all-tabs list: the strip's pin and preview marks on one line, with
-/// the full title on hover when it is cut short. `pin_column` is `None` while nothing
-/// is pinned, so the list keeps no empty column.
+/// One row of the all-tabs list: the strip's pin, unsaved and preview marks on one
+/// line, with the full title on hover when it is cut short. `pin_column` is `None`
+/// while nothing is pinned, so the list keeps no empty column.
 fn workspace_tab_list_row(
     ui: &mut egui::Ui,
     height: f32,
@@ -193,6 +195,7 @@ fn workspace_tab_list_row(
     selected: bool,
     pin_column: Option<bool>,
     preview: bool,
+    unsaved: bool,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
@@ -203,7 +206,11 @@ fn workspace_tab_list_row(
             egui::WidgetType::SelectableLabel,
             ui.is_enabled(),
             selected,
-            title,
+            if unsaved {
+                format!("{title}, not saved")
+            } else {
+                title.to_owned()
+            },
         )
     });
     let visuals = ui.style().interact_selectable(&response, selected);
@@ -223,6 +230,11 @@ fn workspace_tab_list_row(
             );
         }
         left += 18.0;
+    }
+    if unsaved {
+        left += WORKSPACE_TAB_UNSAVED_DOT_RADIUS;
+        paint_workspace_tab_unsaved(ui, egui::pos2(left, rect.center().y));
+        left += WORKSPACE_TAB_UNSAVED_SPACE;
     }
     let mut job = egui::text::LayoutJob::simple_singleline(
         title.to_owned(),
@@ -388,30 +400,26 @@ impl Rustable {
             .unwrap_or_else(next_strip_place)
     }
 
-    /// The tab's title, written over `title`.
-    fn write_strip_title(&self, slot: StripSlot, title: &mut String) {
+    /// The tab's title, written over `title`. Returns whether the tab is drawn with
+    /// the dot for what is not saved: a table's changes, a SQL editor's text.
+    fn write_strip_title(&self, slot: StripSlot, title: &mut String) -> bool {
         use std::fmt::Write as _;
         title.clear();
         match slot.tab {
             StripTab::Table(_) => {
                 let tab = &self.table_tabs[slot.index];
-                // The mark a SQL editor shows for unsaved text.
-                if self.table_tab_unsaved(tab) {
-                    title.push_str("• ");
-                }
                 title.push_str(&tab.title);
+                self.table_tab_unsaved(tab)
             }
             StripTab::Query(_) => {
                 let tab = &self.tabs[slot.index];
-                if tab.dirty {
-                    title.push_str("• ");
-                }
                 match &tab.source_name {
                     Some(name) => title.push_str(name),
                     None => {
                         let _ = write!(title, "SQL Query {}", slot.index + 1);
                     }
                 }
+                tab.dirty
             }
         }
     }
@@ -476,18 +484,23 @@ impl Rustable {
         order.pinned_widths.truncate(order.pinned);
         for position in 0..order.pinned {
             let slot = order.slots[position];
-            self.write_strip_title(slot, &mut order.title);
+            let unsaved = self.write_strip_title(slot, &mut order.title);
             match order.pinned_widths.get_mut(position) {
-                Some(measured) if measured.tab == slot.tab && measured.title == order.title => {}
+                Some(measured)
+                    if measured.tab == slot.tab
+                        && measured.unsaved == unsaved
+                        && measured.title == order.title => {}
                 Some(measured) => {
                     measured.tab = slot.tab;
                     measured.title.clone_from(&order.title);
-                    measured.width = workspace_tab_pinned_width(ui, &order.title);
+                    measured.unsaved = unsaved;
+                    measured.width = workspace_tab_pinned_width(ui, &order.title, unsaved);
                 }
                 None => order.pinned_widths.push(PinnedWidth {
                     tab: slot.tab,
                     title: order.title.clone(),
-                    width: workspace_tab_pinned_width(ui, &order.title),
+                    unsaved,
+                    width: workspace_tab_pinned_width(ui, &order.title, unsaved),
                 }),
             }
         }
@@ -840,7 +853,7 @@ impl Rustable {
                     };
                     let mut draw = |ui: &mut egui::Ui, position: usize, rect: egui::Rect| {
                         let slot = slots[position];
-                        self.write_strip_title(slot, title);
+                        let unsaved = self.write_strip_title(slot, title);
                         let tab_pinned = position < pinned;
                         // A pinned tab shows its pin where the others show what they are.
                         let icon = (!tab_pinned).then(|| self.strip_tab_icon(slot, tab_objects));
@@ -853,10 +866,13 @@ impl Rustable {
                             ui,
                             response,
                             title,
-                            showing == Some(slot.tab),
-                            closable,
-                            self.strip_slot_preview(slot),
                             icon,
+                            WorkspaceTabMarks {
+                                selected: showing == Some(slot.tab),
+                                closable,
+                                preview: self.strip_slot_preview(slot),
+                                unsaved,
+                            },
                         );
                         response.context_menu(|ui| {
                             if let Some(chosen) = workspace_tab_menu(ui, menu(position)) {
@@ -1020,7 +1036,7 @@ impl Rustable {
                                 list.show_rows(ui, row_height, count, |ui, rows| {
                                     for position in rows {
                                         let slot = slots[position];
-                                        self.write_strip_title(slot, title);
+                                        let unsaved = self.write_strip_title(slot, title);
                                         let row = workspace_tab_list_row(
                                             ui,
                                             row_height,
@@ -1028,6 +1044,7 @@ impl Rustable {
                                             showing == Some(slot.tab),
                                             (pinned > 0).then_some(position < pinned),
                                             self.strip_slot_preview(slot),
+                                            unsaved,
                                         );
                                         if divider && position == pinned {
                                             // The strip's divider, in the gap above the row.
@@ -2177,15 +2194,18 @@ mod tests {
             assert!((left - (tab.left() + 28.0)).abs() < 0.01, "{title}");
             assert_eq!(tab_icon(&strip, &output, title).0, "sheet");
         }
-        // Unsaved changes put the mark at the start of the title, after the icon.
-        // The tab is kept with them.
+        // Unsaved changes put the dot where the title started, after the icon, and
+        // the title after the dot. The tab is kept with them.
         strip.stage_insert("preview");
         let output = strip.settled();
-        let (tab, left, _, shown) = painted_title(&output, "• preview");
-        assert_eq!(shown, "• preview");
-        assert!((left - (tab.left() + 28.0)).abs() < 0.01);
-        assert_eq!(tab_icon(&strip, &output, "• preview").0, "sheet");
-        assert!(!italic(&output, "• preview"));
+        assert_eq!(unsaved(&output), ["preview"]);
+        let (tab, left, _, shown) = painted_title(&output, "preview");
+        assert_eq!(shown, "preview");
+        let dot = unsaved_dots(&output)[0].0;
+        assert!((dot.x - (tab.left() + 28.0)).abs() < 0.01, "{dot:?}");
+        assert!((left - (tab.left() + 34.5)).abs() < 0.01);
+        assert_eq!(tab_icon(&strip, &output, "preview").0, "sheet");
+        assert!(!italic(&output, "preview"));
 
         // A double-click on a preview keeps it: its title is upright from then on.
         let mut strip = self::strip();
@@ -2195,6 +2215,33 @@ mod tests {
         assert!(italic(&output, "preview"));
         double_click(&mut strip, tab_rect(&output, "preview").unwrap().center());
         assert!(!italic(&strip.settled(), "preview"));
+    }
+
+    /// The dots for unsaved changes painted in the strip, left to right, with their
+    /// colour.
+    fn unsaved_dots(output: &egui::FullOutput) -> Vec<(egui::Pos2, Color32)> {
+        let mut dots: Vec<_> = painted(output)
+            .into_iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Circle(dot) if dot.center.y < 36.0 => {
+                    assert_eq!(dot.radius, WORKSPACE_TAB_UNSAVED_DOT_RADIUS);
+                    Some((dot.center, dot.fill))
+                }
+                _ => None,
+            })
+            .collect();
+        dots.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        dots
+    }
+
+    /// The titles of the strip tabs drawn with the dot for unsaved changes.
+    fn unsaved(output: &egui::FullOutput) -> Vec<String> {
+        let dots = unsaved_dots(output);
+        painted_tabs(output)
+            .into_iter()
+            .filter(|(_, tab)| dots.iter().any(|(dot, _)| tab.contains(*dot)))
+            .map(|(title, _)| title)
+            .collect()
     }
 
     /// The new-tab control's place: its plus is the last image painted in the strip.
@@ -2739,8 +2786,9 @@ mod tests {
         strip.query();
         strip.app.activate_strip_tab(beta);
         strip.stage_insert("beta");
-        strip.menu("• beta", "Close all");
-        assert_eq!(strip.titles(), ["• beta"]);
+        strip.menu("beta", "Close all");
+        assert_eq!(strip.titles(), ["beta"]);
+        assert_eq!(unsaved(&strip.frame(vec![])), ["beta"]);
         let StripTab::Table(id) = beta else {
             unreachable!()
         };
@@ -2752,12 +2800,13 @@ mod tests {
         strip.app.close_table_confirmation = None;
         strip.table("delta");
         strip.app.activate_strip_tab(beta);
-        strip.menu("• beta", "Close");
-        assert_eq!(strip.titles(), ["• beta", "delta"]);
+        strip.menu("beta", "Close");
+        assert_eq!(strip.titles(), ["beta", "delta"]);
         assert_eq!(strip.app.close_table_confirmation, Some(id));
         strip.app.close_table_confirmation = None;
         strip.menu("delta", "Close others");
-        assert_eq!(strip.titles(), ["• beta", "delta"]);
+        assert_eq!(strip.titles(), ["beta", "delta"]);
+        assert_eq!(unsaved(&strip.frame(vec![])), ["beta"]);
         assert_eq!(strip.app.close_table_confirmation, Some(id));
         assert_eq!(strip.app.changes.len(), 1);
     }
@@ -2769,20 +2818,194 @@ mod tests {
         strip.table("beta");
         strip.app.activate_strip_tab(alpha);
         assert_eq!(strip.titles(), ["alpha", "beta"]);
+        assert!(unsaved(&strip.frame(vec![])).is_empty());
         strip.stage_insert("alpha");
-        assert_eq!(strip.titles(), ["• alpha", "beta"]);
+        // The mark is a dot on the tab: its title is the table's name as it was.
+        assert_eq!(strip.titles(), ["alpha", "beta"]);
+        assert_eq!(unsaved(&strip.frame(vec![])), ["alpha"]);
         // Another table is shown: the mark stays with the tab that has the changes.
         strip.app.open_table("beta".into());
         assert_eq!(strip.app.browse.table, "beta");
         assert!(strip.app.changes.is_empty());
-        assert_eq!(strip.titles(), ["• alpha", "beta"]);
+        assert_eq!(unsaved(&strip.frame(vec![])), ["alpha"]);
         // Under a SQL editor too.
         strip.query();
-        assert_eq!(strip.titles(), ["• alpha", "beta", "SQL Query 1"]);
+        assert_eq!(strip.titles(), ["alpha", "beta", "SQL Query 1"]);
+        assert_eq!(unsaved(&strip.frame(vec![])), ["alpha"]);
         strip.app.activate_strip_tab(alpha);
-        assert_eq!(strip.titles(), ["• alpha", "beta", "SQL Query 1"]);
+        assert_eq!(unsaved(&strip.frame(vec![])), ["alpha"]);
         strip.app.discard_changes();
         assert_eq!(strip.titles(), ["alpha", "beta", "SQL Query 1"]);
+        assert!(unsaved(&strip.frame(vec![])).is_empty());
+    }
+
+    /// The colour of the text as it is painted: the one its layout names.
+    fn text_colour(output: &egui::FullOutput, needle: &str) -> Option<Color32> {
+        painted(output).into_iter().find_map(|shape| match shape {
+            egui::Shape::Text(text) if text.galley.text() == needle => {
+                Some(text.galley.job.sections[0].format.color)
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn what_is_not_saved_is_an_amber_dot_before_the_title_in_every_theme() {
+        for (appearance, amber) in [
+            (Appearance::Dark, None),
+            (Appearance::Light, Some(Color32::from_rgb(180, 83, 9))),
+            (Appearance::SolarizedDark, Some(crate::solarized::YELLOW)),
+            (Appearance::SolarizedLight, Some(crate::solarized::YELLOW)),
+        ] {
+            let mut strip = strip();
+            apply_theme(&strip.ctx, appearance);
+            let visuals = strip.ctx.style().visuals.clone();
+            // Amber: the theme's warning colour, never the red of an error.
+            let amber = amber.unwrap_or(visuals.warn_fg_color);
+            assert_eq!(workspace_tab_unsaved_color(&visuals), amber);
+            assert_ne!(amber, visuals.error_fg_color);
+
+            strip.table("saved");
+            let pinned = strip.table("pinned");
+            let edited = strip.table("edited");
+            strip.query();
+            let draft = strip.query();
+            strip.app.set_strip_tab_pinned(pinned, true);
+            // Changes parked with a pinned tab, changes on screen, and an editor
+            // whose text differs from its file.
+            strip.app.activate_strip_tab(pinned);
+            strip.stage_insert("pinned");
+            strip.app.activate_strip_tab(edited);
+            strip.stage_insert("edited");
+            let StripTab::Query(id) = draft else {
+                unreachable!()
+            };
+            let editor = strip.app.tabs.iter_mut().find(|tab| tab.id == id).unwrap();
+            editor.source_name = Some("totals.sql".into());
+            editor.dirty = true;
+
+            let output = strip.settled();
+            assert_eq!(
+                titles(&output),
+                ["pinned", "saved", "edited", "SQL Query 1", "totals.sql"]
+            );
+            assert_eq!(unsaved(&output), ["pinned", "edited", "totals.sql"]);
+            // No bullet is written into any title.
+            for shape in painted(&output) {
+                if let egui::Shape::Text(text) = shape {
+                    assert!(!text.galley.text().contains('•'), "{}", text.galley.text());
+                }
+            }
+            let dots = unsaved_dots(&output);
+            assert_eq!(dots.len(), 3);
+            for (title, (dot, colour)) in ["pinned", "edited", "totals.sql"].iter().zip(&dots) {
+                assert_eq!(*colour, amber, "{appearance:?}: {title} {dots:?}");
+                // After the icon or the pin, with the title after it, whole.
+                let (name, icon, _) = tab_icon(&strip, &output, title);
+                assert_eq!(name == "pin", *title == "pinned");
+                let (tab, left, right, shown) = painted_title(&output, title);
+                assert_eq!(shown, *title);
+                assert!(
+                    (dot.x - (tab.left() + 28.0)).abs() < 0.01,
+                    "{title}: {dot:?}"
+                );
+                assert!((dot.y - tab.center().y).abs() < 0.01, "{title}: {dot:?}");
+                assert!(icon.right() < dot.x - 3.0 && dot.x + 3.0 < left, "{title}");
+                assert!((left - (tab.left() + 34.5)).abs() < 0.01, "{title}: {left}");
+                assert!(right <= tab.right() - 12.0 + 0.01, "{title}: {right}");
+            }
+            // A pinned tab is as wide as its title and its dot need.
+            let width = |title: &str| tab_rect(&output, title).unwrap().width();
+            let (.., shown) = painted_title(&output, "pinned");
+            assert_eq!(shown, "pinned");
+            strip.app.activate_strip_tab(pinned);
+            strip.app.discard_changes();
+            let output_saved = strip.settled();
+            assert_eq!(unsaved(&output_saved), ["edited", "totals.sql"]);
+            assert_eq!(
+                width("pinned") - tab_rect(&output_saved, "pinned").unwrap().width(),
+                WORKSPACE_TAB_UNSAVED_SPACE
+            );
+
+            // In the all-tabs list as in the strip: a dot before the title of each.
+            strip.width = 420.0;
+            let output = strip.settled();
+            let all_tabs = tab_rect(&output, "5").expect("the all-tabs control");
+            strip.click(all_tabs.center(), egui::PointerButton::Primary);
+            // Once the list has faded in.
+            let output = strip.settled();
+            let listed: Vec<_> = painted(&output)
+                .into_iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::Circle(dot) if dot.center.y > 36.0 => Some(dot),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(listed.len(), 2, "{appearance:?}");
+            for (title, dot) in ["edited", "totals.sql"].iter().zip(&listed) {
+                let row = text_point(&output, title, true).unwrap();
+                assert_eq!(dot.fill, amber);
+                assert!(
+                    (dot.center.y - row.y).abs() < 8.0,
+                    "{title}: {dot:?} {row:?}"
+                );
+                assert!(dot.center.x + dot.radius < row.x - 4.0, "{title}");
+                assert!(row.x - 4.0 - dot.center.x <= WORKSPACE_TAB_UNSAVED_SPACE);
+            }
+            for title in ["saved", "pinned", "SQL Query 1"] {
+                let row = text_point(&output, title, true).unwrap();
+                assert!(
+                    listed.iter().all(|dot| (dot.center.y - row.y).abs() > 8.0),
+                    "{title}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_unsaved_dot_takes_no_more_of_the_title_than_the_bullet_did() {
+        let strip = strip();
+        let mut bullet = 0.0;
+        let _ = strip.ctx.run(Default::default(), |ctx| {
+            bullet = ctx.fonts_mut(|fonts| {
+                fonts
+                    .layout_no_wrap(
+                        "• ".to_owned(),
+                        egui::FontId::proportional(12.0),
+                        Color32::PLACEHOLDER,
+                    )
+                    .size()
+                    .x
+            });
+        });
+        assert!(
+            WORKSPACE_TAB_UNSAVED_SPACE <= bullet,
+            "{bullet} for the bullet"
+        );
+        assert!(2.0 * WORKSPACE_TAB_UNSAVED_DOT_RADIUS < WORKSPACE_TAB_UNSAVED_SPACE);
+    }
+
+    #[test]
+    fn the_unsaved_dot_has_the_colour_of_the_footers_count_of_changes() {
+        for appearance in [
+            Appearance::Dark,
+            Appearance::Light,
+            Appearance::SolarizedDark,
+            Appearance::SolarizedLight,
+        ] {
+            let mut strip = window(&["orders"]);
+            strip.width = 1280.0;
+            apply_theme(&strip.ctx, appearance);
+            strip.table("orders");
+            strip.stage_insert("orders");
+            strip.window(vec![]);
+            let output = strip.window(vec![]);
+            let label = text_colour(&output, "1 change not saved")
+                .expect("the footer's count of unsaved changes");
+            let dots = unsaved_dots(&output);
+            assert_eq!(dots.len(), 1, "{appearance:?}");
+            assert_eq!(dots[0].1, label, "{appearance:?}");
+        }
     }
 
     #[test]

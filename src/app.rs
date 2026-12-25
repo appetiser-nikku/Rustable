@@ -10051,6 +10051,42 @@ const WORKSPACE_TAB_PINNED_INSETS: (f32, f32) = (28.0, 12.0);
 const WORKSPACE_TAB_ICON_SIZE: f32 = 14.0;
 /// An ordinary tab's title runs from the tab's icon to its close control.
 const WORKSPACE_TAB_INSETS: (f32, f32) = (28.0, 30.0);
+/// A tab with unsaved changes has a dot centred where its title would start, half of
+/// it in the gap after the icon, and the title starts this much further on: no more
+/// than the bullet that stood there as text.
+const WORKSPACE_TAB_UNSAVED_SPACE: f32 = 6.5;
+const WORKSPACE_TAB_UNSAVED_DOT_RADIUS: f32 = 3.0;
+
+/// What a strip tab shows beside its title and its icon.
+#[derive(Clone, Copy)]
+struct WorkspaceTabMarks {
+    selected: bool,
+    closable: bool,
+    /// A table that the next table opened would replace: its title is in italics.
+    preview: bool,
+    /// Unsaved changes in a table, or unsaved text in a SQL editor.
+    unsaved: bool,
+}
+
+/// The colour of the unsaved dot: the one the grid footer's "N changes not saved" has
+/// in each theme. `workspace_toolbar::unsaved_changes_color` is private to its file;
+/// this is the same choice, and a test holds the two together.
+fn workspace_tab_unsaved_color(visuals: &egui::Visuals) -> Color32 {
+    if visuals.dark_mode || crate::solarized::is_active(visuals) {
+        visuals.warn_fg_color
+    } else {
+        Color32::from_rgb(180, 83, 9)
+    }
+}
+
+/// The dot of a tab or all-tabs row with unsaved changes.
+fn paint_workspace_tab_unsaved(ui: &egui::Ui, center: egui::Pos2) {
+    ui.painter().circle_filled(
+        center,
+        WORKSPACE_TAB_UNSAVED_DOT_RADIUS,
+        workspace_tab_unsaved_color(ui.visuals()),
+    );
+}
 
 fn workspace_tab_width(available: f32, count: usize, spacing: f32) -> f32 {
     // A tab keeps its width while every tab fits at it. With more tabs they narrow
@@ -10061,7 +10097,7 @@ fn workspace_tab_width(available: f32, count: usize, spacing: f32) -> f32 {
 }
 
 /// Measured in the selected weight, so selecting a pinned tab does not resize it.
-fn workspace_tab_pinned_width(ui: &egui::Ui, title: &str) -> f32 {
+fn workspace_tab_pinned_width(ui: &egui::Ui, title: &str, unsaved: bool) -> f32 {
     let font = egui::FontId::new(12.0, egui::TextStyle::Button.resolve(ui.style()).family);
     let text = ui
         .painter()
@@ -10069,7 +10105,12 @@ fn workspace_tab_pinned_width(ui: &egui::Ui, title: &str) -> f32 {
         .size()
         .x;
     let (left, right) = WORKSPACE_TAB_PINNED_INSETS;
-    (left + text.ceil() + right).min(WORKSPACE_TAB_PINNED_MAX_WIDTH)
+    let dot = if unsaved {
+        WORKSPACE_TAB_UNSAVED_SPACE
+    } else {
+        0.0
+    };
+    (left + dot + text.ceil() + right).min(WORKSPACE_TAB_PINNED_MAX_WIDTH)
 }
 
 /// Preserve semantic identity when a recycled widget displays a different cell/tab.
@@ -10106,31 +10147,48 @@ fn same_target_clicks(
 /// One tab of the workspace strip, on the response the strip made for its place.
 /// Only tabs in view are drawn. Hover text is built when it is shown, not every frame.
 /// `icon` says what the tab is. A pinned tab has none: it shows its pin in that place,
-/// and has no close control.
+/// and has no close control. Unsaved changes are a dot between the icon and the title.
 fn workspace_tab(
     ui: &mut egui::Ui,
     response: egui::Response,
     title: &str,
-    selected: bool,
-    closable: bool,
-    preview: bool,
     icon: Option<&str>,
+    marks: WorkspaceTabMarks,
 ) -> (egui::Response, bool) {
+    let WorkspaceTabMarks {
+        selected,
+        closable,
+        preview,
+        unsaved,
+    } = marks;
     let rect = response.rect;
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
             ui.is_enabled(),
             selected,
-            title,
+            if unsaved {
+                format!("{title}, not saved")
+            } else {
+                title.to_owned()
+            },
         )
     });
     let title_on_hover = |ui: &mut egui::Ui| {
         ui.label(title);
+        if unsaved {
+            ui.weak("Not saved");
+        }
     };
     paint_workspace_tab_fill(ui, rect, &response, selected);
+    let dot = if unsaved {
+        WORKSPACE_TAB_UNSAVED_SPACE
+    } else {
+        0.0
+    };
     let Some(icon) = icon else {
         let (left, right) = WORKSPACE_TAB_PINNED_INSETS;
+        let left = left + dot;
         paint_workspace_tab_title(
             ui,
             rect,
@@ -10140,6 +10198,9 @@ fn workspace_tab(
             (left, right),
             Some(rect.center().x + (left - right) * 0.5),
         );
+        if unsaved {
+            paint_workspace_tab_unsaved(ui, egui::pos2(rect.left() + left - dot, rect.center().y));
+        }
         crate::icons::paint(
             ui.painter(),
             egui::pos2(rect.left() + 16.0, rect.center().y),
@@ -10150,15 +10211,19 @@ fn workspace_tab(
         return (response.on_hover_ui(title_on_hover), false);
     };
     // The title starts after the icon: as far left as its insets allow.
+    let (left, right) = WORKSPACE_TAB_INSETS;
     paint_workspace_tab_title(
         ui,
         rect,
         title,
         selected,
         preview,
-        WORKSPACE_TAB_INSETS,
+        (left + dot, right),
         Some(rect.left()),
     );
+    if unsaved {
+        paint_workspace_tab_unsaved(ui, egui::pos2(rect.left() + left, rect.center().y));
+    }
     crate::icons::paint(
         ui.painter(),
         egui::pos2(rect.left() + 16.0, rect.center().y),
