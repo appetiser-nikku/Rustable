@@ -2298,6 +2298,7 @@ impl Rustable {
                     if std::mem::take(&mut self.show_recovered_on_connect) {
                         self.show_query();
                     }
+                    self.start_on_editor();
                 }
                 Ok(Payload::Table {
                     details_loaded,
@@ -6070,7 +6071,12 @@ impl Rustable {
                             if let Some(range) = &tab.error_highlight {
                                 crate::editor::paint_query_error(ui, &output, range.clone());
                             }
-                            if tab.focus_editor && ui.is_enabled() {
+                            // The host's switcher or close prompt keeps the keyboard; the
+                            // editor takes it once that is gone.
+                            if tab.focus_editor
+                                && ui.is_enabled()
+                                && !crate::session_windows::close_confirmation_open(ui.ctx())
+                            {
                                 output.response.request_focus();
                                 tab.focus_editor = false;
                             }
@@ -6768,6 +6774,7 @@ impl Rustable {
                 );
                 ui.add_space(8.0);
                 ui.label("Choose a table or run a SQL query.");
+                self.empty_state_new_query(ui);
             });
             return;
         }

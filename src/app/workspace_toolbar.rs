@@ -1,6 +1,7 @@
 //! Workspace toolbar pieces: the connection bar's parts, the Settings menu,
-//! the unsaved-changes row, the sidebar's show/hide controls and the message
-//! shown in place of a workspace whose connection could not be established.
+//! the unsaved-changes row, the sidebar's show/hide controls, the message
+//! shown in place of a workspace whose connection could not be established,
+//! and the SQL editor a workspace with nothing else to show starts on.
 use super::*;
 
 const SIDEBAR_STRIP_WIDTH: f32 = 28.0;
@@ -651,6 +652,37 @@ impl Rustable {
         }
         if edit {
             self.request_connection_edit();
+        }
+    }
+
+    /// A connection that opens with nothing in its tab strip starts on its SQL
+    /// editor, with the keyboard in it: the draft kept for this connection if
+    /// there is one, an empty editor otherwise. A table or an editor that is
+    /// already open is left alone, and so is a workspace without SQL editors.
+    pub(super) fn start_on_editor(&mut self) {
+        if self.has_query_tabs()
+            && self.table_tabs.is_empty()
+            && !self.tabs.iter().any(|tab| tab.open)
+        {
+            self.show_query();
+        }
+    }
+
+    /// The empty workspace's way to an editor, under its two lines. Left out
+    /// where there is no SQL editor to open.
+    pub(super) fn empty_state_new_query(&mut self, ui: &mut egui::Ui) {
+        if self.view == View::Query || !self.browse.table.is_empty() || !self.has_query_tabs() {
+            return;
+        }
+        ui.add_space(12.0);
+        if crate::controls::new_button(ui, "New query", false)
+            .on_hover_text(format!(
+                "New query tab · {}",
+                crate::icons::shortcut(ui.ctx(), false, "T")
+            ))
+            .clicked()
+        {
+            self.new_tab();
         }
     }
 
@@ -1901,7 +1933,15 @@ mod tests {
         let ctx = egui::Context::default();
         let mut harness = narrow(workspace_app(&ctx), ctx);
         let painted = harness.frame(vec![]);
-        assert!(!painted.has("New query"), "{:?}", painted.texts);
+        // The only "New query" is the empty workspace's, under the toolbar.
+        assert!(
+            !painted
+                .texts
+                .iter()
+                .any(|(text, rect)| text == "New query" && rect.top() < 44.0),
+            "{:?}",
+            painted.texts
+        );
         for text in ["Items", "SQL", "Inspector", "More"] {
             assert!(painted.has(text), "{text:?}: {:?}", painted.texts);
         }
@@ -2449,5 +2489,210 @@ mod tests {
         assert!(harness.app.connect_attempt.is_none());
         let painted = harness.frame(vec![]);
         assert!(!painted.containing("Can't open") && painted.has("Items"));
+    }
+
+    /// A workspace on a SQLite file made by `schema`, connected and at rest.
+    fn opened(schema: &str, prepare: impl FnOnce(&mut Rustable)) -> (tempfile::TempDir, Harness) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("acme.db");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(schema)
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Rustable::with_optional_connection(&ctx, Preferences::default(), None, None);
+        app.child_window = true;
+        prepare(&mut app);
+        app.dispatch(Command::Open(Some(path)), Pending::Connect(None));
+        settle(&mut app);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        // The first table's rows, where there is a table.
+        settle(&mut app);
+        let harness = Harness::new(app, ctx, |app, ctx| {
+            app.toolbar(ctx);
+            app.render_workspace_frame(ctx);
+        });
+        (directory, harness)
+    }
+
+    fn open_editors(app: &Rustable) -> usize {
+        app.tabs.iter().filter(|tab| tab.open).count()
+    }
+
+    fn typed(text: &str) -> Vec<egui::Event> {
+        vec![egui::Event::Text(text.into())]
+    }
+
+    #[test]
+    fn a_connection_with_nothing_to_show_starts_on_an_empty_editor_with_the_keyboard_in_it() {
+        let (_directory, mut harness) = opened("", |_| {});
+        let app = &harness.app;
+        assert!(app.view == View::Query && app.table_tabs.is_empty());
+        assert_eq!(open_editors(app), 1);
+        assert!(app.tabs[app.tab].open && app.tabs[app.tab].sql.is_empty());
+        let painted = harness.frame(vec![]);
+        assert!(painted.has("SQL Query 1"), "{:?}", painted.texts);
+        assert!(!painted.has("Your results will appear here"));
+        // No click first: what is typed goes into the editor.
+        assert!(harness.ctx.memory(|memory| memory.focused().is_some()));
+        harness.frame(typed("select 1"));
+        assert_eq!(harness.app.tabs[harness.app.tab].sql, "select 1");
+    }
+
+    #[test]
+    fn the_editor_a_connection_starts_on_leaves_the_keyboard_to_the_hosts_switcher() {
+        let (_directory, mut harness) = opened("", |_| {});
+        // Connected while the host's switcher is open, with its search being typed in.
+        let host_popup = egui::Id::new((harness.ctx.viewport_id(), "close-confirmation-open"));
+        let ctx = harness.ctx.clone();
+        let tab = harness.app.tab;
+        ctx.memory_mut(|memory| {
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        });
+        harness.app.tabs[tab].focus_editor = true;
+        ctx.data_mut(|data| data.insert_temp(host_popup, true));
+        assert!(crate::session_windows::close_confirmation_open(&ctx));
+        harness.frame(vec![]);
+        harness.frame(typed("acme"));
+        assert!(ctx.memory(|memory| memory.focused().is_none()));
+        assert!(harness.app.tabs[tab].sql.is_empty());
+        // The switcher gone, the editor takes the keyboard as it would have.
+        ctx.data_mut(|data| data.insert_temp(host_popup, false));
+        harness.frame(vec![]);
+        harness.frame(typed("select 1"));
+        assert_eq!(harness.app.tabs[tab].sql, "select 1");
+    }
+
+    #[test]
+    fn a_connection_with_a_table_opens_that_table_and_no_editor() {
+        let (_directory, mut harness) =
+            opened("CREATE TABLE listings(id INTEGER PRIMARY KEY)", |_| {});
+        let app = &harness.app;
+        assert!(app.view == View::Data && app.browse.table == "listings");
+        assert_eq!((app.table_tabs.len(), open_editors(app)), (1, 0));
+        let painted = harness.frame(vec![]);
+        assert!(painted.has("listings") && !painted.has("SQL Query 1"));
+    }
+
+    #[test]
+    fn editors_open_before_the_connection_opened_are_left_as_they_were() {
+        let (_directory, harness) = opened("", |app| {
+            app.tabs = vec![
+                QueryTab::new("select 42".into()),
+                QueryTab::new(String::new()),
+            ];
+            app.tabs[1].tab_pinned = true;
+        });
+        let app = &harness.app;
+        assert_eq!((app.tabs.len(), open_editors(app)), (2, 2));
+        assert_eq!(app.tabs[0].sql, "select 42");
+        assert!(app.tabs[1].sql.is_empty() && app.tabs[1].tab_pinned);
+        assert!(app.tab == 0 && app.view == View::Data);
+    }
+
+    #[test]
+    fn the_draft_kept_for_a_connection_is_what_its_editor_starts_on() {
+        let (_directory, mut harness) = opened("", |app| {
+            let mut draft = QueryTab::new("select 7".into());
+            draft.open = false;
+            app.window_recovery.push(draft);
+        });
+        let app = &harness.app;
+        assert!(app.view == View::Query && app.window_recovery.is_empty());
+        assert_eq!((app.tabs.len(), open_editors(app)), (1, 1));
+        assert_eq!(app.tabs[0].sql, "select 7");
+        // Typing adds to the draft; it does not start a second editor over it.
+        harness.frame(vec![]);
+        assert!(harness.ctx.memory(|memory| memory.focused().is_some()));
+    }
+
+    #[test]
+    fn closing_the_last_tab_shows_the_empty_state_with_a_new_query_button() {
+        let (_directory, mut harness) = opened("", |_| {});
+        harness.frame(typed("select 1"));
+        let tab = harness.app.tab;
+        harness.app.close_tab(tab);
+        assert!(harness.app.view == View::Data && open_editors(&harness.app) == 0);
+
+        // The editor does not come back by itself.
+        harness.frame(vec![]);
+        let painted = harness.frame(vec![]);
+        assert!(harness.app.view == View::Data && open_editors(&harness.app) == 0);
+        let lines = [
+            "Your results will appear here",
+            "Choose a table or run a SQL query.",
+            "New query",
+        ];
+        for line in lines {
+            assert_eq!(painted.count(line), 1, "{line:?}: {:?}", painted.texts);
+        }
+        // One centred column: the two lines, then the button, at the shared height.
+        let [heading, hint, label] = lines.map(|line| painted.center(line));
+        assert!(
+            heading.y < hint.y && hint.y + 12.0 < label.y,
+            "{:?}",
+            painted.texts
+        );
+        let button = painted
+            .rects
+            .iter()
+            .map(|(rect, _)| *rect)
+            .find(|rect| rect.contains(label) && rect.height() < 40.0)
+            .expect("the button's frame");
+        assert!((button.height() - crate::controls::BUTTON_HEIGHT).abs() < 0.1);
+        // A centred line is painted from its middle: that is where its text starts.
+        let middle = painted
+            .texts
+            .iter()
+            .find(|(text, _)| text == lines[1])
+            .unwrap()
+            .1
+            .left();
+        assert!(
+            (button.center().x - middle).abs() < 1.0,
+            "{button:?} {middle}"
+        );
+        assert!(button.top() > hint.y + 12.0, "{button:?} {hint:?}");
+
+        // It opens a new, empty editor with the keyboard in it. The closed
+        // draft is kept for the reopen shortcut.
+        harness.click(label, egui::PointerButton::Primary);
+        let app = &harness.app;
+        assert!(app.view == View::Query && open_editors(app) == 1);
+        assert!(app.tabs[app.tab].sql.is_empty());
+        assert_eq!(app.closed_tabs.len(), 1);
+        assert_eq!(app.closed_tabs[0].sql, "select 1");
+        let painted = harness.frame(typed("select 2"));
+        assert_eq!(harness.app.tabs[harness.app.tab].sql, "select 2");
+        assert!(!painted.has("Your results will appear here") && !painted.has("New query"));
+    }
+
+    #[test]
+    fn a_workspace_without_sql_editors_gets_no_editor_and_no_button() {
+        let ctx = egui::Context::default();
+        let app = Rustable::specialized_preview(
+            &ctx,
+            "influx",
+            crate::document_connection::Engine::MongoDb,
+        );
+        assert!(!app.has_query_tabs());
+        let mut harness = Harness::new(app, ctx, |app, ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.empty_state_new_query(ui));
+        });
+        harness.app.start_on_editor();
+        assert!(harness.app.view == View::Data && open_editors(&harness.app) == 0);
+        let painted = harness.frame(vec![]);
+        assert!(!painted.has("New query"), "{:?}", painted.texts);
+
+        // The same call in a SQL workspace draws it, and not once a table shows.
+        let ctx = egui::Context::default();
+        let mut harness = Harness::new(workspace_app(&ctx), ctx, |app, ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.empty_state_new_query(ui));
+        });
+        assert!(harness.frame(vec![]).has("New query"));
+        harness.app.browse.table = "listings".into();
+        assert!(!harness.frame(vec![]).has("New query"));
     }
 }
