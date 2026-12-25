@@ -90,6 +90,9 @@ impl WindowRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CloseAction {
     Quit,
+    /// The window's close button with this many connections open, more than one,
+    /// and nothing to discard: asked once before they all close.
+    CloseAll(usize),
     Window(egui::ViewportId),
     Database(egui::ViewportId, usize),
     Reconnect(egui::ViewportId),
@@ -167,12 +170,48 @@ fn close_confirmation(
         ctx,
         match action {
             CloseAction::Quit => "Discard changes in all connections and quit?",
+            // Nothing is discarded: a question of its own.
+            CloseAction::CloseAll(open) => return close_all_confirmation(ctx, open),
             CloseAction::Window(_) => "Discard changes and close this connection?",
             CloseAction::Database(_, _) => "Discard changes and close this database?",
             CloseAction::Reconnect(_) => "Discard changes and reconnect?",
         },
         work_blocked,
     )
+}
+
+/// Asked before the window's close button closes several connections at once. It
+/// is laid out as the discard confirmation is.
+fn close_all_confirmation(ctx: &egui::Context, open: usize) -> Option<bool> {
+    let mut answer = None;
+    let frame = egui::Frame::popup(&ctx.style())
+        .inner_margin(16)
+        .corner_radius(16);
+    let modal = egui::Modal::new(egui::Id::new("close-all-connections"))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width(244.0);
+            ui.label(egui::RichText::new("Close Rustable?").strong());
+            ui.add_space(8.0);
+            ui.label(format!("{open} connections are open."));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let size = egui::vec2(118.0, crate::controls::BUTTON_HEIGHT);
+                for (label, choice) in [("Cancel", false), ("Close all", true)] {
+                    if ui
+                        .add_sized(size, egui::Button::new(label).corner_radius(14))
+                        .clicked()
+                    {
+                        answer = Some(choice);
+                    }
+                }
+            });
+        });
+    if modal.should_close() {
+        answer = Some(false);
+    }
+    answer
 }
 
 pub(crate) fn discard_confirmation(
@@ -844,7 +883,7 @@ impl SessionWindows {
         self.windows
             .iter()
             .filter(|window| match action {
-                CloseAction::Quit => true,
+                CloseAction::Quit | CloseAction::CloseAll(_) => true,
                 CloseAction::Window(id)
                 | CloseAction::Database(id, _)
                 | CloseAction::Reconnect(id) => window.id == id,
@@ -955,6 +994,9 @@ impl eframe::App for SessionWindows {
         }
         crate::updates::poll();
         let mut quit_requested = consume_quit(ctx) || crate::native_menu::take_requested();
+        // The window's own close button, which asks before it closes several
+        // connections. The quit shortcut and the menu's Quit do not.
+        let mut window_close = false;
         egui_extras::install_image_loaders(ctx);
         self.start_requests(ctx);
         // A workspace with nothing left to close, and the manager, still ask their
@@ -972,7 +1014,10 @@ impl eframe::App for SessionWindows {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     self.manager_open = false;
                 }
-                _ => quit_requested = true,
+                _ => {
+                    quit_requested = true;
+                    window_close = true;
+                }
             }
         }
         let mut closed_window = self.remove_closed(ctx);
@@ -1279,7 +1324,12 @@ impl eframe::App for SessionWindows {
             && let Some(action) = self.close_confirmation.take()
         {
             if answer {
-                if self.close_work_blocked(action) {
+                if let CloseAction::CloseAll(_) = action {
+                    // Checked again below, as any quit is: edits or work that began
+                    // meanwhile are asked about and not lost.
+                    quit_requested = true;
+                    window_close = false;
+                } else if self.close_work_blocked(action) {
                     self.close_confirmation = Some(action);
                 } else {
                     self.confirm_close(action, ctx);
@@ -1313,6 +1363,12 @@ impl eframe::App for SessionWindows {
                     }
                     None => self.open_manager(ctx),
                 }
+            } else if window_close && self.windows.len() > 1 {
+                // Nothing would be lost, but several connections would close at once.
+                self.quitting = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_confirmation = Some(CloseAction::CloseAll(self.windows.len()));
+                self.switcher = None;
             } else {
                 self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1719,10 +1775,15 @@ mod launcher_tests {
 
     #[test]
     fn close_confirmation_escape_cancels_and_enter_does_not_discard() {
-        for blocked in [false, true] {
+        // The question before several connections close answers to the same keys.
+        for (action, blocked) in [
+            (CloseAction::Quit, false),
+            (CloseAction::Quit, true),
+            (CloseAction::CloseAll(2), false),
+        ] {
             let ctx = egui::Context::default();
             let _ = ctx.run(Default::default(), |ctx| {
-                close_confirmation(ctx, CloseAction::Quit, blocked);
+                close_confirmation(ctx, action, blocked);
             });
             for (key, expected) in [(egui::Key::Enter, None), (egui::Key::Escape, Some(false))] {
                 let _ = ctx.run(
@@ -1736,12 +1797,7 @@ mod launcher_tests {
                         }],
                         ..Default::default()
                     },
-                    |ctx| {
-                        assert_eq!(
-                            close_confirmation(ctx, CloseAction::Quit, blocked),
-                            expected
-                        )
-                    },
+                    |ctx| assert_eq!(close_confirmation(ctx, action, blocked), expected),
                 );
             }
         }
@@ -2112,15 +2168,123 @@ mod launcher_tests {
         harness.frame(vec![]);
         let output = harness.frame(vec![]);
         assert!(painted(&output, "Discard changes in all connections and quit?").is_some());
+        // The one question: discarding is not followed by another about closing.
+        assert!(painted(&output, "Close Rustable?").is_none());
         harness.click(painted(&output, "Discard").unwrap().center());
         assert!(harness.manager.quitting);
         harness.frame(vec![]);
         assert!(harness.exited);
-        // With nothing unsaved the same button closes the app at once.
+        // With one connection and nothing unsaved the same button closes the app
+        // at once, as it does with none.
+        for open in [1, 0] {
+            let mut harness = Harness::new();
+            if open == 1 {
+                harness.open_demo("First");
+            }
+            harness.settle();
+            harness.close_requested = true;
+            harness.frame(vec![]);
+            assert!(harness.exited, "{open} open");
+            assert_eq!(harness.manager.close_confirmation, None);
+        }
+    }
+
+    #[test]
+    fn the_close_button_asks_before_it_closes_several_connections() {
+        let mut harness = Harness::new();
+        let ids = ["First", "Second", "Third"].map(|title| harness.open_demo(title));
+        harness.settle();
+        harness.manager.open_switcher();
+        // The window's own close button: nothing in the app asked for it.
+        harness.close_requested = true;
+        harness.frame(vec![]);
+        assert!(!harness.exited && !harness.manager.quitting);
+        assert_eq!(
+            harness.manager.close_confirmation,
+            Some(CloseAction::CloseAll(3))
+        );
+        // The question has the window to itself, and nothing is discarded by it.
+        assert!(harness.manager.switcher.is_none());
+        harness.frame(vec![]);
+        let output = harness.frame(vec![]);
+        assert!(painted(&output, "Close Rustable?").is_some());
+        assert!(painted(&output, "3 connections are open.").is_some());
+        assert!(painted(&output, "Discard").is_none());
+        // It holds the keyboard as the discard confirmation and the switcher do:
+        // no shortcut acts behind it, and Enter does not answer it.
+        assert!(close_confirmation_open(&harness.ctx));
+        harness.key(egui::Key::W, egui::Modifiers::COMMAND);
+        harness.key(egui::Key::N, egui::Modifiers::COMMAND);
+        harness.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(harness.ids(), ids);
+        assert!(harness.manager.switcher.is_none() && !harness.exited);
+        assert_eq!(
+            harness.manager.close_confirmation,
+            Some(CloseAction::CloseAll(3))
+        );
+        // Cancel, and Escape, leave everything open and give the keyboard back.
+        harness.click(painted(&output, "Cancel").unwrap().center());
+        assert_eq!(harness.manager.close_confirmation, None);
+        harness.frame(vec![]);
+        assert!(!close_confirmation_open(&harness.ctx));
+        harness.close_requested = true;
+        harness.frame(vec![]);
+        harness.frame(vec![]);
+        harness.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(harness.manager.close_confirmation, None);
+        harness.frame(vec![]);
+        assert_eq!(harness.ids(), ids);
+        assert!(!harness.exited && !harness.manager.quitting);
+        // Close all closes the app, without asking again.
+        harness.close_requested = true;
+        harness.frame(vec![]);
+        harness.frame(vec![]);
+        let output = harness.frame(vec![]);
+        harness.click(painted(&output, "Close all").unwrap().center());
+        assert!(harness.manager.quitting);
+        harness.frame(vec![]);
+        assert!(harness.exited);
+    }
+
+    #[test]
+    fn edits_made_known_after_the_question_are_asked_about_and_not_lost() {
         let mut harness = Harness::new();
         harness.open_demo("First");
+        harness.open_demo("Second");
         harness.settle();
         harness.close_requested = true;
+        harness.frame(vec![]);
+        assert_eq!(
+            harness.manager.close_confirmation,
+            Some(CloseAction::CloseAll(2))
+        );
+        harness.frame(vec![]);
+        let output = harness.frame(vec![]);
+        harness.manager.windows[1]
+            .app
+            .as_mut()
+            .unwrap()
+            .stage_change_for_test();
+        harness.click(painted(&output, "Close all").unwrap().center());
+        assert!(!harness.manager.quitting);
+        assert_eq!(harness.manager.close_confirmation, Some(CloseAction::Quit));
+        harness.frame(vec![]);
+        let output = harness.frame(vec![]);
+        assert!(painted(&output, "Discard changes in all connections and quit?").is_some());
+        assert!(painted(&output, "Close Rustable?").is_none());
+        harness.frame(vec![]);
+        assert!(!harness.exited);
+    }
+
+    #[test]
+    fn the_quit_shortcut_closes_several_connections_without_asking() {
+        let mut harness = Harness::new();
+        harness.open_demo("First");
+        harness.open_demo("Second");
+        harness.settle();
+        harness.key(egui::Key::Q, egui::Modifiers::COMMAND);
+        assert!(harness.manager.quitting);
+        assert_eq!(harness.manager.close_confirmation, None);
         harness.frame(vec![]);
         assert!(harness.exited);
     }
