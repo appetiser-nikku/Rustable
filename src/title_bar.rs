@@ -429,10 +429,13 @@ pub(crate) fn window_frame(ctx: &egui::Context) {
                 egui::Sense::CLICK | egui::Sense::DRAG,
             )
             .on_hover_cursor(cursor);
-        // On the press itself: the window system wants the button still down.
-        let pressed = response.is_pointer_button_down_on()
-            && ctx.input(|input| input.pointer.primary_pressed());
-        if let Some(pos) = response.interact_pointer_pos().filter(|_| pressed) {
+        // Once the pointer has moved with the button held, as the bar's own
+        // drag starts: by then a click on a window in the background has brought
+        // it forward. A window that is not the focused one is left alone, since
+        // an X11 window manager may never give the pointer back from it.
+        let focused = ctx.input(|input| input.viewport().focused != Some(false));
+        let started = focused && response.drag_started_by(egui::PointerButton::Primary);
+        if let Some(pos) = response.interact_pointer_pos().filter(|_| started) {
             ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
             hand_over(ctx, pos);
         }
@@ -455,13 +458,25 @@ mod tests {
     /// Where the test's one item stands in the bar.
     const ITEM_LEFT: f32 = 200.0;
 
-    #[derive(Default)]
     struct Window {
         maximized: bool,
         fullscreen: bool,
+        focused: bool,
         /// A dialog that keeps the app to itself is up.
         modal: bool,
         system: bool,
+    }
+
+    impl Default for Window {
+        fn default() -> Self {
+            Self {
+                maximized: false,
+                fullscreen: false,
+                focused: true,
+                modal: false,
+                system: false,
+            }
+        }
     }
 
     struct Harness {
@@ -496,7 +511,7 @@ mod tests {
         fn frame(&mut self, events: Vec<egui::Event>) -> Frame {
             self.time += 0.05;
             let viewport = egui::ViewportInfo {
-                focused: Some(true),
+                focused: Some(self.window.focused),
                 maximized: Some(self.window.maximized),
                 fullscreen: Some(self.window.fullscreen),
                 ..Default::default()
@@ -571,6 +586,13 @@ mod tests {
         fn drag(&mut self, from: egui::Pos2) -> Vec<egui::ViewportCommand> {
             let mut commands = self.frame(vec![egui::Event::PointerMoved(from)]).commands;
             commands.extend(self.frame(vec![Self::button(from, true)]).commands);
+            commands.extend(self.drag_on(from));
+            commands
+        }
+
+        /// Move the pointer away from where the button went down, still held.
+        fn drag_on(&mut self, from: egui::Pos2) -> Vec<egui::ViewportCommand> {
+            let mut commands = Vec::new();
             for step in 1..=3 {
                 let pos = from + egui::vec2(12.0 * step as f32, 4.0);
                 commands.extend(self.frame(vec![egui::Event::PointerMoved(pos)]).commands);
@@ -744,10 +766,11 @@ mod tests {
             harness.frame(vec![egui::Event::PointerMoved(pos)]);
             let hover = harness.frame(vec![]);
             assert_eq!(hover.cursor, cursor, "{pos:?}");
-            // On the press itself, and once.
+            // A press there is not yet a resize; a drag is, once.
             let press = harness.frame(vec![Harness::button(pos, true)]);
+            assert_eq!(press.commands, [], "{pos:?}");
             assert_eq!(
-                press.commands,
+                harness.drag_on(pos),
                 [egui::ViewportCommand::BeginResize(direction)],
                 "{pos:?}"
             );
@@ -779,14 +802,12 @@ mod tests {
                     ),
                     "{pos:?}"
                 );
-                let press = harness.frame(vec![Harness::button(pos, true)]);
+                let sent = harness.drag(pos);
                 assert!(
-                    !press
-                        .commands
+                    !sent
                         .iter()
                         .any(|command| matches!(command, egui::ViewportCommand::BeginResize(_))),
-                    "{pos:?}: {:?}",
-                    press.commands
+                    "{pos:?}: {sent:?}"
                 );
             }
         }
@@ -846,13 +867,60 @@ mod tests {
         assert_eq!(harness.drag(empty()), [egui::ViewportCommand::StartDrag]);
         harness.frame(vec![]);
         let edge = egui::pos2(SIZE.x - 2.0, SIZE.y / 2.0);
-        harness.frame(vec![egui::Event::PointerMoved(edge)]);
         assert_eq!(
-            harness.frame(vec![Harness::button(edge, true)]).commands,
+            harness.drag(edge),
             [egui::ViewportCommand::BeginResize(
                 egui::viewport::ResizeDirection::East
             )]
         );
+    }
+
+    #[test]
+    fn a_window_in_the_background_is_not_resized_by_the_press_that_brings_it_forward() {
+        let mut harness = Harness::new();
+        harness.window.focused = false;
+        harness.frame(vec![]);
+        let edge = egui::pos2(SIZE.x - 2.0, SIZE.y / 2.0);
+        assert_eq!(harness.drag(edge), []);
+        harness.frame(vec![Harness::button(edge, false)]);
+        // Forward again, the same drag resizes.
+        harness.window.focused = true;
+        harness.frame(vec![]);
+        assert_eq!(
+            harness.drag(edge),
+            [egui::ViewportCommand::BeginResize(
+                egui::viewport::ResizeDirection::East
+            )]
+        );
+    }
+
+    #[test]
+    fn the_maximize_button_shows_the_restore_glyph_while_the_window_is_maximized() {
+        let mut harness = Harness::new();
+        let maximize = window_buttons_at(bar())[1].center();
+        // The icon drawn at the button, by the name of its artwork.
+        let drawn = |harness: &mut Harness| {
+            let frame = harness.frame(vec![]);
+            ["square", "copy"].map(|name| {
+                let Ok(egui::load::TexturePoll::Ready { texture }) = harness.ctx.try_load_texture(
+                    &format!("bytes://lucide/{name}.svg"),
+                    egui::TextureOptions::LINEAR,
+                    egui::load::SizeHint::Width(16),
+                ) else {
+                    return false;
+                };
+                frame.shapes.iter().any(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Mesh(mesh)
+                        if mesh.texture_id == texture.id
+                            && mesh.calc_bounds().center().distance(maximize) < 0.6)
+                })
+            })
+        };
+        assert_eq!(drawn(&mut harness), [true, false]);
+        harness.window.maximized = true;
+        assert_eq!(drawn(&mut harness), [false, true]);
+        harness.window.maximized = false;
+        assert_eq!(drawn(&mut harness), [true, false]);
     }
 
     #[test]

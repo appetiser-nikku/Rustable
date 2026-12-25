@@ -3751,9 +3751,15 @@ mod launcher_tests {
             (egui::pos2(size.x - 2.0, size.y - 2.0), To::SouthEast),
             (egui::pos2(2.0, 2.0), To::NorthWest),
         ] {
+            let inward = (size.to_pos2() / 2.0 - pos).normalized() * 12.0;
             let sent = play(
                 &mut harness,
-                vec![egui::Event::PointerMoved(pos), press(pos, true)],
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    press(pos, true),
+                    egui::Event::PointerMoved(pos + inward),
+                    egui::Event::PointerMoved(pos + inward * 2.0),
+                ],
             );
             assert_eq!(
                 sent,
