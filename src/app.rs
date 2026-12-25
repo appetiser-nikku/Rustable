@@ -10057,10 +10057,28 @@ const WORKSPACE_TAB_INSETS: (f32, f32) = (28.0, 30.0);
 const WORKSPACE_TAB_UNSAVED_SPACE: f32 = 6.5;
 const WORKSPACE_TAB_UNSAVED_DOT_RADIUS: f32 = 3.0;
 
+/// How strong the title of a strip tab that is not on screen is, of the full text
+/// colour: quieter, and still well above 4.5 to 1 on the strip in the light and dark
+/// themes.
+const WORKSPACE_TAB_QUIET: f32 = 0.8;
+
+/// The ink of a strip tab's title: full strength on the tab on screen, quieter on the
+/// rest. The Solarized palette's body tone is as quiet as text gets on the strip
+/// there, so its tab on screen has the palette's emphasised tone instead.
+fn workspace_tab_ink(visuals: &egui::Visuals, selected: bool) -> Color32 {
+    match (crate::solarized::is_active(visuals), selected) {
+        (true, true) => visuals.strong_text_color(),
+        (true, false) | (false, true) => visuals.text_color(),
+        (false, false) => visuals.text_color().gamma_multiply(WORKSPACE_TAB_QUIET),
+    }
+}
+
 /// What a strip tab shows beside its title and its icon.
 #[derive(Clone, Copy)]
 struct WorkspaceTabMarks {
     selected: bool,
+    /// The pointer is over the tab, its close control included.
+    hovered: bool,
     closable: bool,
     /// A table that the next table opened would replace: its title is in italics.
     preview: bool,
@@ -10157,6 +10175,7 @@ fn workspace_tab(
 ) -> (egui::Response, bool) {
     let WorkspaceTabMarks {
         selected,
+        hovered,
         closable,
         preview,
         unsaved,
@@ -10180,7 +10199,7 @@ fn workspace_tab(
             ui.weak("Not saved");
         }
     };
-    paint_workspace_tab_fill(ui, rect, &response, selected);
+    paint_workspace_strip_tab_fill(ui, rect, selected, hovered);
     let dot = if unsaved {
         WORKSPACE_TAB_UNSAVED_SPACE
     } else {
@@ -10230,7 +10249,7 @@ fn workspace_tab(
         icon,
         WORKSPACE_TAB_ICON_SIZE,
         if selected {
-            ui.visuals().text_color()
+            workspace_tab_ink(ui.visuals(), true)
         } else {
             ui.visuals().weak_text_color()
         },
@@ -10305,8 +10324,37 @@ fn paint_workspace_tab_fill(
     response: &egui::Response,
     selected: bool,
 ) {
-    let dark = ui.visuals().dark_mode;
-    let (fill, outline) = match (dark, selected, response.hovered()) {
+    let (fill, outline) = workspace_tab_fill(ui.visuals(), selected, response.hovered());
+    paint_workspace_tab_shape(ui, rect, fill, outline, selected);
+}
+
+/// A strip tab's shape. Only the tab on screen has a fill of its own, with its
+/// outline. A tab under the pointer has a lighter one, and the rest have none: the
+/// strip shows through, and their shape is there for the pointer alone.
+fn paint_workspace_strip_tab_fill(ui: &egui::Ui, rect: egui::Rect, selected: bool, hovered: bool) {
+    let visuals = ui.visuals();
+    let (mut fill, outline) = workspace_tab_fill(visuals, selected, hovered);
+    if !selected {
+        fill = if !hovered {
+            Color32::TRANSPARENT
+        } else if crate::solarized::is_active(visuals) {
+            // Halfway to the fill of the tab on screen, which these themes also
+            // give a tab under the pointer.
+            visuals.faint_bg_color.lerp_to_gamma(fill, 0.5)
+        } else {
+            fill
+        };
+    }
+    paint_workspace_tab_shape(ui, rect, fill, outline, selected);
+}
+
+/// The fill and the outline colour of a tab that always has a fill.
+fn workspace_tab_fill(
+    visuals: &egui::Visuals,
+    selected: bool,
+    hovered: bool,
+) -> (Color32, Color32) {
+    let (fill, outline) = match (visuals.dark_mode, selected, hovered) {
         (true, true, _) => (78, 96),
         (true, false, true) => (64, 82),
         (true, false, false) => (59, 59),
@@ -10314,18 +10362,27 @@ fn paint_workspace_tab_fill(
         (false, false, true) => (240, 192),
         (false, false, false) => (210, 210),
     };
-    let (fill, outline) = if crate::solarized::is_active(ui.visuals()) {
+    if crate::solarized::is_active(visuals) {
         (
-            if selected || response.hovered() {
-                ui.visuals().panel_fill
+            if selected || hovered {
+                visuals.panel_fill
             } else {
-                ui.visuals().faint_bg_color
+                visuals.faint_bg_color
             },
-            ui.visuals().widgets.noninteractive.bg_stroke.color,
+            visuals.widgets.noninteractive.bg_stroke.color,
         )
     } else {
         (Color32::from_gray(fill), Color32::from_gray(outline))
-    };
+    }
+}
+
+fn paint_workspace_tab_shape(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    fill: Color32,
+    outline: Color32,
+    selected: bool,
+) {
     ui.painter().rect(
         rect,
         10.0,
@@ -10341,8 +10398,9 @@ fn paint_workspace_tab_fill(
 
 /// The title between the tab's insets, cut short with an ellipsis when it is too long.
 /// With `lead`, a strip tab's title: centred on that x while it fits there, as near to
-/// it as the insets allow when it does not, and from the left inset once it is cut short.
-/// Without, centred between the insets either way.
+/// it as the insets allow when it does not, and from the left inset once it is cut short;
+/// and quieter while the tab is not on screen.
+/// Without, centred between the insets either way, in the text colour.
 fn paint_workspace_tab_title(
     ui: &egui::Ui,
     rect: egui::Rect,
@@ -10356,6 +10414,11 @@ fn paint_workspace_tab_title(
         rect.min + egui::vec2(left_inset, 0.0),
         rect.max - egui::vec2(right_inset, 0.0),
     );
+    let color = if lead.is_some() {
+        workspace_tab_ink(ui.visuals(), selected)
+    } else {
+        ui.visuals().text_color()
+    };
     let mut job = egui::text::LayoutJob::simple_singleline(
         title.to_owned(),
         egui::FontId::new(
@@ -10366,7 +10429,7 @@ fn paint_workspace_tab_title(
                 egui::FontFamily::Proportional
             },
         ),
-        ui.visuals().text_color(),
+        color,
     );
     for section in &mut job.sections {
         section.format.italics = preview;
@@ -10387,7 +10450,7 @@ fn paint_workspace_tab_title(
     }
     ui.painter()
         .with_clip_rect(text_rect.intersect(ui.clip_rect()))
-        .galley(pos, galley, ui.visuals().text_color());
+        .galley(pos, galley, color);
 }
 
 fn field_value_menu(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) -> egui::Response {

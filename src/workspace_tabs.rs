@@ -78,6 +78,8 @@ pub(super) struct StripOrder {
     showing_out: Option<f32>,
     /// The tab that took the strip's last click, unless a close control took it.
     clicked: Option<StripTab>,
+    /// Where a click on a scroll arrow is taking the strip.
+    scroll_to: Option<ArrowGlide>,
 }
 
 /// What decides where the tab showing stands in the strip. While none of it changes,
@@ -104,7 +106,22 @@ struct StripMenu {
     any: bool,
 }
 
+/// A click on a scroll arrow glides the strip's scrolling part from one offset to
+/// another. The strip moves it itself: a click more while it glides is a tab more.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ArrowGlide {
+    from: f32,
+    to: f32,
+    /// When the click came, in the time of the input.
+    since: f64,
+}
+
+/// How long the strip takes to move a tab along after a click on a scroll arrow.
+const WORKSPACE_TAB_ARROW_GLIDE: f64 = 0.15;
+
 const WORKSPACE_TAB_HEIGHT: f32 = 28.0;
+/// The two scroll arrows are as large as the new-tab control after them.
+const WORKSPACE_TAB_ARROW_SIZE: f32 = 24.0;
 
 fn workspace_tab_count_width(count: usize) -> f32 {
     // Eight points for each digit of the count.
@@ -152,21 +169,33 @@ fn workspace_tab_divider(ui: &egui::Ui, line: egui::Rect) {
     );
 }
 
+/// Thin line between two neighbouring tabs that have no fill, in the gap between them:
+/// the divider's rule, and shorter than the divider.
+fn workspace_tab_hairline(ui: &egui::Ui, gap: egui::Rangef, tab: egui::Rect) {
+    ui.painter().vline(
+        gap.center() - 0.5,
+        tab.shrink2(egui::vec2(0.0, 8.0)).y_range(),
+        Stroke::new(1.0_f32, ui.visuals().weak_text_color().gamma_multiply(0.7)),
+    );
+}
+
 /// Opens the list of every tab; the strip itself only shows the ones that fit.
 /// Drawn only while the strip scrolls: tabs that are all in view need no list.
+/// It recedes as a tab that is not on screen does.
 fn workspace_tab_count_button(ui: &mut egui::Ui, count: usize) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(workspace_tab_count_width(count), WORKSPACE_TAB_HEIGHT),
         egui::Sense::click(),
     );
-    paint_workspace_tab_insets(
+    paint_workspace_strip_tab_fill(ui, rect, false, response.hovered());
+    paint_workspace_tab_title(
         ui,
         rect,
-        &response,
         &count.to_string(),
         false,
         false,
         (10.0, 24.0),
+        Some(rect.center().x - 7.0),
     );
     crate::icons::paint(
         ui.painter(),
@@ -734,6 +763,7 @@ impl Rustable {
                     showing_at,
                     showing_out,
                     clicked,
+                    scroll_to,
                     ..
                 } = &mut order;
                 let (count, pinned) = (slots.len(), *pinned);
@@ -791,15 +821,17 @@ impl Rustable {
                         (boundary, fixed_taken, taken, tab_width, content_width)
                     };
                     let mut measured = measure(strip_width, (fixed, fixed_total, scrolled_total));
-                    // The all-tabs control is drawn only while the tabs do not all fit.
-                    // That is decided in the width the strip has without the control, so
-                    // drawing it is never what makes the tabs overflow, and leaving it
-                    // out never what makes them fit.
+                    // The scroll arrows and the all-tabs control are drawn only while the
+                    // tabs do not all fit. That is decided in the width the strip has
+                    // without them, so drawing them is never what makes the tabs
+                    // overflow, and leaving them out never what makes them fit.
                     let (_, fixed_taken, _, _, content_width) = measured;
                     let all_tabs = content_width > strip_width - fixed_taken;
                     if all_tabs {
-                        strip_width = (room - (workspace_tab_count_width(count) + spacing))
-                            .max(WORKSPACE_TAB_MIN_WIDTH);
+                        let controls = 2.0 * (WORKSPACE_TAB_ARROW_SIZE + spacing)
+                            + workspace_tab_count_width(count)
+                            + spacing;
+                        strip_width = (room - controls).max(WORKSPACE_TAB_MIN_WIDTH);
                         // The narrower strip may keep fewer pinned tabs at its left end:
                         // the last of them scroll, a step or two and not a pass anew.
                         let pin_room = workspace_tab_pin_room(strip_width, spacing);
@@ -851,10 +883,26 @@ impl Rustable {
                         },
                         any: unpinned > 0,
                     };
+                    // The tab drawn before this one: where it is in the strip, where it
+                    // ends, and whether it has no fill.
+                    let mut before: Option<(usize, f32, bool)> = None;
                     let mut draw = |ui: &mut egui::Ui, position: usize, rect: egui::Rect| {
                         let slot = slots[position];
                         let unsaved = self.write_strip_title(slot, title);
                         let tab_pinned = position < pinned;
+                        let selected = showing == Some(slot.tab);
+                        let hovered = ui.rect_contains_pointer(rect);
+                        // Two neighbours with no fill are told apart by a hairline.
+                        // The divider does that where the pinned tabs end.
+                        let plain = !selected && !hovered;
+                        if let Some((position_before, ends, true)) = before
+                            && plain
+                            && position_before + 1 == position
+                            && rect.left() - ends <= spacing + 0.5
+                        {
+                            workspace_tab_hairline(ui, egui::Rangef::new(ends, rect.left()), rect);
+                        }
+                        before = Some((position, rect.right(), plain));
                         // A pinned tab shows its pin where the others show what they are.
                         let icon = (!tab_pinned).then(|| self.strip_tab_icon(slot, tab_objects));
                         let response = ui.interact(
@@ -868,7 +916,8 @@ impl Rustable {
                             title,
                             icon,
                             WorkspaceTabMarks {
-                                selected: showing == Some(slot.tab),
+                                selected,
+                                hovered,
                                 closable,
                                 preview: self.strip_slot_preview(slot),
                                 unsaved,
@@ -935,7 +984,32 @@ impl Rustable {
                             ui.add_space(-spacing);
                         }
                     }
-                    egui::ScrollArea::horizontal()
+                    // A click on an arrow glides the strip a tab along. The wheel
+                    // takes over at once.
+                    let mut glide_at = None;
+                    if let Some(glide) = *scroll_to {
+                        let (now, wheel) = ui.input(|input| {
+                            (input.time, input.smooth_scroll_delta != egui::Vec2::ZERO)
+                        });
+                        let gone = ((now - glide.since) / WORKSPACE_TAB_ARROW_GLIDE) as f32;
+                        if !all_tabs || wheel {
+                            *scroll_to = None;
+                        } else if gone < 1.0 {
+                            glide_at = Some(egui::lerp(
+                                glide.from..=glide.to,
+                                egui::emath::ease_in_ease_out(gone),
+                            ));
+                            ui.ctx().request_repaint();
+                        } else {
+                            glide_at = Some(glide.to);
+                            *scroll_to = None;
+                        }
+                    }
+                    let mut scroll_area = egui::ScrollArea::horizontal();
+                    if let Some(offset) = glide_at {
+                        scroll_area = scroll_area.horizontal_scroll_offset(offset);
+                    }
+                    let scrolled = scroll_area
                         .id_salt(("workspace-tabs", key))
                         .max_width(strip_width - fixed_taken)
                         // Never animate a scrollbar into the strip: its height moves
@@ -997,6 +1071,11 @@ impl Rustable {
                                     .max(0.0)
                             });
                             let reveal = reveal_showing || (laid_out_anew && showing_out.is_some());
+                            if reveal {
+                                // The tab that comes on screen is brought into view,
+                                // wherever an arrow was taking the strip.
+                                *scroll_to = None;
+                            }
                             if reveal && let Some((x, width)) = showing_place {
                                 ui.scroll_to_rect(place(x, width), None);
                             }
@@ -1008,6 +1087,39 @@ impl Rustable {
                             .then_some(out);
                         });
                     if all_tabs {
+                        // Where the strip is, or is going: a tab further on with each
+                        // click, as far as there are tabs on that side.
+                        let end = (scrolled.content_size.x - scrolled.inner_rect.width()).max(0.0);
+                        let offset = scrolled.state.offset.x;
+                        let at = scroll_to.map_or(offset, |glide| glide.to).min(end);
+                        for (forward, icon, hint) in [
+                            (false, "chevron-left", "Scroll the tabs left"),
+                            (true, "chevron-right", "Scroll the tabs right"),
+                        ] {
+                            let more = if forward { at < end - 0.5 } else { at > 0.5 };
+                            let arrow = ui
+                                .add_enabled(more, |ui: &mut egui::Ui| {
+                                    crate::icons::button(
+                                        ui,
+                                        icon,
+                                        egui::Vec2::splat(WORKSPACE_TAB_ARROW_SIZE),
+                                        false,
+                                    )
+                                })
+                                .on_hover_text(hint);
+                            arrow.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::WidgetType::Button, more, hint)
+                            });
+                            if arrow.clicked() {
+                                let by = if forward { step } else { -step };
+                                *scroll_to = Some(ArrowGlide {
+                                    from: offset,
+                                    to: (at + by).clamp(0.0, end),
+                                    since: ui.input(|input| input.time),
+                                });
+                                ui.ctx().request_repaint();
+                            }
+                        }
                         let all_tabs = workspace_tab_count_button(ui, count);
                         egui::Popup::menu(&all_tabs)
                             // A click on the list's scroll bar must not dismiss it.
@@ -1174,13 +1286,15 @@ mod tests {
             .map(|(_, rect)| rect)
     }
 
-    /// Where the strip's dividers are painted, left to right: its only upright lines.
-    fn dividers(output: &egui::FullOutput) -> Vec<f32> {
+    /// Where the strip's upright lines of this height are painted, left to right.
+    fn upright_lines(output: &egui::FullOutput, height: f32) -> Vec<f32> {
         let mut lines: Vec<_> = painted(output)
             .into_iter()
             .filter_map(|shape| match shape {
                 egui::Shape::LineSegment { points, .. }
-                    if points[0].x == points[1].x && points[0].y < 50.0 =>
+                    if points[0].x == points[1].x
+                        && points[0].y < 50.0
+                        && ((points[1].y - points[0].y).abs() - height).abs() < 0.01 =>
                 {
                     Some(points[0].x)
                 }
@@ -1189,6 +1303,21 @@ mod tests {
             .collect();
         lines.sort_by(f32::total_cmp);
         lines
+    }
+
+    /// The height of the divider that ends the pinned tabs, and of the shorter
+    /// hairline between two tabs that have no fill.
+    const DIVIDER: f32 = 16.0;
+    const HAIRLINE: f32 = 12.0;
+
+    /// Where the strip's dividers are painted, left to right.
+    fn dividers(output: &egui::FullOutput) -> Vec<f32> {
+        upright_lines(output, DIVIDER)
+    }
+
+    /// Where the hairlines between tabs with no fill are painted, left to right.
+    fn hairlines(output: &egui::FullOutput) -> Vec<f32> {
+        upright_lines(output, HAIRLINE)
     }
 
     /// How each of the strip's dividers stands out from what is painted behind it, as a
@@ -1222,7 +1351,10 @@ mod tests {
             let egui::Shape::LineSegment { points, stroke } = &clipped.shape else {
                 continue;
             };
-            if points[0].x != points[1].x || points[0].y > 50.0 {
+            if points[0].x != points[1].x
+                || points[0].y > 50.0
+                || (points[1].y - points[0].y).abs() != DIVIDER
+            {
                 continue;
             }
             let middle = points[0] + (points[1] - points[0]) / 2.0;
@@ -2058,7 +2190,9 @@ mod tests {
             strip.app.set_strip_tab_pinned(pinned, true);
             let query = strip.query();
             let visuals = strip.ctx.style().visuals.clone();
-            let (quiet, plain) = (visuals.weak_text_color(), visuals.text_color());
+            // The tab on screen has the ink of its title: the theme's text colour, or
+            // the emphasised tone of a Solarized palette.
+            let (quiet, plain) = (visuals.weak_text_color(), workspace_tab_ink(&visuals, true));
             assert_ne!(quiet, plain, "{appearance:?}");
             let kinds = [
                 ("orders", "sheet", orders),
@@ -2244,6 +2378,380 @@ mod tests {
             .collect()
     }
 
+    /// The fill and outline of the tab-shaped background at `rect`.
+    fn tab_shape(output: &egui::FullOutput, rect: egui::Rect) -> (Color32, Stroke) {
+        painted(output)
+            .into_iter()
+            .find_map(|shape| match shape {
+                egui::Shape::Rect(shape) if shape.rect == rect => Some((shape.fill, shape.stroke)),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    /// `above` as it is seen over `below`: laid over it with its own opacity.
+    fn over(above: Color32, below: Color32) -> Color32 {
+        let through = (255 - above.a()) as f32 / 255.0;
+        let channel = |above: u8, below: u8| (above as f32 + below as f32 * through).round() as u8;
+        Color32::from_rgb(
+            channel(above.r(), below.r()),
+            channel(above.g(), below.g()),
+            channel(above.b(), below.b()),
+        )
+    }
+
+    /// The contrast of two opaque colours, as a ratio of relative luminances.
+    fn contrast(one: Color32, other: Color32) -> f32 {
+        let luminance = |color: Color32| {
+            let linear = |channel: u8| {
+                let channel = channel as f32 / 255.0;
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+        };
+        let (one, other) = (luminance(one), luminance(other));
+        (one.max(other) + 0.05) / (one.min(other) + 0.05)
+    }
+
+    #[test]
+    fn a_tab_that_is_not_on_screen_has_no_fill_and_quieter_ink_in_every_theme() {
+        for (appearance, strip_fill) in [
+            (Appearance::Dark, Some(Color32::from_rgb(48, 48, 48))),
+            (Appearance::Light, Some(Color32::from_rgb(226, 228, 231))),
+            (Appearance::SolarizedDark, None),
+            (Appearance::SolarizedLight, None),
+        ] {
+            let mut strip = strip();
+            strip.width = 1280.0;
+            apply_theme(&strip.ctx, appearance);
+            let visuals = strip.ctx.style().visuals.clone();
+            let strip_fill = strip_fill.unwrap_or(visuals.faint_bg_color);
+            let solarized = appearance.solarized();
+            let pinned = strip.table("pinned");
+            strip.app.set_strip_tab_pinned(pinned, true);
+            strip.table("orders");
+            strip.query();
+            let showing = strip.table("customers");
+            let output = strip.settled();
+
+            // The tab on screen has a fill of its own and an outline, and stands
+            // out from the strip by both.
+            let on_screen = tab_rect(&output, "customers").unwrap();
+            let (fill, outline) = tab_shape(&output, on_screen);
+            assert_eq!(fill.a(), 255, "{appearance:?}");
+            assert_ne!(fill, strip_fill, "{appearance:?}");
+            assert_eq!(outline.width, 1.0);
+            assert!(
+                contrast(outline.color, strip_fill) >= 1.4,
+                "{appearance:?}: {}",
+                contrast(outline.color, strip_fill)
+            );
+            // Its title has the full strength of the theme's text.
+            let ink = text_colour(&output, "customers").unwrap();
+            assert_eq!(
+                ink,
+                if solarized {
+                    visuals.strong_text_color()
+                } else {
+                    visuals.text_color()
+                },
+                "{appearance:?}"
+            );
+            assert_eq!(ink.a(), 255);
+            let strongest = contrast(ink, fill);
+            assert!(strongest >= 4.5, "{appearance:?}: {strongest}");
+            assert_eq!(tab_icon(&strip, &output, "customers").2, ink);
+
+            // The others have none, pinned or not: the strip shows through.
+            for title in ["pinned", "orders", "SQL Query 1"] {
+                let tab = tab_rect(&output, title).unwrap();
+                assert_eq!(
+                    tab_shape(&output, tab),
+                    (Color32::TRANSPARENT, Stroke::NONE),
+                    "{appearance:?}: {title}"
+                );
+                // Their titles are quieter than the one on screen, and still read
+                // on the bare strip: 4.5 to 1, or all the palette's body text has.
+                let quiet = over(text_colour(&output, title).unwrap(), strip_fill);
+                let reads = contrast(quiet, strip_fill);
+                assert!(
+                    reads < contrast(ink, strip_fill),
+                    "{appearance:?}: {title} {reads}"
+                );
+                if solarized {
+                    assert_eq!(quiet, visuals.text_color(), "{appearance:?}: {title}");
+                } else {
+                    assert!(reads >= 4.5, "{appearance:?}: {title} {reads}");
+                    assert_ne!(quiet, visuals.text_color());
+                }
+                // Their icons are quieter still, as they were.
+                assert_eq!(
+                    tab_icon(&strip, &output, title).2,
+                    visuals.weak_text_color(),
+                    "{appearance:?}: {title}"
+                );
+            }
+
+            // Under the pointer a tab gets a light fill: not the strip's, and not
+            // the fill of the tab on screen. Its title still reads on it.
+            let orders = tab_rect(&output, "orders").unwrap();
+            strip.frame(vec![egui::Event::PointerMoved(orders.center())]);
+            let output = strip.frame(vec![]);
+            let (light, outline) = tab_shape(&output, orders);
+            assert_eq!(light.a(), 255, "{appearance:?}");
+            assert!(light != strip_fill && light != fill, "{appearance:?}");
+            assert_eq!(outline, Stroke::NONE);
+            let reads = contrast(over(text_colour(&output, "orders").unwrap(), light), light);
+            assert!(
+                reads >= if solarized { 3.5 } else { 4.5 },
+                "{appearance:?}: {reads}"
+            );
+            // Over its close control it is still under the pointer.
+            let close = egui::pos2(orders.right() - 19.0, orders.center().y);
+            strip.frame(vec![egui::Event::PointerMoved(close)]);
+            assert_eq!(tab_shape(&strip.frame(vec![]), orders).0, light);
+            // The pointer gone, the fill goes; the tab on screen keeps its own.
+            strip.frame(vec![egui::Event::PointerGone]);
+            let output = strip.frame(vec![]);
+            assert_eq!(tab_shape(&output, orders).0, Color32::TRANSPARENT);
+            assert_eq!(tab_shape(&output, on_screen).0, fill);
+            assert_eq!(strip.app.showing_strip_tab(), Some(showing));
+        }
+    }
+
+    #[test]
+    fn neighbours_with_no_fill_are_told_apart_by_a_hairline() {
+        let mut strip = strip();
+        strip.width = 1280.0;
+        let spacing = ui_spacing(&strip);
+        let names = ["alpha", "beta", "gamma", "delta", "epsilon"];
+        let tabs = names.map(|name| strip.table(name));
+        strip.app.set_strip_tab_pinned(tabs[0], true);
+        strip.app.set_strip_tab_pinned(tabs[1], true);
+        // Pinned alpha and beta, the divider, then gamma, delta and epsilon.
+        let gaps = |output: &egui::FullOutput| -> Vec<(&str, &str)> {
+            let lines = hairlines(output);
+            let found: Vec<_> = names
+                .windows(2)
+                .filter(|pair| {
+                    let (before, after) = (
+                        tab_rect(output, pair[0]).unwrap(),
+                        tab_rect(output, pair[1]).unwrap(),
+                    );
+                    lines
+                        .iter()
+                        .any(|x| *x > before.right() && *x < after.left())
+                })
+                .map(|pair| (pair[0], pair[1]))
+                .collect();
+            // Each hairline is in the middle of a gap between two tabs.
+            assert_eq!(found.len(), lines.len(), "{lines:?}");
+            found
+        };
+        // The last tab is on screen: no hairline beside it, none where the divider
+        // is, and none before the first tab or after the last.
+        let output = strip.settled();
+        assert_eq!(gaps(&output), [("alpha", "beta"), ("gamma", "delta")]);
+        assert_eq!(dividers(&output).len(), 1);
+        let (alpha, beta) = (
+            tab_rect(&output, "alpha").unwrap(),
+            tab_rect(&output, "beta").unwrap(),
+        );
+        let line = hairlines(&output)[0];
+        assert_eq!(line, alpha.right() + spacing / 2.0 - 0.5);
+        assert!(line < beta.left());
+        // A pinned tab on screen: none beside that one either.
+        strip.app.activate_strip_tab(tabs[1]);
+        let output = strip.settled();
+        assert_eq!(gaps(&output), [("gamma", "delta"), ("delta", "epsilon")]);
+        strip.app.activate_strip_tab(tabs[0]);
+        let output = strip.settled();
+        assert_eq!(gaps(&output), [("gamma", "delta"), ("delta", "epsilon")]);
+        // Nor beside the tab under the pointer.
+        let delta = tab_rect(&output, "delta").unwrap();
+        strip.frame(vec![egui::Event::PointerMoved(delta.center())]);
+        let output = strip.frame(vec![]);
+        assert!(gaps(&output).is_empty(), "{:?}", gaps(&output));
+        let epsilon = tab_rect(&output, "epsilon").unwrap();
+        strip.frame(vec![egui::Event::PointerMoved(epsilon.center())]);
+        assert_eq!(gaps(&strip.frame(vec![])), [("gamma", "delta")]);
+
+        // While the strip scrolls, between the tabs in view; the count has no fill
+        // of its own either, until the pointer is on it.
+        let mut strip = self::strip();
+        let tabs: Vec<_> = (0..30)
+            .map(|index| strip.table(&format!("table_{index:02}")))
+            .collect();
+        strip.app.activate_strip_tab(tabs[0]);
+        let output = strip.settled();
+        let in_view = titles(&output).len();
+        // Every gap between two of them but the one after the tab on screen.
+        assert_eq!(hairlines(&output).len(), in_view - 2, "{in_view} in view");
+        let count = tab_rect(&output, "30").unwrap();
+        assert_eq!(tab_shape(&output, count).0, Color32::TRANSPARENT);
+        strip.frame(vec![egui::Event::PointerMoved(count.center())]);
+        assert_ne!(
+            tab_shape(&strip.frame(vec![]), count).0,
+            Color32::TRANSPARENT
+        );
+    }
+
+    /// The two scroll arrows, left then right, when they are drawn: where each is and
+    /// the colour of its chevron.
+    fn scroll_arrows(
+        strip: &Strip,
+        output: &egui::FullOutput,
+    ) -> Option<[(egui::Rect, Color32); 2]> {
+        let left = painted_icons(strip, output, "chevron-left", 18.0);
+        let right = painted_icons(strip, output, "chevron-right", 18.0);
+        assert_eq!(left.len(), right.len());
+        assert!(left.len() <= 1, "{left:?}");
+        let control = |(icon, colour): (egui::Rect, Color32)| {
+            (
+                egui::Rect::from_center_size(icon.center(), egui::Vec2::splat(24.0)),
+                colour,
+            )
+        };
+        Some([control(*left.first()?), control(right[0])])
+    }
+
+    /// Where the tab stands in the scrolling part of the strip, in points from the
+    /// left end of what is in view.
+    fn scrolled_to(output: &egui::FullOutput, title: &str) -> Option<f32> {
+        tab_and_clip(output, title).map(|(tab, clip)| tab.left() - clip.left())
+    }
+
+    #[test]
+    fn scroll_arrows_stand_before_the_count_while_the_tabs_do_not_all_fit() {
+        let mut strip = strip();
+        let spacing = ui_spacing(&strip);
+        let mut names = Vec::new();
+        // None while every tab is in view.
+        let output = loop {
+            names.push(format!("table_{:02}", names.len()));
+            strip.table(names.last().unwrap());
+            let output = strip.settled();
+            if all_tabs_count(&output).is_some() {
+                break output;
+            }
+            assert!(scroll_arrows(&strip, &output).is_none(), "{}", names.len());
+        };
+        // With the count come the two arrows: after the tabs, before the count and
+        // the new-tab control, a gap between each.
+        let [(back, _), (forward, _)] = scroll_arrows(&strip, &output).expect("the arrows");
+        let count = tab_rect(&output, &names.len().to_string()).unwrap();
+        let add = new_tab_control(&output);
+        let (_, scrolling) = tab_and_clip(&output, names.last().unwrap()).unwrap();
+        assert!(scrolling.right() <= back.left(), "{scrolling:?} {back:?}");
+        assert!((forward.left() - back.right() - spacing).abs() < 0.5);
+        assert!((count.left() - forward.right() - spacing).abs() < 0.5);
+        assert!((add.left() - count.right() - spacing).abs() < 0.5);
+        assert_eq!(back.center().y, add.center().y);
+        // The tab on screen is whole in what is left of the strip.
+        assert_in_full_view(&output, names.last().unwrap());
+        // They go with the count when the tabs fit again.
+        let first = strip.app.strip_tabs()[0];
+        strip.app.apply_strip_action(first, StripAction::Close);
+        let output = strip.settled();
+        assert_eq!(all_tabs_count(&output), None);
+        assert!(scroll_arrows(&strip, &output).is_none());
+    }
+
+    #[test]
+    fn a_scroll_arrow_moves_the_strip_one_tab_and_is_dimmed_at_its_end() {
+        let mut strip = strip();
+        let spacing = ui_spacing(&strip);
+        let step = WORKSPACE_TAB_MIN_WIDTH + spacing;
+        let tabs: Vec<_> = (0..12)
+            .map(|index| strip.table(&format!("table_{index:02}")))
+            .collect();
+        strip.app.activate_strip_tab(tabs[0]);
+        let output = strip.settled();
+        let [(back, dimmed), (forward, plain)] = scroll_arrows(&strip, &output).unwrap();
+        // At the start there is nothing to the left: that arrow is dimmed, and a
+        // click on it does nothing.
+        let live = |ink: Color32| ink.a() == 255;
+        assert!(!live(dimmed) && live(plain), "{dimmed:?} {plain:?}");
+        let start = scrolled_to(&output, "table_00").unwrap();
+        strip.click(back.center(), egui::PointerButton::Primary);
+        assert_eq!(scrolled_to(&strip.settled(), "table_00"), Some(start));
+
+        // A click on the other moves the strip one tab along; the tab on screen is
+        // not brought back, as after a turn of the wheel.
+        strip.click(forward.center(), egui::PointerButton::Primary);
+        let output = strip.settled();
+        let moved = scrolled_to(&output, "table_01").unwrap();
+        assert!((moved - start).abs() < 0.5, "{moved} {start}");
+        assert!(tab_rect(&output, "table_00").is_none());
+        assert_eq!(strip.app.showing_strip_tab(), Some(tabs[0]));
+        // Both arrows are live in the middle of the strip.
+        let [(_, back_ink), (_, forward_ink)] = scroll_arrows(&strip, &output).unwrap();
+        assert!(live(back_ink) && live(forward_ink));
+        // Two clicks before the strip has come to rest are two tabs.
+        for _ in 0..2 {
+            strip.frame(Strip::button(forward.center(), true));
+            strip.frame(Strip::button(forward.center(), false));
+            assert!(strip.app.tab_strip_order.scroll_to.is_some());
+        }
+        let output = strip.settled();
+        let moved = scrolled_to(&output, "table_03").unwrap();
+        assert!((moved - start).abs() < 0.5, "{moved} {start}");
+        // The strip stays where the arrows left it when it is laid out anew.
+        strip
+            .app
+            .apply_strip_action(tabs[11], StripAction::TogglePin);
+        strip
+            .app
+            .apply_strip_action(tabs[11], StripAction::TogglePin);
+        let output = strip.settled();
+        assert!(tab_rect(&output, "table_00").is_none());
+        assert!(scrolled_to(&output, "table_03").is_some());
+
+        // Back by one.
+        strip.click(back.center(), egui::PointerButton::Primary);
+        let output = strip.settled();
+        let moved = scrolled_to(&output, "table_02").unwrap();
+        assert!((moved - start).abs() < 0.5, "{moved} {start}");
+        // To the end: the last tab is whole in view and the arrow to the right is
+        // dimmed there. A click more changes nothing.
+        let mut clicks = 0;
+        loop {
+            let output = strip.settled();
+            let [_, (_, ink)] = scroll_arrows(&strip, &output).unwrap();
+            if !live(ink) {
+                break;
+            }
+            strip.click(forward.center(), egui::PointerButton::Primary);
+            clicks += 1;
+            assert!(clicks < 12, "the strip never reached its end");
+        }
+        let output = strip.settled();
+        assert_in_full_view(&output, "table_11");
+        let end = scrolled_to(&output, "table_11").unwrap();
+        strip.click(forward.center(), egui::PointerButton::Primary);
+        let output = strip.settled();
+        assert_eq!(scrolled_to(&output, "table_11"), Some(end));
+        let [(_, back_ink), (_, forward_ink)] = scroll_arrows(&strip, &output).unwrap();
+        assert!(live(back_ink) && !live(forward_ink));
+        // One tab is `step` wide with its gap, and the strip moved by whole tabs.
+        assert!(step > 100.0);
+
+        // The tab that comes on screen is still brought into view, arrows or not.
+        strip.app.activate_strip_tab(tabs[1]);
+        assert_in_full_view(&strip.settled(), "table_01");
+        // And the frames after it rest: the arrows leave nothing running.
+        let output = strip.settled();
+        assert_eq!(strip.app.tab_strip_order.scroll_to, None);
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                > std::time::Duration::from_secs(1)
+        );
+    }
+
     /// The new-tab control's place: its plus is the last image painted in the strip.
     fn new_tab_control(output: &egui::FullOutput) -> egui::Rect {
         let plus = painted(output)
@@ -2355,6 +2863,12 @@ mod tests {
             let shown: Vec<_> = (0..6)
                 .map(|_| {
                     let output = strip.frame(vec![]);
+                    // The scroll arrows are there exactly when the count is.
+                    assert_eq!(
+                        scroll_arrows(&strip, &output).is_some(),
+                        all_tabs_count(&output).is_some(),
+                        "room {step}"
+                    );
                     (all_tabs_count(&output), painted_tabs(&output))
                 })
                 .collect();
@@ -2617,7 +3131,7 @@ mod tests {
 
         // A strip too narrow to spare room keeps no pinned tab in place: they all
         // scroll, and the tab showing has two tabs' width to be seen in.
-        strip.width = 400.0;
+        strip.width = 464.0;
         strip.app.activate_strip_tab(tabs[29]);
         let output = strip.settled();
         assert!(dividers(&output).is_empty());
@@ -3732,6 +4246,8 @@ mod tests {
         // click shows it, the strip brings it into view, and that puts its close control
         // where its title was: the second click is still a click on this tab.
         let mut strip = self::strip();
+        // Wide enough that the seventh tab is half in view.
+        strip.width = 1064.0;
         let tabs: Vec<_> = (0..12)
             .map(|index| strip.table(&format!("table_{index:02}")))
             .collect();
@@ -3750,6 +4266,7 @@ mod tests {
 
         // An editor's tab has nothing to keep, and is not closed that way either.
         let mut strip = self::strip();
+        strip.width = 1064.0;
         for index in 0..6 {
             strip.table(&format!("table_{index:02}"));
         }
