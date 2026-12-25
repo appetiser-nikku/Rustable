@@ -80,8 +80,8 @@ impl Rustable {
         // is nothing to ask. The caller stages the open editor before it switches,
         // and stays where it is with that editor's message when it cannot.
         if shows_another_tab && self.view != View::Query && !self.browse.table.is_empty() {
-            if self.pending.is_some() && self.navigation_needs_discard(None) {
-                // The request running may be saving these changes.
+            if self.saving() {
+                // The reply clears the changes on screen: they must be the ones sent.
                 return true;
             }
             self.clear_untouched_editors();

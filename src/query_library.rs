@@ -591,7 +591,7 @@ impl Rustable {
         let root = self.query_directory();
         self.query_library.poll(ui.ctx(), root.clone());
         let mut new_group = false;
-        let mut show_editor = false;
+        let mut open_recovered = None;
         let mut rename = None;
         ui.horizontal(|ui| {
             egui::Frame::new()
@@ -830,18 +830,17 @@ impl Rustable {
                                 self.query_library.selected = Some(selection);
                             }
                             if response.double_clicked() {
-                                self.tabs.push(QueryTab::new(sql.clone()));
-                                self.tab = self.tabs.len() - 1;
-                                show_editor = true;
+                                open_recovered = Some(sql.clone());
                             }
                         }
                     });
                 }
             });
-        if show_editor {
-            // The table tab under the editor keeps its unsaved changes.
-            self.park_tab_edits();
-            self.view = View::Query;
+        if let Some(sql) = open_recovered {
+            // Shown the way a click on its tab shows it: the table tab under the
+            // editor keeps its unsaved changes, and is not left while it cannot.
+            self.tabs.push(QueryTab::new(sql));
+            self.activate_query(self.tabs.len() - 1);
         }
         if new_group {
             self.start_query_group_operation(ui.ctx(), None);

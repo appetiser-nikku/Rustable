@@ -8969,7 +8969,7 @@ impl Rustable {
             }
         }
         let mut history = self.history;
-        let mut show_editor = false;
+        let mut open_sql = None;
         egui::Window::new("Query history & recovered queries")
             .id(egui::Id::new((
                 ctx.viewport_id(),
@@ -8989,11 +8989,7 @@ impl Rustable {
                             for sql in entries {
                                 ui.horizontal(|ui| {
                                     if ui.button("Open").clicked() {
-                                        self.tabs[self.tab].sql = sql.clone();
-                                        self.tabs[self.tab].refresh_dirty();
-                                        self.tabs[self.tab].open = true;
-                                        self.tabs[self.tab].focus_editor = true;
-                                        show_editor = true;
+                                        open_sql = Some(sql.clone());
                                     }
                                     ui.add(
                                         egui::Label::new(
@@ -9014,10 +9010,14 @@ impl Rustable {
                     });
             });
         self.history = history;
-        if show_editor {
-            // The table tab under the editor keeps its unsaved changes.
-            self.park_tab_edits();
-            self.view = View::Query;
+        if let Some(sql) = open_sql {
+            // The editor is shown the way a click on its tab shows it, or not at all.
+            let index = self.tab;
+            self.activate_query(index);
+            if self.view == View::Query && self.tab == index {
+                self.tabs[index].sql = sql;
+                self.tabs[index].refresh_dirty();
+            }
         }
         self.connections_window(ctx);
     }

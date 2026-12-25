@@ -202,9 +202,9 @@ impl Rustable {
         if self.changes.is_empty() && self.change_history.is_empty() {
             return;
         }
-        // The reply to a save clears the changes on screen: while a request runs,
-        // they stay there.
-        if self.pending.is_some() {
+        // The reply to a save clears the changes on screen: while one runs, they
+        // stay there. Any other request leaves them alone, and they can go.
+        if self.saving() {
             return;
         }
         let Some(id) = self.table_tab_on_screen() else {
@@ -228,6 +228,12 @@ impl Rustable {
             self.protection.clear();
         }
         self.recount_parked_edits();
+    }
+
+    /// A save is on its way to the database or its statements are being prepared:
+    /// its reply reads and clears the changes on screen.
+    pub(super) fn saving(&self) -> bool {
+        matches!(self.pending, Some(Pending::Plan(_) | Pending::Apply))
     }
 
     /// Give the table tab on screen its parked changes back. They wait with the tab
@@ -1368,6 +1374,42 @@ mod tests {
             [Change::InsertRow { id: 100, .. }]
         ));
         assert!(!parked(&app, first));
+    }
+
+    /// The undo shortcut, pressed once. A context of its own each time: a second
+    /// press on one context is a key repeat, which the shortcut ignores.
+    fn undo(app: &mut Rustable) {
+        history_key(&egui::Context::default(), app, false);
+    }
+
+    #[test]
+    fn an_editor_shown_while_rows_load_takes_neither_changes_nor_their_undo() {
+        let mut app = app();
+        app.pending = None;
+        let first = loaded(&mut app, "first");
+        insert(&mut app, 100);
+        app.discard_changes();
+        assert!(app.changes.is_empty() && !app.change_history.is_empty());
+        // Nothing staged, something to undo, and a request that is not a save.
+        app.pending = Some(Pending::Table);
+        app.show_query();
+        app.pending = None;
+        assert!(app.view == View::Query);
+        undo(&mut app);
+        assert!(app.changes.is_empty(), "the tab's undo is not the editor's");
+        app.activate_table_tab_id(first);
+        undo(&mut app);
+        assert!(matches!(
+            app.changes.as_slice(),
+            [Change::InsertRow { id: 100, .. }]
+        ));
+
+        // With the change staged, the same: it goes to the background with its tab.
+        app.pending = Some(Pending::Table);
+        app.show_query();
+        app.pending = None;
+        assert!(app.view == View::Query);
+        assert!(app.changes.is_empty() && parked(&app, first));
     }
 
     // ---- Second review of the unsaved-changes-per-tab change: findings ----
