@@ -1026,7 +1026,12 @@ impl eframe::App for SessionWindows {
                 crate::matrix::capture_launcher(ctx);
             }
         }
-        crate::ssh_prompt::show(ctx);
+        // The prompts are the process's own queue. In a test binary the tests of
+        // `ssh_prompt` fill it while these run, and their dialog would open over
+        // whatever window a test here is drawing, taking its clicks.
+        if !cfg!(test) {
+            crate::ssh_prompt::show(ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self
             .crash_prompt
