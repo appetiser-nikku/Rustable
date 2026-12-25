@@ -456,6 +456,9 @@ impl Rustable {
             return;
         }
         let on_screen = self.table_tab_on_screen() == Some(id);
+        if on_screen {
+            self.clear_untouched_editors();
+        }
         if !self.finish_cell_edit() {
             return;
         }
@@ -1392,6 +1395,53 @@ mod tests {
     /// press on one context is a key repeat, which the shortcut ignores.
     fn undo(app: &mut Rustable) {
         history_key(&egui::Context::default(), app, false);
+    }
+
+    #[test]
+    fn a_new_column_row_left_empty_is_dropped_and_one_typed_into_holds_the_tab() {
+        let (_ctx, _file, _observer, mut app) = store();
+        let customers = app.active_table_tab.unwrap();
+        // Opened and left as it was: nothing to keep, nothing to say.
+        app.view = View::Structure;
+        app.add_column = Some(ColumnDraft::new("customers".into()));
+        assert!(
+            !app.table_tab_unsaved_id(customers),
+            "no mark for an empty row"
+        );
+        show(&mut app, "orders");
+        assert!(app.add_column.is_none());
+        assert!(!parked(&app, customers) && !app.has_pending_edits());
+
+        // A type chosen and no name yet: the tab stays, with the row's own message.
+        let orders = app.active_table_tab.unwrap();
+        app.view = View::Structure;
+        app.add_column = Some(ColumnDraft {
+            data_type: "INTEGER".into(),
+            ..ColumnDraft::new("orders".into())
+        });
+        app.open_table("customers".into());
+        assert_eq!(app.browse.table, "orders");
+        assert!(app.navigation_confirmation.is_none() && app.pending.is_none());
+        assert!(app.add_column.as_ref().unwrap().error.is_some());
+
+        // Named: it is staged and stays with its tab.
+        app.add_column.as_mut().unwrap().name = "units".into();
+        show(&mut app, "customers");
+        assert!(app.add_column.is_none() && app.changes.is_empty());
+        assert!(parked(&app, orders));
+        app.activate_table_tab_id(orders);
+        assert!(matches!(
+            app.changes.as_slice(),
+            [Change::AddColumn { definition, .. }] if definition.name == "units"
+        ));
+
+        // Closing a tab drops an empty row the same way.
+        app.discard_changes();
+        app.add_column = Some(ColumnDraft::new("orders".into()));
+        app.close_table_tab_id(orders);
+        assert!(app.close_table_confirmation.is_none());
+        assert!(!app.table_tabs.iter().any(|tab| tab.id == orders));
+        assert!(app.add_column.is_none());
     }
 
     #[test]

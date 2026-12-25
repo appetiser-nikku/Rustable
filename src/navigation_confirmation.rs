@@ -60,7 +60,7 @@ impl Rustable {
             || self
                 .add_column
                 .as_ref()
-                .is_some_and(|draft| includes(&draft.table))
+                .is_some_and(|draft| !draft.untouched() && includes(&draft.table))
             || (self.cell_draft_changed()
                 && self.edit.as_ref().is_some_and(|edit| includes(&edit.table)))
             || (self.inline_rename_changed() && includes(&self.browse.table))
@@ -128,6 +128,10 @@ impl Rustable {
         if self.rename_inline && !self.inline_rename_changed() {
             self.rename = None;
             self.rename_inline = false;
+        }
+        // A new column row nothing was typed into holds nothing either.
+        if self.add_column.as_ref().is_some_and(ColumnDraft::untouched) {
+            self.add_column = None;
         }
     }
 

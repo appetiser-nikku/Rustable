@@ -559,6 +559,15 @@ impl ColumnDraft {
         }
     }
 
+    /// Nothing was typed or chosen in the row: there is nothing to keep or ask about.
+    fn untouched(&self) -> bool {
+        self.name.is_empty()
+            && self.data_type == "TEXT"
+            && !self.not_null
+            && self.default_kind == 0
+            && self.default_text.is_empty()
+    }
+
     fn definition(&self) -> Result<db::ColumnDefinition, String> {
         let default = match self.default_kind {
             0 => None,
