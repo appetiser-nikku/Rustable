@@ -81,6 +81,10 @@ pub fn paint(
             "bytes://lucide/command.svg",
             include_bytes!("../assets/icons/lucide/command.svg"),
         ),
+        "copy" => (
+            "bytes://lucide/copy.svg",
+            include_bytes!("../assets/icons/lucide/copy.svg"),
+        ),
         "database" => (
             "bytes://lucide/database.svg",
             include_bytes!("../assets/icons/lucide/database.svg"),
@@ -104,6 +108,10 @@ pub fn paint(
         "key" => (
             "bytes://lucide/key.svg",
             include_bytes!("../assets/icons/lucide/key.svg"),
+        ),
+        "minus" => (
+            "bytes://lucide/minus.svg",
+            include_bytes!("../assets/icons/lucide/minus.svg"),
         ),
         "panel-bottom" => (
             "bytes://lucide/panel-bottom.svg",
@@ -156,6 +164,10 @@ pub fn paint(
         "sliders-horizontal" => (
             "bytes://lucide/sliders-horizontal.svg",
             include_bytes!("../assets/icons/lucide/sliders-horizontal.svg"),
+        ),
+        "square" => (
+            "bytes://lucide/square.svg",
+            include_bytes!("../assets/icons/lucide/square.svg"),
         ),
         "upload" => (
             "bytes://lucide/upload.svg",
