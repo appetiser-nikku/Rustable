@@ -59,7 +59,10 @@ impl NormalSize {
         }
     }
 
-    fn observe(&mut self, viewport: &egui::ViewportInfo, time: f64) {
+    /// `size` is the window's content in points, which is what eframe saves.
+    /// `ViewportInfo::inner_rect` is not asked: it is only filled where the
+    /// platform tells a window its position, and Wayland does not.
+    fn observe(&mut self, viewport: &egui::ViewportInfo, size: egui::Vec2, time: f64) {
         if let Some((size, since)) = self.seen
             && time - since >= NORMAL_SIZE_SETTLES
         {
@@ -72,11 +75,9 @@ impl NormalSize {
             self.seen = None;
             return;
         }
-        let size = viewport
-            .inner_rect
-            .map(|rect| rect.size())
-            .filter(|size| size.is_finite() && size.x >= 1.0 && size.y >= 1.0);
-        if let Some(size) = size
+        if size.is_finite()
+            && size.x >= 1.0
+            && size.y >= 1.0
             && self.seen.is_none_or(|(seen, _)| seen != size)
         {
             self.seen = Some((size, time));
@@ -1042,19 +1043,18 @@ impl eframe::App for SessionWindows {
             self.decorated = !own_title_bar;
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(self.decorated));
         }
-        ctx.input(|input| self.normal_size.observe(input.viewport(), input.time));
+        ctx.input(|input| {
+            self.normal_size
+                .observe(input.viewport(), input.viewport_rect().size(), input.time);
+        });
         if std::mem::take(&mut self.fit_window) {
             // Eframe has restored the size the user left, or opened at the default.
             // That size is kept; it is only raised to the minimum where the
             // platform did not, and the minimum is lowered for a small display.
-            let (inner, monitor) = ctx.input(|input| {
-                let viewport = input.viewport();
-                (
-                    viewport.inner_rect.map(|rect| rect.size()),
-                    viewport.monitor_size,
-                )
-            });
-            let (minimum, size) = window_fit(inner, monitor);
+            // The size is the drawn area's, as in `NormalSize::observe`.
+            let (inner, monitor) =
+                ctx.input(|input| (input.viewport_rect().size(), input.viewport().monitor_size));
+            let (minimum, size) = window_fit(Some(inner), monitor);
             if minimum != MIN_WINDOW_SIZE {
                 ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(minimum));
             }
@@ -3474,7 +3474,7 @@ mod launcher_tests {
     #[test]
     fn first_frame_grows_a_window_below_the_minimum_and_leaves_any_other_alone() {
         use eframe::App as _;
-        let first_frames = |inner: egui::Vec2| {
+        let first_frames = |inner: egui::Vec2, positioned: bool| {
             let ctx = egui::Context::default();
             let mut manager = test_manager(&ctx);
             manager.fit_window = true;
@@ -3483,7 +3483,7 @@ mod launcher_tests {
                 let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, inner);
                 let viewport = egui::ViewportInfo {
                     focused: Some(true),
-                    inner_rect: Some(rect),
+                    inner_rect: positioned.then_some(rect),
                     monitor_size: Some(egui::vec2(1920.0, 1080.0)),
                     ..Default::default()
                 };
@@ -3515,16 +3515,19 @@ mod launcher_tests {
             commands
         };
         // A window from before the minimum grew, restored by eframe at its old size.
-        assert_eq!(
-            first_frames(egui::vec2(760.0, 560.0)),
-            [
-                vec![egui::ViewportCommand::InnerSize(MIN_WINDOW_SIZE)],
-                vec![]
-            ]
-        );
-        // The launcher's old size and a large workspace window are both left alone.
-        for size in [egui::vec2(960.0, 860.0), egui::vec2(1800.0, 1100.0)] {
-            assert_eq!(first_frames(size), [vec![], vec![]]);
+        // Wayland gives the window no position, and the size is read all the same.
+        for positioned in [true, false] {
+            assert_eq!(
+                first_frames(egui::vec2(760.0, 560.0), positioned),
+                [
+                    vec![egui::ViewportCommand::InnerSize(MIN_WINDOW_SIZE)],
+                    vec![]
+                ]
+            );
+            // The launcher's old size and a large workspace window are both left alone.
+            for size in [egui::vec2(960.0, 860.0), egui::vec2(1800.0, 1100.0)] {
+                assert_eq!(first_frames(size, positioned), [vec![], vec![]]);
+            }
         }
     }
 
@@ -4042,6 +4045,17 @@ mod launcher_tests {
 
     #[test]
     fn a_window_saved_maximized_is_saved_with_the_size_it_had_before() {
+        maximized_window_keeps_its_normal_size(true);
+    }
+
+    /// Wayland tells a window nothing of where it is, so egui-winit leaves
+    /// `inner_rect` empty there. The size is known all the same.
+    #[test]
+    fn a_window_that_is_not_told_its_position_still_saves_its_normal_size() {
+        maximized_window_keeps_its_normal_size(false);
+    }
+
+    fn maximized_window_keeps_its_normal_size(positioned: bool) {
         use eframe::App as _;
         let normal = egui::vec2(1081.0, 675.0);
         let filled = egui::vec2(1600.0, 968.0);
@@ -4053,7 +4067,7 @@ mod launcher_tests {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
             let viewport = egui::ViewportInfo {
                 focused: Some(true),
-                inner_rect: Some(rect),
+                inner_rect: positioned.then_some(rect),
                 maximized: Some(maximized),
                 fullscreen: Some(fullscreen),
                 ..Default::default()
@@ -4145,19 +4159,21 @@ mod launcher_tests {
     #[test]
     fn a_minimized_window_does_not_change_the_normal_size() {
         let mut size = NormalSize::default();
-        let viewport = |inner: egui::Vec2, minimized: bool| egui::ViewportInfo {
-            inner_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, inner)),
-            minimized: Some(minimized),
-            maximized: Some(false),
-            fullscreen: Some(false),
-            ..Default::default()
+        let mut see = |inner: egui::Vec2, minimized: bool, time: f64| {
+            let viewport = egui::ViewportInfo {
+                minimized: Some(minimized),
+                maximized: Some(false),
+                fullscreen: Some(false),
+                ..Default::default()
+            };
+            size.observe(&viewport, inner, time);
         };
-        size.observe(&viewport(egui::vec2(1081.0, 675.0), false), 0.0);
-        size.observe(&viewport(egui::vec2(1081.0, 675.0), false), 1.0);
+        see(egui::vec2(1081.0, 675.0), false, 0.0);
+        see(egui::vec2(1081.0, 675.0), false, 1.0);
         // Minimized windows report whatever the platform likes, nothing included.
-        size.observe(&viewport(egui::vec2(160.0, 28.0), true), 2.0);
-        size.observe(&viewport(egui::Vec2::ZERO, false), 3.0);
-        size.observe(&viewport(egui::vec2(160.0, 28.0), true), 9.0);
+        see(egui::vec2(160.0, 28.0), true, 2.0);
+        see(egui::Vec2::ZERO, false, 3.0);
+        see(egui::vec2(160.0, 28.0), true, 9.0);
         assert_eq!(size.settled, Some(egui::vec2(1081.0, 675.0)));
     }
 }
