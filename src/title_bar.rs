@@ -64,7 +64,42 @@ pub(crate) fn system_item(ui: &mut egui::Ui, system: &mut bool) -> bool {
     if !offered(ui.ctx()) {
         return false;
     }
-    let clicked = crate::controls::menu_check(ui, *system, "Use the system title bar").clicked();
+    // A menu button like the ones it stands among, in their colour and from
+    // their left edge, with the tick at the row's end: a leading column for the
+    // tick would set this one label in from the others.
+    let label = "Use the system title bar";
+    let padding = ui.spacing().button_padding;
+    let text = ui
+        .painter()
+        .layout_no_wrap(
+            label.to_owned(),
+            egui::TextStyle::Button.resolve(ui.style()),
+            egui::Color32::PLACEHOLDER,
+        )
+        .size()
+        .x;
+    let row = egui::vec2(text + 2.0 * padding.x + 22.0, 0.0);
+    let response = ui.add(egui::Button::new(label).min_size(row));
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *system, label)
+    });
+    if *system {
+        let color = ui
+            .visuals()
+            .override_text_color
+            .unwrap_or_else(|| ui.style().interact(&response).text_color());
+        crate::icons::paint(
+            ui.painter(),
+            egui::pos2(
+                response.rect.right() - padding.x - 7.0,
+                response.rect.center().y,
+            ),
+            "check",
+            14.0,
+            color,
+        );
+    }
+    let clicked = response.clicked();
     if clicked {
         *system = !*system;
         ui.close();
@@ -966,5 +1001,90 @@ mod tests {
         };
         assert!(texts(true, &mut system));
         assert!(!texts(false, &mut system));
+    }
+
+    #[test]
+    fn the_way_back_is_drawn_as_the_menu_items_around_it_with_a_tick_at_its_end() {
+        let ctx = egui::Context::default();
+        // A plain menu item over it, in a column as wide as a menu.
+        let column = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(236.0, 200.0));
+        let draw = |system: &mut bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(column),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                set(ctx, true, true);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                        let _ = ui.button("Settings…");
+                        system_item(ui, system);
+                    });
+                });
+            });
+            // Each text with where it starts and the colour it is drawn in, and
+            // the tick's place if one is drawn.
+            let mut texts = Vec::new();
+            let mut tick = None;
+            let check = ctx.try_load_texture(
+                "bytes://lucide/check.svg",
+                egui::TextureOptions::LINEAR,
+                egui::load::SizeHint::Width(14),
+            );
+            for clipped in &output.shapes {
+                match &clipped.shape {
+                    egui::Shape::Text(text) => {
+                        let format = &text.galley.job.sections[0].format;
+                        let color = if format.color == egui::Color32::PLACEHOLDER {
+                            text.fallback_color
+                        } else {
+                            format.color
+                        };
+                        let end = text.pos.x + text.galley.size().x;
+                        texts.push((text.galley.text().to_owned(), text.pos, color, end));
+                    }
+                    egui::Shape::Mesh(mesh) => {
+                        if let Ok(egui::load::TexturePoll::Ready { texture }) = &check
+                            && mesh.texture_id == texture.id
+                        {
+                            tick = Some((mesh.calc_bounds(), mesh.vertices[0].color));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let find = |label: &str| {
+                let found = texts.iter().find(|(text, ..)| text == label);
+                found
+                    .unwrap_or_else(|| panic!("{label}: {texts:?}"))
+                    .clone()
+            };
+            (find("Settings…"), find("Use the system title bar"), tick)
+        };
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            ctx.set_theme(theme);
+            // As the app does: its themes set the text colour of every menu.
+            ctx.style_mut(|style| {
+                style.visuals.override_text_color = Some(egui::Color32::from_rgb(47, 59, 77));
+            });
+            let mut system = false;
+            draw(&mut system);
+            let ((_, plain, plain_color, _), (_, item, item_color, end), tick) = draw(&mut system);
+            assert_eq!(item.x, plain.x, "{theme:?}: the same left edge");
+            assert_eq!(item_color, plain_color, "{theme:?}: the same colour");
+            assert_eq!(tick, None, "{theme:?}");
+            // Chosen: the same row, and the tick after the label in its colour.
+            system = true;
+            draw(&mut system);
+            let (_, (_, ticked, ticked_color, _), tick) = draw(&mut system);
+            assert_eq!((ticked, ticked_color), (item, item_color), "{theme:?}");
+            let (tick, tick_color) = tick.expect("the tick");
+            assert_eq!(tick_color, item_color, "{theme:?}");
+            assert!((tick.width() - 14.0).abs() < 0.1, "{tick:?}");
+            assert!(
+                tick.left() >= end && tick.right() <= 228.0 && tick.left() > 190.0,
+                "{tick:?} {end}"
+            );
+        }
     }
 }

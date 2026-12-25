@@ -3318,6 +3318,16 @@ mod tests {
         for item in ["Find anything", "Settings…", "Use the system title bar"] {
             assert!(open.has(item), "{item}: {:?}", open.texts);
         }
+        // One of the menu's items, from their left edge.
+        let left = |text: &str| {
+            let (_, rect) = open
+                .texts
+                .iter()
+                .find(|(painted, _)| painted == text)
+                .unwrap();
+            rect.left()
+        };
+        assert_eq!(left("Use the system title bar"), left("Settings…"));
         harness.app.shared_preferences_dirty = false;
         harness.click(
             open.center("Use the system title bar"),

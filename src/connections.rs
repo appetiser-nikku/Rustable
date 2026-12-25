@@ -10344,6 +10344,18 @@ mod tests {
         for label in ["New group", "Settings…", "Use the system title bar"] {
             assert!(painted_text(&output, label).is_some(), "{label}");
         }
+        // One of the menu's items, from their left edge.
+        let left = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos.x),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(left("Use the system title bar"), left("Settings…"));
         let item = painted_text(&output, "Settings…").unwrap();
         click(&ctx, &mut app, item);
         assert!(app.settings_open);
