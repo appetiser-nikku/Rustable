@@ -222,6 +222,7 @@ fn collect_inner<T: Protocol>(
                     })
                 })
                 .collect();
+            grid.source = shared_origin(&grid.column_origins);
         }
         grid.elapsed = set_started.elapsed();
         report.grids.push(Arc::new(grid));
@@ -235,10 +236,54 @@ fn collect_inner<T: Protocol>(
     (report, disconnected)
 }
 
+/// The one base table behind every column, which is then the result's source as
+/// the PostgreSQL and SQLite drivers report it. A column with no origin, as a
+/// computed one has, or a second table leaves the result without one.
+fn shared_origin(origins: &[Option<super::ColumnOrigin>]) -> Option<(String, String)> {
+    let first = origins.first()?.as_ref()?;
+    origins
+        .iter()
+        .all(|origin| {
+            origin
+                .as_ref()
+                .is_some_and(|origin| origin.schema == first.schema && origin.table == first.table)
+        })
+        .then(|| (first.schema.clone(), first.table.clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ::mysql::{Conn, OptsBuilder, prelude::Queryable};
+
+    #[test]
+    fn a_result_has_a_source_only_when_every_column_comes_from_one_table() {
+        let origin = |table: &str, column: &str| {
+            Some(crate::db::ColumnOrigin {
+                schema: "atlas".into(),
+                table: table.into(),
+                column: column.into(),
+            })
+        };
+        let source = Some(("atlas".to_owned(), "orders".to_owned()));
+        assert_eq!(shared_origin(&[origin("orders", "id")]), source);
+        // An alias keeps its origin; the label is not what is compared.
+        assert_eq!(
+            shared_origin(&[origin("orders", "id"), origin("orders", "total")]),
+            source
+        );
+        // A join, a computed column and a statement with no columns have none.
+        assert_eq!(
+            shared_origin(&[origin("orders", "id"), origin("customers", "id")]),
+            None
+        );
+        assert_eq!(shared_origin(&[origin("orders", "id"), None]), None);
+        assert_eq!(shared_origin(&[None, origin("orders", "id")]), None);
+        assert_eq!(shared_origin(&[]), None);
+        let mut other = origin("orders", "id");
+        other.as_mut().unwrap().schema = "borealis".into();
+        assert_eq!(shared_origin(&[origin("orders", "id"), other]), None);
+    }
 
     #[test]
     #[ignore = "requires disposable MySQL/MariaDB fixture"]
