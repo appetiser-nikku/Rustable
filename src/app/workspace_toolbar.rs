@@ -2616,6 +2616,138 @@ mod tests {
         }
     }
 
+    fn table(name: &str) -> Object {
+        Object {
+            schema: None,
+            display_name: None,
+            foreign_keys: vec![],
+            metadata_error: None,
+            columns: vec![],
+            name: name.into(),
+            kind: "table".into(),
+            ddl: String::new(),
+        }
+    }
+
+    /// A MySQL workspace whose profile names no database, as the worker's
+    /// replies leave it: connected with no tables, the database picker open.
+    /// The replies are handed to the app where it reads them; no server is used.
+    fn mysql_without_a_database(
+        ctx: &egui::Context,
+    ) -> (Rustable, mpsc::Sender<Result<Payload, String>>) {
+        let mut app = workspace_app(ctx);
+        app.child_window = true;
+        let config = crate::connection::MysqlConfig {
+            database: String::new(),
+            ..Default::default()
+        };
+        app.navigator = navigator::Navigator::new(Some(&Command::OpenMysql(config)));
+        let (sender, receiver) = mpsc::channel();
+        app.worker.rx = receiver;
+        app.pending = Some(Pending::Connect(None));
+        sender
+            .send(Ok(Payload::Connected {
+                context: None,
+                capabilities: Default::default(),
+                dialect: crate::sql::Dialect::for_engine("MySQL"),
+                engine: "MySQL".into(),
+                label: "Acme local MySQL".into(),
+                database: None,
+                objects: vec![],
+                schemas: db::SchemaCatalog {
+                    names: vec!["acme".into(), "atlas".into()],
+                    selected: None,
+                },
+            }))
+            .unwrap();
+        app.poll();
+        assert!(app.navigator.open && app.navigator.temporary);
+        (app, sender)
+    }
+
+    /// The reply to choosing a database on that connection: its tables.
+    fn choose_database(app: &mut Rustable, sender: &mpsc::Sender<Result<Payload, String>>) {
+        app.navigator.open = false;
+        app.navigator.temporary = false;
+        app.pending = Some(Pending::Export);
+        sender
+            .send(Ok(Payload::Schema {
+                objects: (0..54)
+                    .map(|index| table(&format!("table_{index:02}")))
+                    .collect(),
+                schemas: db::SchemaCatalog {
+                    names: vec!["acme".into(), "atlas".into()],
+                    selected: Some("acme".into()),
+                },
+            }))
+            .unwrap();
+        app.poll();
+        assert!(app.pending.is_none() && app.objects.len() == 54);
+        assert_eq!(app.connected_database.as_deref(), Some("acme"));
+    }
+
+    #[test]
+    fn a_mysql_database_chosen_after_connecting_ends_on_the_editor_and_not_the_empty_state() {
+        let ctx = egui::Context::default();
+        let (mut app, sender) = mysql_without_a_database(&ctx);
+        // The editor is there under the picker, which keeps the keyboard.
+        assert!(app.view == View::Query && open_editors(&app) == 1);
+        choose_database(&mut app, &sender);
+        assert!(app.view == View::Query && app.table_tabs.is_empty());
+        assert_eq!((app.tabs.len(), open_editors(&app)), (1, 1));
+
+        let mut harness = Harness::new(app, ctx, |app, ctx| {
+            app.toolbar(ctx);
+            app.render_workspace_frame(ctx);
+        });
+        let painted = harness.frame(vec![]);
+        // Its tables are listed, none is open, and the editor is what shows.
+        for text in ["table_00", "SQL Query 1", "acme"] {
+            assert!(painted.has(text), "{text:?}: {:?}", painted.texts);
+        }
+        assert!(!painted.has("Your results will appear here"));
+        harness.frame(typed("select 1"));
+        assert_eq!(harness.app.tabs[harness.app.tab].sql, "select 1");
+    }
+
+    #[test]
+    fn a_table_list_that_arrives_with_nothing_open_ends_on_the_editor() {
+        let ctx = egui::Context::default();
+        let (mut app, sender) = mysql_without_a_database(&ctx);
+        // No editor open when the tables arrive: none was started, or it was closed.
+        let tab = app.tab;
+        app.close_tab(tab);
+        assert!(app.view == View::Data && open_editors(&app) == 0);
+        choose_database(&mut app, &sender);
+        assert!(app.view == View::Query && app.table_tabs.is_empty());
+        assert_eq!((app.tabs.len(), open_editors(&app)), (1, 1));
+        let mut harness = Harness::new(app, ctx, |app, ctx| {
+            app.toolbar(ctx);
+            app.render_workspace_frame(ctx);
+        });
+        let painted = harness.frame(typed("select 1"));
+        assert!(painted.has("table_00") && !painted.has("Your results will appear here"));
+        assert_eq!(harness.app.tabs[harness.app.tab].sql, "select 1");
+
+        // The same list read again is not a database being opened: with the last
+        // tab closed by hand, the empty state stays.
+        let tab = harness.app.tab;
+        harness.app.close_tab(tab);
+        harness.app.pending = Some(Pending::Schema);
+        sender
+            .send(Ok(Payload::Schema {
+                objects: vec![table("table_00")],
+                schemas: db::SchemaCatalog {
+                    names: vec!["acme".into(), "atlas".into()],
+                    selected: Some("acme".into()),
+                },
+            }))
+            .unwrap();
+        harness.app.poll();
+        assert!(harness.app.view == View::Data && open_editors(&harness.app) == 0);
+        assert!(harness.frame(vec![]).has("Your results will appear here"));
+    }
+
     #[test]
     fn the_draft_kept_for_a_connection_is_what_its_editor_starts_on() {
         let (_directory, mut harness) = opened("", |app| {

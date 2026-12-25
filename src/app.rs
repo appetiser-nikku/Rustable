@@ -2513,11 +2513,16 @@ impl Rustable {
                     self.ddl_preview = Some((name, sql));
                 }
                 Ok(Payload::Schema { objects, schemas }) => {
+                    let selected = self.schemas.selected.clone();
                     self.install_schema_catalog(
                         objects,
                         schemas,
                         matches!(pending, Some(Pending::Schema)),
                     );
+                    if self.schemas.selected != selected {
+                        // A database was chosen on this connection.
+                        self.start_on_editor();
+                    }
                 }
                 #[cfg(target_arch = "wasm32")]
                 Ok(Payload::Download { bytes, format }) => self.download_table(&bytes, format),
