@@ -812,7 +812,7 @@ impl SessionWindows {
             })
             .collect();
         // Beside the strip's add button: the popup stands on the window's bottom
-        // edge, where the strip ends, and grows upward.
+        // edge, where the strip ends, and reaches upward.
         let anchor = egui::pos2(
             ctx.available_rect().left() + SWITCHER_GAP,
             ctx.content_rect().bottom() - SWITCHER_GAP,
@@ -2541,7 +2541,7 @@ mod launcher_tests {
     }
 
     #[test]
-    fn the_switcher_opens_beside_the_add_button_and_grows_upward_inside_the_window() {
+    fn the_switcher_opens_beside_the_add_button_and_reaches_upward_inside_the_window() {
         for (size, icons_only, groups) in [
             (MIN_WINDOW_SIZE, false, 0),
             (MIN_WINDOW_SIZE, true, 20),

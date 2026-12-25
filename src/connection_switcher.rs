@@ -1,5 +1,5 @@
-//! The connection switcher: open and saved connections in a popup beside the
-//! strip's add button, which it grows upward from.
+//! The connection switcher: open and saved connections in a popup that stands
+//! beside the strip's add button and reaches upward from it.
 use crate::connection_profiles::{ConnectionProfiles, GroupId, ListSection, Profile, ProfileId};
 use eframe::egui;
 use std::collections::HashSet;
@@ -8,6 +8,9 @@ const WIDTH: f32 = 320.0;
 /// Room at the end of an open connection's row for its mark, the tick or the close
 /// button: the row's text stops short of it.
 const MARK_SPACE: f32 = 32.0;
+/// The popup opens no shorter than this where the window allows it: a search
+/// lists more rows than the collapsed list the popup opens on.
+const MIN_HEIGHT: f32 = 420.0;
 
 pub(super) struct OpenConnection {
     pub(super) id: egui::ViewportId,
@@ -39,10 +42,10 @@ pub(super) struct Switcher {
     selected: usize,
     expanded: HashSet<GroupId>,
     focus_search: bool,
-    /// The height the list is shown at: the most its rows have needed since the
-    /// popup opened, as far as the window has room. The popup stands on its bottom
-    /// edge, so a list that got shorter would move the search field down while it
-    /// is typed in: the list keeps its height instead.
+    /// The height the list is shown at, decided on the frame the popup opens and
+    /// kept until it closes. The popup stands on its bottom edge, so a list whose
+    /// height followed its rows would move the search field while it is typed in:
+    /// rows that do not fit scroll instead.
     list_height: f32,
     /// The popup's height less its list's: the search field, the buttons and the
     /// frame. Zero until the popup has been laid out once.
@@ -129,9 +132,10 @@ impl Switcher {
         // search field and the buttons.
         let room = (anchor.y - ctx.content_rect().top() - 130.0).max(120.0);
         // An area is placed before it is laid out, by the size it had on the frame
-        // before, and this one grows upward. So its height is settled here: the
-        // list is shown at the height the frame before found it to need, and the
-        // popup's top is that and the rest of the popup above its bottom edge.
+        // before, and this one reaches upward. So its height is settled here: the
+        // list is shown at the height the opening frame decided, and the popup's
+        // top is that and the rest of the popup above its bottom edge.
+        let measuring = self.chrome == 0.0;
         let shown = self.list_height.min(room);
         let top = anchor.y - self.chrome - shown;
         let mut needed = 0.0;
@@ -145,7 +149,7 @@ impl Switcher {
                     )
                     // Measured, not shown, on the frame it opens: every time, as an
                     // area is the first time.
-                    .sizing_pass(self.chrome == 0.0),
+                    .sizing_pass(measuring),
             )
             .backdrop_color(egui::Color32::from_black_alpha(70))
             .frame(
@@ -291,13 +295,14 @@ impl Switcher {
                     });
                 });
             });
-        // What the next frame goes by. A list that needs more height scrolled on
-        // this frame and is given the height on the next.
         let chrome = modal.response.rect.height() - shown;
-        let list_height = self.list_height.max(needed.min(room));
-        if (chrome - self.chrome).abs() > 0.5 || list_height != self.list_height {
+        if measuring {
+            // Decided once: what the rows need as the popup opens, with room for a
+            // search's results, as far as the window allows.
+            self.list_height = needed.max(MIN_HEIGHT - chrome).min(room);
+        }
+        if (chrome - self.chrome).abs() > 0.5 {
             self.chrome = chrome;
-            self.list_height = list_height;
             ctx.request_repaint();
         }
         if action.is_none() && modal.should_close() {
@@ -1110,8 +1115,7 @@ mod tests {
         // A group opens in place; its connections open or switch through the caller.
         let group = painted(&output, "Meteor").unwrap();
         assert_eq!(click(&ctx, &mut switcher, &saved, group.center()), None);
-        // Its rows are listed on the next frame, and the popup has grown to hold
-        // them on the one after.
+        // Its rows are listed from the next frame on, in the list's own height.
         frame(&ctx, &mut switcher, &saved, vec![]);
         let (_, output) = frame(&ctx, &mut switcher, &saved, vec![]);
         let redis = painted(&output, "Meteor local Redis").unwrap();
@@ -1202,9 +1206,13 @@ mod tests {
                 );
                 assert!(search.top() - popup.top() < 30.0, "{case}");
                 assert!(popup.bottom() - manage.bottom() < 30.0, "{case}");
-                // A short list leaves the popup short; a long one fills the window
-                // above it and scrolls.
+                // A short list leaves the popup at the height it opens with at the
+                // least; a long one fills the window above it and scrolls.
                 assert_eq!(popup.top() < 60.0, count == 60, "{case}: {popup:?}");
+                assert!(popup.height() > MIN_HEIGHT - 1.0, "{case}: {popup:?}");
+                if count == 0 {
+                    assert!(popup.height() < MIN_HEIGHT + 1.0, "{case}: {popup:?}");
+                }
             }
         }
     }
@@ -1226,91 +1234,194 @@ mod tests {
         panic!("the switcher keeps asking for frames");
     }
 
+    /// Where the search field is drawn: its own rounded frame, inside the popup's.
+    fn search_field(output: &egui::FullOutput) -> egui::Rect {
+        fn find(shape: &egui::Shape) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Rect(rect)
+                    if rect.corner_radius == egui::CornerRadius::same(12)
+                        && rect.rect.width() <= WIDTH + 1.0 =>
+                {
+                    Some(rect.rect)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| find(&shape.shape))
+            .expect("the search field")
+    }
+
     #[test]
-    fn the_popup_grows_upward_and_a_search_leaves_its_search_field_in_place() {
+    fn the_popup_keeps_the_size_it_opens_with_until_it_closes() {
         let saved = saved();
         let open = open(&saved);
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx);
-        let near = |a: f32, b: f32| (a - b).abs() < 1.0;
         let mut switcher = Switcher::new(0);
-        let output = rest(&ctx, &mut switcher, &saved, &open);
+        // Measured, not shown, on the frame it opens; in place from the next.
+        let (_, output) = frame(&ctx, &mut switcher, &saved, vec![]);
+        assert!(painted(&output, "Manage connections…").is_none());
+        let (_, output) = frame(&ctx, &mut switcher, &saved, vec![]);
         let before = popup(&ctx);
-        let field = painted(&output, "Search connections…").unwrap();
+        let field = search_field(&output);
+        assert!(before.contains_rect(field) && field.top() - before.top() < 20.0);
         let buttons = painted(&output, "Manage connections…").unwrap();
-        let group = painted(&output, "Meteor").unwrap();
-        // A search that leaves two rows does not shrink the popup: the field that
-        // is typed in stays where it is, and so do the buttons.
-        let typed = vec![egui::Event::Text("redis".into())];
-        frame(&ctx, &mut switcher, &saved, typed);
-        let output = rest(&ctx, &mut switcher, &saved, &open);
-        assert_eq!(switcher.search, "redis");
-        assert_eq!(popup(&ctx), before);
+        assert!((before.bottom() - 780.0).abs() < 1.0, "{before:?}");
+        assert!((before.height() - MIN_HEIGHT).abs() < 1.0, "{before:?}");
+        // Every frame from here on has the popup, the search field and the buttons
+        // exactly where the first one drew them.
+        let same = |switcher: &mut Switcher, events: Vec<egui::Event>, step: &str| {
+            let (action, output) = frame(&ctx, switcher, &saved, events);
+            assert_eq!(action, None, "{step}");
+            assert_eq!(popup(&ctx), before, "{step}");
+            assert_eq!(search_field(&output), field, "{step}");
+            assert_eq!(
+                painted(&output, "Manage connections…").unwrap(),
+                buttons,
+                "{step}"
+            );
+            output
+        };
+        let group = painted(&same(&mut switcher, vec![], "at rest"), "Meteor").unwrap();
+        // A search, from its first letter, and clearing it again.
+        for letter in ["r", "e", "d"] {
+            let typed = vec![egui::Event::Text(letter.into())];
+            same(&mut switcher, typed, "typing");
+            same(&mut switcher, vec![], "typed");
+        }
+        assert_eq!(switcher.search, "red");
+        let output = same(&mut switcher, vec![], "searched");
         assert!(painted(&output, "Open (2)").is_none());
         assert!(painted(&output, "Meteor local Redis").is_some());
-        assert_eq!(painted(&output, "Manage connections…").unwrap(), buttons);
         switcher.search.clear();
-        let output = rest(&ctx, &mut switcher, &saved, &open);
-        assert_eq!(popup(&ctx), before);
-        assert_eq!(painted(&output, "Search connections…").unwrap(), field);
-        // A group that opens adds its rows: the popup's top goes up, and what
-        // stood on its bottom edge stays there. On the way no frame draws it
-        // anywhere but on that edge.
-        let mut bottoms = Vec::new();
-        for pressed in [true, false] {
-            let pos = group.center();
-            let events = vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ];
-            let (action, output) = frame(&ctx, &mut switcher, &saved, events);
-            assert_eq!(action, None);
-            bottoms.push(painted(&output, "Manage connections…").unwrap().top());
+        for _ in 0..3 {
+            same(&mut switcher, vec![], "cleared");
         }
-        assert!(switcher.expanded.contains(&saved.groups[1].id));
-        for _ in 0..4 {
-            let (_, output) = frame(&ctx, &mut switcher, &saved, vec![]);
-            bottoms.push(painted(&output, "Manage connections…").unwrap().top());
+        // A group that opens, with more rows than the list has room for: they
+        // scroll inside it. And closing it again.
+        for round in ["opening a group", "closing it"] {
+            for pressed in [true, false] {
+                let pos = group.center();
+                let events = vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ];
+                same(&mut switcher, events, round);
+            }
+            for _ in 0..4 {
+                same(&mut switcher, vec![], round);
+            }
+            let expanded = switcher.expanded.contains(&saved.groups[1].id);
+            assert_eq!(expanded, round == "opening a group");
         }
-        assert!(
-            bottoms.iter().all(|top| near(*top, buttons.top())),
-            "{bottoms:?} from {buttons:?}"
-        );
-        let output = rest(&ctx, &mut switcher, &saved, &open);
-        let grown = popup(&ctx);
-        assert!(
-            near(grown.bottom(), before.bottom()),
-            "{before:?} to {grown:?}"
-        );
-        assert!(
-            grown.top() < before.top() - 100.0,
-            "{before:?} to {grown:?}"
-        );
-        let raised = painted(&output, "Search connections…").unwrap();
-        assert!(near(raised.top() - grown.top(), field.top() - before.top()));
-        for member in ["Meteor local MySQL", "Meteor local Redis"] {
-            let rows = texts(&output)
-                .into_iter()
-                .filter(|(row, galley)| galley.text() == member && grown.contains_rect(*row))
-                .count();
-            assert!(rows >= 1, "{member}");
-        }
-        // Closing the group again keeps the height.
-        switcher.toggle(saved.groups[1].id);
-        rest(&ctx, &mut switcher, &saved, &open);
-        assert_eq!(popup(&ctx), grown);
-        // Opened anew it is measured again, not shown, and is then as short as
-        // its list.
+        // Opened anew it is measured again, and comes out the same.
         let mut switcher = Switcher::new(0);
         let (_, output) = frame(&ctx, &mut switcher, &saved, vec![]);
         assert!(painted(&output, "Manage connections…").is_none());
         let output = rest(&ctx, &mut switcher, &saved, &open);
         assert_eq!(popup(&ctx), before);
-        assert_eq!(painted(&output, "Search connections…").unwrap(), field);
+        assert_eq!(search_field(&output), field);
+    }
+
+    #[test]
+    fn one_letter_of_a_search_and_an_opened_group_leave_the_search_field_where_it_is() {
+        // Three open connections and four collapsed groups of five: a search
+        // lists every match under its group, far more rows than the popup opens on.
+        let mut saved = ConnectionProfiles::default();
+        let mut open = Vec::new();
+        for group in ["Acme", "Apex", "Atlas", "Cobalt"] {
+            let id = saved.add_group(group.into()).unwrap();
+            for index in 0..5 {
+                let name = format!("{group} replica {index}");
+                let mut profile = Profile::draft(
+                    name.clone(),
+                    ConnectionKind::SQLite {
+                        path: "fixture.sqlite".into(),
+                    },
+                );
+                profile.group = Some(id);
+                let profile = saved.add_profile(profile).unwrap();
+                if index == 0 && open.len() < 3 {
+                    open.push(OpenConnection {
+                        id: egui::ViewportId::from_hash_of(("open", group)),
+                        name,
+                        profile: Some(profile),
+                        active: open.is_empty(),
+                    });
+                }
+            }
+        }
+        for size in [egui::vec2(1280.0, 820.0), egui::vec2(1920.0, 1200.0)] {
+            let ctx = egui::Context::default();
+            crate::fonts::install(&ctx);
+            let mut switcher = Switcher::new(0);
+            sized_frame(&ctx, &mut switcher, &saved, &open, size, vec![]);
+            let (_, output) = sized_frame(&ctx, &mut switcher, &saved, &open, size, vec![]);
+            let (before, field) = (popup(&ctx), search_field(&output));
+            let buttons = painted(&output, "Manage connections…").unwrap();
+            let group = painted(&output, "Cobalt").expect("a collapsed group");
+            assert!(painted(&output, "Cobalt replica 3").is_none());
+            // The window has room for more, and the popup does not take it later.
+            assert!(before.top() > 200.0, "{size}: {before:?}");
+            let same = |switcher: &mut Switcher, events: Vec<egui::Event>, step: &str| {
+                let (_, output) = sized_frame(&ctx, switcher, &saved, &open, size, events);
+                assert_eq!(popup(&ctx), before, "{size}, {step}");
+                assert_eq!(search_field(&output), field, "{size}, {step}");
+                assert_eq!(
+                    painted(&output, "Manage connections…").unwrap(),
+                    buttons,
+                    "{size}, {step}"
+                );
+                output
+            };
+            // Expanding a group by a click on its row.
+            for pressed in [true, false] {
+                let pos = group.center();
+                let events = vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ];
+                same(&mut switcher, events, "opening a group");
+            }
+            for _ in 0..4 {
+                same(&mut switcher, vec![], "a group open");
+            }
+            assert_eq!(switcher.expanded.len(), 1, "{size}");
+            // One letter that every connection's name has.
+            let mut switcher = Switcher::new(0);
+            sized_frame(&ctx, &mut switcher, &saved, &open, size, vec![]);
+            let (_, output) = sized_frame(&ctx, &mut switcher, &saved, &open, size, vec![]);
+            assert_eq!(
+                (popup(&ctx), search_field(&output)),
+                (before, field),
+                "{size}"
+            );
+            let output = same(
+                &mut switcher,
+                vec![egui::Event::Text("e".into())],
+                "one letter",
+            );
+            assert_eq!(switcher.search, "e");
+            assert!(painted(&output, "Open (3)").is_some(), "{size}");
+            for _ in 0..4 {
+                same(&mut switcher, vec![], "one letter typed");
+            }
+            let rows = switcher.rows(&open, &saved, &order(&saved, &groups_first()));
+            assert_eq!(rows.len(), 3 + 4 + 20, "{size}");
+        }
     }
 }
