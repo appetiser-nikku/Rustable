@@ -655,16 +655,27 @@ impl Rustable {
         }
     }
 
-    /// A connection that opens with nothing in its tab strip starts on its SQL
-    /// editor, with the keyboard in it: the draft kept for this connection if
-    /// there is one, an empty editor otherwise. A table or an editor that is
-    /// already open is left alone, and so is a workspace without SQL editors.
+    /// A connection that has opened, or a database just chosen on it, never
+    /// leaves the empty state on screen: with no table open it shows a SQL
+    /// editor, with the keyboard in it. That is an editor already open, the
+    /// one shown last or else the first; with none open, the draft kept for
+    /// this connection if there is one, and an empty editor otherwise. A
+    /// workspace without SQL editors is left alone.
     pub(super) fn start_on_editor(&mut self) {
-        if self.has_query_tabs()
-            && self.table_tabs.is_empty()
-            && !self.tabs.iter().any(|tab| tab.open)
+        if !self.has_query_tabs()
+            || !self.table_tabs.is_empty()
+            || self.showing_strip_tab().is_some()
         {
-            self.show_query();
+            return;
+        }
+        let open = if self.tabs.get(self.tab).is_some_and(|tab| tab.open) {
+            Some(self.tab)
+        } else {
+            self.tabs.iter().position(|tab| tab.open)
+        };
+        match open {
+            Some(index) => self.activate_query(index),
+            None => self.show_query(),
         }
     }
 
@@ -2577,19 +2588,32 @@ mod tests {
     }
 
     #[test]
-    fn editors_open_before_the_connection_opened_are_left_as_they_were() {
-        let (_directory, harness) = opened("", |app| {
-            app.tabs = vec![
-                QueryTab::new("select 42".into()),
-                QueryTab::new(String::new()),
-            ];
-            app.tabs[1].tab_pinned = true;
-        });
-        let app = &harness.app;
-        assert_eq!((app.tabs.len(), open_editors(app)), (2, 2));
-        assert_eq!(app.tabs[0].sql, "select 42");
-        assert!(app.tabs[1].sql.is_empty() && app.tabs[1].tab_pinned);
-        assert!(app.tab == 0 && app.view == View::Data);
+    fn editors_open_before_the_connection_opened_are_shown_and_none_is_added() {
+        // The editor shown last, or the first one when none is recorded: the
+        // slot a restored workspace starts on is not an open editor.
+        for (showed_last, shows) in [(1, 1), (2, 2), (0, 1)] {
+            let (_directory, mut harness) = opened("", |app| {
+                app.tabs = vec![
+                    QueryTab::dormant(),
+                    QueryTab::new("select 42".into()),
+                    QueryTab::new(String::new()),
+                ];
+                app.tabs[2].tab_pinned = true;
+                app.tab = showed_last;
+            });
+            let app = &harness.app;
+            assert!(app.view == View::Query && app.table_tabs.is_empty());
+            assert_eq!(app.tab, shows, "shown last: {showed_last}");
+            // As they were: the closed one closed, none added, nothing rewritten.
+            assert_eq!((app.tabs.len(), open_editors(app)), (3, 2));
+            assert!(!app.tabs[0].open && app.closed_tabs.is_empty());
+            assert_eq!(app.tabs[1].sql, "select 42");
+            assert!(app.tabs[2].sql.is_empty() && app.tabs[2].tab_pinned);
+            let painted = harness.frame(vec![]);
+            assert!(!painted.has("Your results will appear here"));
+            harness.frame(typed(" -- acme"));
+            assert!(harness.app.tabs[shows].sql.contains("-- acme"));
+        }
     }
 
     #[test]
