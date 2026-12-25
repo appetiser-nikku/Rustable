@@ -1420,7 +1420,7 @@ mod tests {
         let customers = app.active_table_tab.unwrap();
         // Opened and left as it was: nothing to keep, nothing to say.
         app.view = View::Structure;
-        app.add_column = Some(ColumnDraft::new("customers".into()));
+        app.add_column = Some(ColumnDraft::opened_empty("customers".into()));
         assert!(
             !app.table_tab_unsaved_id(customers),
             "no mark for an empty row"
@@ -1454,7 +1454,7 @@ mod tests {
 
         // Closing a tab drops an empty row the same way.
         app.discard_changes();
-        app.add_column = Some(ColumnDraft::new("orders".into()));
+        app.add_column = Some(ColumnDraft::opened_empty("orders".into()));
         app.close_table_tab_id(orders);
         assert!(app.close_table_confirmation.is_none());
         assert!(!app.table_tabs.iter().any(|tab| tab.id == orders));

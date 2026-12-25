@@ -544,9 +544,13 @@ struct ColumnDraft {
     default_kind: usize,
     default_text: String,
     error: Option<String>,
+    /// The row was opened empty and nothing has been typed or chosen in it since.
+    /// Never set for a row made from a staged column, and cleared for good by the
+    /// first edit, whatever the fields hold afterwards.
+    pristine: bool,
 }
 impl ColumnDraft {
-    /// The new column row as it opens.
+    /// A row with the fields a new column starts from.
     fn new(table: String) -> Self {
         Self {
             table,
@@ -556,12 +560,24 @@ impl ColumnDraft {
             default_kind: 0,
             default_text: String::new(),
             error: None,
+            pristine: false,
         }
     }
 
-    /// Nothing was typed or chosen in the row: there is nothing to keep or ask about.
+    /// The row the user opens to add a column, before anything is typed in it.
+    fn opened_empty(table: String) -> Self {
+        Self {
+            pristine: true,
+            ..Self::new(table)
+        }
+    }
+
+    /// Opened empty and never edited: there is nothing to keep or ask about. A row
+    /// that was typed into and emptied again, or that came from a staged column, is
+    /// the user's work and is not this.
     fn untouched(&self) -> bool {
-        self.name.is_empty()
+        self.pristine
+            && self.name.is_empty()
             && self.data_type == "TEXT"
             && !self.not_null
             && self.default_kind == 0
@@ -2789,7 +2805,7 @@ impl Rustable {
             return false;
         }
         self.view = View::Structure;
-        self.add_column = Some(ColumnDraft::new(self.browse.table.clone()));
+        self.add_column = Some(ColumnDraft::opened_empty(self.browse.table.clone()));
         true
     }
 
@@ -5105,7 +5121,7 @@ impl Rustable {
                                     )
                                     .clicked()
                             {
-                                self.add_column = Some(ColumnDraft::new(self.browse.table.clone()));
+                                self.add_column = Some(ColumnDraft::opened_empty(self.browse.table.clone()));
                                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("reveal-inline-column"), true));
                                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("focus-inline-column"), true));
                             }
@@ -17992,6 +18008,7 @@ mod dialog_shortcut_tests {
                         default_kind: 0,
                         default_text: String::new(),
                         error: None,
+                        pristine: false,
                     })
                 }
             }

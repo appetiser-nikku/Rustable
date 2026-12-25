@@ -106,6 +106,8 @@ impl Rustable {
                             .map(db::display)
                             .unwrap_or_default(),
                         error: None,
+                        // A column that was staged is the user's work, never an empty row.
+                        pristine: false,
                     });
                 }
             }
@@ -116,6 +118,8 @@ impl Rustable {
         };
         let mut stage = false;
         let mut discard = false;
+        // Any edit, even one typed and erased again, makes the row the user's work.
+        let mut edited = false;
         row.col(|ui| {
             pending_background(ui);
             schema_cell(ui, RichText::new("+"));
@@ -128,6 +132,7 @@ impl Rustable {
                     .font(egui::TextStyle::Monospace)
                     .desired_width(f32::INFINITY),
             );
+            edited |= response.changed();
             if ui.ctx().data_mut(|d| {
                 d.remove_temp::<bool>(egui::Id::new("focus-inline-column"))
                     .unwrap_or(false)
@@ -137,17 +142,19 @@ impl Rustable {
         });
         row.col(|ui| {
             pending_background(ui);
-            ui.add(
-                TextEdit::singleline(&mut draft.data_type)
-                    .hint_text("Data type")
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(f32::INFINITY),
-            );
+            edited |= ui
+                .add(
+                    TextEdit::singleline(&mut draft.data_type)
+                        .hint_text("Data type")
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY),
+                )
+                .changed();
         });
         row.col(|ui| {
             pending_background(ui);
             let mut nullable = !draft.not_null;
-            ui.checkbox(&mut nullable, "NULL");
+            edited |= ui.checkbox(&mut nullable, "NULL").changed();
             draft.not_null = !nullable;
         });
         row.col(|ui| {
@@ -161,15 +168,19 @@ impl Rustable {
                             .iter()
                             .enumerate()
                         {
-                            ui.selectable_value(&mut draft.default_kind, i, *text);
+                            edited |= ui
+                                .selectable_value(&mut draft.default_kind, i, *text)
+                                .changed();
                         }
                     });
                 if draft.default_kind >= 2 {
-                    ui.add(
-                        TextEdit::singleline(&mut draft.default_text)
-                            .hint_text("Value")
-                            .desired_width(ui.available_width()),
-                    );
+                    edited |= ui
+                        .add(
+                            TextEdit::singleline(&mut draft.default_text)
+                                .hint_text("Value")
+                                .desired_width(ui.available_width()),
+                        )
+                        .changed();
                 }
             });
         });
@@ -186,6 +197,9 @@ impl Rustable {
                     .clicked();
             });
         });
+        if edited {
+            draft.pristine = false;
+        }
         if !discard {
             self.add_column = Some(draft);
             if stage {
@@ -229,6 +243,7 @@ mod tests {
             default_kind: 4,
             default_text: "Follow up".into(),
             error: None,
+            pristine: false,
         });
         assert!(app.has_pending_edits());
         assert!(app.navigation_needs_discard(Some("customers")));
@@ -247,5 +262,73 @@ mod tests {
         );
         app.discard_changes();
         assert!(!app.has_pending_edits());
+    }
+    #[test]
+    fn a_row_typed_into_and_emptied_again_is_no_longer_untouched() {
+        let ctx = egui::Context::default();
+        let mut app = Rustable::with_launcher_preferences(&ctx, Preferences::default());
+        app.pending = None;
+        app.engine = "SQLite".into();
+        app.capabilities = db::ConnectorCapabilities::SQLITE;
+        app.safe = false;
+        app.view = View::Structure;
+        app.browse.table = "customers".into();
+        app.objects.push(db::Object {
+            name: "customers".into(),
+            kind: "table".into(),
+            schema: None,
+            display_name: None,
+            foreign_keys: vec![],
+            metadata_error: None,
+            columns: vec![],
+            ddl: String::new(),
+        });
+        // As the "+ Column" button opens it, with the keyboard in its name.
+        app.add_column = Some(ColumnDraft::opened_empty("customers".into()));
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new("focus-inline-column"), true));
+        let mut time = 0.0;
+        let mut frame = |app: &mut Rustable, events: Vec<egui::Event>| {
+            time += 0.05;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 600.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.structure(ui));
+                },
+            );
+        };
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        assert!(
+            app.add_column.as_ref().unwrap().untouched(),
+            "drawing the row is not an edit"
+        );
+        frame(&mut app, vec![egui::Event::Text("a".into())]);
+        assert_eq!(app.add_column.as_ref().unwrap().name, "a");
+        assert!(!app.add_column.as_ref().unwrap().untouched());
+        let backspace = |pressed| egui::Event::Key {
+            key: egui::Key::Backspace,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, vec![backspace(true), backspace(false)]);
+        let draft = app.add_column.as_ref().unwrap();
+        assert!(draft.name.is_empty(), "{:?}", draft.name);
+        assert!(
+            !draft.untouched(),
+            "the fields read as new, and the row is the user's work all the same"
+        );
+        // A row made from a staged column never is, whatever it holds.
+        assert!(!ColumnDraft::new("customers".into()).untouched());
     }
 }

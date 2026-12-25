@@ -141,6 +141,7 @@ impl Rustable {
                                         default_kind: 4,
                                         default_text: "standard".into(),
                                         error: None,
+                                        pristine: false,
                                     });
                                 } else if self.scene.starts_with("schema-drop-") {
                                     self.app.changes = vec![Change::DropColumn {
