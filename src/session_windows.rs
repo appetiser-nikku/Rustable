@@ -13,6 +13,8 @@ use std::path::PathBuf;
 
 const LAUNCHER_SIZE_MIGRATION: &str = "native-launcher-size-v1";
 const STRIP_ICONS_ONLY: &str = "connection-strip-icons-only";
+/// Between the switcher popup and the strip, and the window's bottom edge.
+const SWITCHER_GAP: f32 = 6.0;
 /// The window's size the first time it opens. It holds the workspaces now, not
 /// only the launcher it is named after.
 pub const LAUNCHER_SIZE: egui::Vec2 = egui::vec2(1280.0, 820.0);
@@ -789,8 +791,12 @@ impl SessionWindows {
                 name: tile.name,
             })
             .collect();
-        // Under the connection bar, which starts where the strip ends.
-        let anchor = ctx.available_rect().left_top() + egui::vec2(12.0, 52.0);
+        // Beside the strip's add button: the popup stands on the window's bottom
+        // edge, where the strip ends, and grows upward.
+        let anchor = egui::pos2(
+            ctx.available_rect().left() + SWITCHER_GAP,
+            ctx.content_rect().bottom() - SWITCHER_GAP,
+        );
         use connection_switcher::Action;
         match switcher.show(ctx, anchor, &open, self.root.saved_connections(), &order) {
             None => self.switcher = Some(switcher),
@@ -1962,8 +1968,8 @@ mod launcher_tests {
         assert!(tile.right() < 68.0);
         harness.click(tile.center());
         assert_eq!(harness.manager.showing(), Some(second));
-        // The manager shortcut, and so the connection bar, opens the switcher over
-        // the workspace rather than leaving it.
+        // The manager shortcut opens the switcher over the workspace rather than
+        // leaving it.
         harness.key(egui::Key::N, egui::Modifiers::COMMAND);
         assert!(harness.manager.switcher.is_some());
         assert_eq!(harness.manager.showing(), Some(second));
@@ -2345,6 +2351,75 @@ mod launcher_tests {
         harness.key(egui::Key::N, egui::Modifiers::COMMAND);
         assert!(harness.manager.switcher.is_some() && !harness.manager.manager_open);
         assert!(!harness.exited);
+    }
+
+    /// Where the switcher's popup is, frame and all.
+    fn switcher_popup(ctx: &egui::Context) -> egui::Rect {
+        ctx.memory(|memory| memory.area_rect(egui::Id::new("connection-switcher")))
+            .expect("the switcher's popup")
+    }
+
+    #[test]
+    fn the_switcher_opens_beside_the_add_button_and_grows_upward_inside_the_window() {
+        for (size, icons_only, groups) in [
+            (MIN_WINDOW_SIZE, false, 0),
+            (MIN_WINDOW_SIZE, true, 20),
+            (LAUNCHER_SIZE, false, 20),
+            (egui::vec2(1920.0, 1200.0), false, 2),
+        ] {
+            let case = format!("{size}, icons only: {icons_only}, {groups} groups");
+            let mut harness = Harness::new();
+            harness.size = size;
+            harness.manager.strip_icons_only = icons_only;
+            if groups > 0 {
+                save_many(&mut harness.manager, groups);
+            }
+            let first = harness.open_demo("First");
+            harness.open_demo("Second");
+            harness.settle();
+            let strip = if icons_only { 48.0 } else { 68.0 };
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            // The add button, in the middle of the strip's last 44 points.
+            let add = egui::pos2(strip * 0.5, size.y - 22.0);
+            let check = |harness: &mut Harness, way: &str| {
+                assert!(harness.manager.switcher.is_some(), "{case}, {way}");
+                for _ in 0..4 {
+                    harness.frame(vec![]);
+                }
+                let output = harness.frame(vec![]);
+                let popup = switcher_popup(&harness.ctx);
+                // It stands on the window's bottom edge beside the strip, level
+                // with the button, and reaches up from there.
+                assert_eq!(
+                    popup.left_bottom(),
+                    egui::pos2(strip + SWITCHER_GAP, size.y - SWITCHER_GAP),
+                    "{case}, {way}"
+                );
+                assert!(window.contains_rect(popup), "{case}, {way}: {popup:?}");
+                assert!(popup.y_range().contains(add.y), "{case}, {way}: {popup:?}");
+                // What it holds is drawn inside it: the search field first, the
+                // buttons last.
+                let search = painted(&output, "Search connections…").expect("the search field");
+                let manage = painted(&output, "Manage connections…").expect("the buttons");
+                assert!(
+                    popup.contains_rect(search) && popup.contains_rect(manage),
+                    "{case}, {way}: {search:?} and {manage:?} in {popup:?}"
+                );
+                assert!(search.top() < manage.top(), "{case}, {way}");
+                // A long list of saved connections fills the window's height.
+                assert_eq!(popup.top() < 40.0, groups >= 20, "{case}, {way}: {popup:?}");
+                harness.key(egui::Key::Escape, egui::Modifiers::NONE);
+                assert!(harness.manager.switcher.is_none(), "{case}, {way}");
+                popup
+            };
+            harness.click(add);
+            let clicked = check(&mut harness, "the add button");
+            // The shortcut opens the same popup in the same place.
+            assert_eq!(harness.manager.showing(), Some(first));
+            harness.key(egui::Key::N, egui::Modifiers::COMMAND);
+            assert_eq!(check(&mut harness, "the shortcut"), clicked);
+            assert!(!harness.exited, "{case}");
+        }
     }
 
     #[test]
