@@ -625,6 +625,8 @@ pub struct Rustable {
     triggers: Vec<Object>,
     foreign_keys: Vec<db::foreign_keys::ForeignKey>,
     table_tabs: Vec<table_tabs::TableTab>,
+    /// How many table tabs hold unsaved changes while they are off screen.
+    parked_edits: usize,
     active_table_tab: Option<u64>,
     next_table_tab_id: u64,
     /// Tells this workspace's tab strip apart from the others in the window.
@@ -1009,6 +1011,7 @@ impl Rustable {
             return true;
         }
         !self.changes.is_empty()
+            || self.parked_edits > 0
             || self.create_table.is_some()
             || self.add_column.is_some()
             || self.cell_draft_changed()
@@ -1029,6 +1032,7 @@ impl Rustable {
         if !self.close_work_blocked() {
             self.discard_specialized_changes();
             self.discard_changes();
+            self.discard_parked_edits(None);
         }
     }
     // The oldest editor is the connection's persistent scratchpad, even when
@@ -1820,6 +1824,7 @@ impl Rustable {
             triggers: vec![],
             foreign_keys: vec![],
             table_tabs: vec![],
+            parked_edits: 0,
             active_table_tab: None,
             next_table_tab_id: 0,
             tab_strip_key: workspace_tabs::next_strip_key(),
@@ -2271,6 +2276,7 @@ impl Rustable {
                     self.selected_index = None;
                     self.browse = Browse::default();
                     self.table_tabs.clear();
+                    self.parked_edits = 0;
                     self.active_table_tab = None;
                     self.foreign_keys.clear();
                     for tab in &mut self.tabs {
@@ -2684,16 +2690,20 @@ impl Rustable {
 
     fn prepare_table(&mut self, name: String) {
         self.remember_table_tab();
+        // Unsaved changes stay with the tab on screen, which is then kept: the table
+        // opens beside it.
+        self.park_tab_edits();
         if self.restore_table_tab(&name) {
             return;
         }
         // Reuse one preview for ordinary table browsing, never discard other
         // relationship previews as a side effect.
+        let replaceable = |tab: &&table_tabs::TableTab| !tab.kept && !tab.has_parked_edits();
         let replace = self
             .table_tabs
             .iter()
-            .find(|tab| Some(tab.id) == self.active_table_tab && !tab.kept)
-            .or_else(|| self.table_tabs.iter().rev().find(|tab| !tab.kept))
+            .find(|tab| Some(tab.id) == self.active_table_tab && replaceable(tab))
+            .or_else(|| self.table_tabs.iter().rev().find(replaceable))
             .map(|tab| tab.id);
         if let Some(id) = replace {
             self.table_tabs.retain(|tab| tab.id != id);
@@ -2702,6 +2712,7 @@ impl Rustable {
     }
 
     fn prepare_new_table(&mut self, name: String) {
+        self.park_tab_edits();
         self.table_loaded = false;
         self.table = Arc::default();
         self.columns.clear();
@@ -5591,6 +5602,8 @@ impl Rustable {
             return;
         }
         self.remember_table_tab();
+        // The table tab under the editor keeps its unsaved changes.
+        self.park_tab_edits();
         if self.view != View::Query || self.tab != index {
             self.row_selection.clear();
             self.selected = None;
@@ -5679,6 +5692,13 @@ impl Rustable {
             return;
         }
         let closes_active = self.view == View::Query && index == self.tab;
+        // Closing the last editor puts a table tab on screen, with its own changes.
+        if closes_active
+            && self.tabs.len() == 1
+            && self.defer_navigation(NavigationAction::CloseQuery(self.tabs[index].id))
+        {
+            return;
+        }
         if closes_active && !self.finish_cell_edit() {
             return;
         }
@@ -5695,6 +5715,7 @@ impl Rustable {
             self.tabs[0].open = false;
             self.tabs[0].tab_pinned = false;
             self.view = View::Data;
+            self.resume_tab_edits();
         } else {
             let mut tab = self.tabs.remove(index);
             tab.open = false;
@@ -8948,6 +8969,7 @@ impl Rustable {
             }
         }
         let mut history = self.history;
+        let mut show_editor = false;
         egui::Window::new("Query history & recovered queries")
             .id(egui::Id::new((
                 ctx.viewport_id(),
@@ -8971,7 +8993,7 @@ impl Rustable {
                                         self.tabs[self.tab].refresh_dirty();
                                         self.tabs[self.tab].open = true;
                                         self.tabs[self.tab].focus_editor = true;
-                                        self.view = View::Query;
+                                        show_editor = true;
                                     }
                                     ui.add(
                                         egui::Label::new(
@@ -8992,6 +9014,11 @@ impl Rustable {
                     });
             });
         self.history = history;
+        if show_editor {
+            // The table tab under the editor keeps its unsaved changes.
+            self.park_tab_edits();
+            self.view = View::Query;
+        }
         self.connections_window(ctx);
     }
 }
@@ -17219,7 +17246,7 @@ mod bracket_tab_navigation_tests {
         assert_eq!(app.tab, 0);
     }
     #[test]
-    fn tab_navigation_prompts_without_parsing_and_discard_resumes_switch() {
+    fn tab_navigation_stages_the_open_editor_or_stays_and_asks_nothing() {
         let (_ctx, mut app) = fixture();
         app.edit = Some(CellEdit {
             bulk_rows: Vec::new(),
@@ -17236,20 +17263,31 @@ mod bracket_tab_navigation_tests {
             focus: false,
             inspector: false,
         });
+        // A value that cannot be staged keeps its table on screen, with its message.
         app.navigate_workspace_tab(true);
         assert!(app.view == View::Data);
         assert!(app.edit.is_some());
         assert!(app.changes.is_empty());
-        assert!(app.navigation_confirmation.is_some());
-        assert!(app.error.is_none());
-        app.resolve_navigation(false);
+        assert!(app.navigation_confirmation.is_none());
+        assert!(app.error.is_some());
+        // One that can is staged, and stays with the table while the editor shows.
+        app.error = None;
         app.edit.as_mut().unwrap().text = "2".into();
         app.navigate_workspace_tab(true);
-        assert!(app.view == View::Data);
-        app.resolve_navigation(true);
         assert!(app.view == View::Query);
+        assert!(app.navigation_confirmation.is_none());
         assert!(app.edit.is_none());
         assert!(app.changes.is_empty());
+        assert!(app.has_pending_edits());
+        app.navigate_workspace_tab(false);
+        assert!(app.view == View::Data);
+        assert!(matches!(
+            app.changes.as_slice(),
+            [Change::Cell {
+                value: Value::Integer(2),
+                ..
+            }]
+        ));
     }
     fn event(
         key: egui::Key,

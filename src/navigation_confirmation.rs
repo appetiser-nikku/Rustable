@@ -9,6 +9,8 @@ pub(super) enum NavigationAction {
     Query(usize),
     NewQuery,
     ShowQuery,
+    /// Close the last SQL editor, by tab id: a table tab takes the screen.
+    CloseQuery(u64),
     Connection(Box<Command>, Pending),
 }
 
@@ -66,11 +68,42 @@ impl Rustable {
         if self.navigation_confirmation.is_some() {
             return true;
         }
+        let shows_another_tab = matches!(
+            action,
+            NavigationAction::Table(_)
+                | NavigationAction::TableTab(_)
+                | NavigationAction::Query(_)
+                | NavigationAction::NewQuery
+                | NavigationAction::ShowQuery
+        );
+        // A table tab keeps its unsaved changes while another tab is shown, so there
+        // is nothing to ask. The caller stages the open editor before it switches,
+        // and stays where it is with that editor's message when it cannot.
+        if shows_another_tab && self.view != View::Query && !self.browse.table.is_empty() {
+            if self.pending.is_some() && self.navigation_needs_discard(None) {
+                // The request running may be saving these changes.
+                return true;
+            }
+            self.clear_untouched_editors();
+            return false;
+        }
         let table = self
             .edit
             .as_ref()
             .map(|edit| edit.table.clone())
             .or_else(|| (!self.edit_table().is_empty()).then(|| self.edit_table().to_owned()));
+        // Changes staged in a SQL editor belong to no tab. None of them may follow
+        // to a table tab, which has changes of its own: ask about them all.
+        let to_table_tab = self.view == View::Query
+            && matches!(
+                action,
+                NavigationAction::Table(_)
+                    | NavigationAction::TableTab(_)
+                    | NavigationAction::CloseQuery(_)
+            );
+        let table = table.filter(|table| {
+            !(to_table_tab && self.changes.iter().any(|change| change.table() != table))
+        });
         if self.navigation_needs_discard(table.as_deref()) {
             if self.pending.is_some() {
                 return true;
@@ -108,6 +141,7 @@ impl Rustable {
         let verb = match confirmation.action {
             NavigationAction::Refresh | NavigationAction::RefreshSchema => "refresh",
             NavigationAction::Connection(..) => "switch connections",
+            NavigationAction::CloseQuery(_) => "close",
             _ => "change views",
         };
         let message = match &confirmation.table {
@@ -145,6 +179,8 @@ impl Rustable {
         }
         if matches!(confirmation.action, NavigationAction::Connection(..)) {
             self.discard_specialized_changes();
+            // The tabs go with the connection, and so do the changes parked in them.
+            self.discard_parked_edits(None);
         }
         let includes = |name: &str| {
             confirmation
@@ -178,6 +214,11 @@ impl Rustable {
             NavigationAction::Query(index) => self.activate_query(index),
             NavigationAction::NewQuery => self.new_tab(),
             NavigationAction::ShowQuery => self.show_query(),
+            NavigationAction::CloseQuery(id) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+                    self.close_tab(index);
+                }
+            }
             NavigationAction::Connection(command, pending) => self.dispatch(*command, pending),
         }
     }

@@ -18,6 +18,25 @@ pub(super) struct TableTab {
     selected_column: Option<usize>,
     selected_index: Option<usize>,
     structure_search: String,
+    edits: ParkedEdits,
+}
+/// The unsaved changes a table tab keeps while another tab is on screen, with their
+/// undo history. The tab on screen has none here: its changes are the app's own.
+#[derive(Clone, Default)]
+struct ParkedEdits {
+    changes: Vec<Change>,
+    history: change_history::ChangeHistory,
+}
+impl ParkedEdits {
+    fn is_empty(&self) -> bool {
+        self.changes.is_empty() && self.history.is_empty()
+    }
+}
+impl TableTab {
+    /// Unsaved changes are waiting with this tab for it to be shown again.
+    pub(super) fn has_parked_edits(&self) -> bool {
+        !self.edits.changes.is_empty()
+    }
 }
 struct TableSnapshot {
     details_loaded: bool,
@@ -32,8 +51,10 @@ impl Rustable {
         &mut self,
         removed: &std::collections::HashSet<String>,
     ) {
+        // A tab holding unsaved changes stays, whatever became of its table: they are
+        // the user's to discard. Showing it again reports that the table is gone.
         self.table_tabs
-            .retain(|tab| !removed.contains(&tab.browse.table));
+            .retain(|tab| !removed.contains(&tab.browse.table) || tab.has_parked_edits());
         for tab in &mut self.table_tabs {
             tab.snapshot = None;
         }
@@ -103,6 +124,12 @@ impl Rustable {
         } else {
             None
         };
+        let edits = existing
+            .map(|i| std::mem::take(&mut self.table_tabs[i].edits))
+            .unwrap_or_default();
+        // Changes still parked with the tab on screen come back once nothing else is
+        // staged, however the tab came to be shown.
+        let waiting = !edits.is_empty();
         let tab = TableTab {
             id,
             browse: self.browse.clone(),
@@ -127,12 +154,110 @@ impl Rustable {
             selected_column: self.selected_column,
             selected_index: self.selected_index,
             structure_search: self.structure_search.clone(),
+            edits,
         };
         if let Some(i) = existing {
             self.table_tabs[i] = tab;
         } else {
             self.table_tabs.push(tab);
         }
+        if waiting {
+            self.resume_tab_edits();
+        }
+    }
+
+    /// The table tab whose rows fill the workspace. Its unsaved changes are the app's
+    /// own (`changes`, their history); every other tab's are parked with the tab.
+    pub(super) fn table_tab_on_screen(&self) -> Option<u64> {
+        self.active_table_tab.filter(|_| self.view != View::Query)
+    }
+
+    /// Whether the tab has unsaved changes, on screen or parked. Constant time.
+    pub(super) fn table_tab_unsaved(&self, tab: &TableTab) -> bool {
+        tab.has_parked_edits()
+            || (self.table_tab_on_screen() == Some(tab.id) && self.navigation_needs_discard(None))
+    }
+
+    fn table_tab_unsaved_id(&self, id: u64) -> bool {
+        self.table_tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .is_some_and(|tab| self.table_tab_unsaved(tab))
+    }
+
+    /// Kept so that asking whether anything is unsaved reads no tab.
+    pub(super) fn recount_parked_edits(&mut self) {
+        self.parked_edits = self
+            .table_tabs
+            .iter()
+            .filter(|tab| tab.has_parked_edits())
+            .count();
+    }
+
+    /// Leave the unsaved changes on screen with their table tab, before another tab is
+    /// shown. They are moved whole with their undo history, never copied and never
+    /// merged: a tab that still holds parked changes keeps those, and what is on
+    /// screen then stays on screen.
+    pub(super) fn park_tab_edits(&mut self) {
+        if self.changes.is_empty() && self.change_history.is_empty() {
+            return;
+        }
+        // The reply to a save clears the changes on screen: while a request runs,
+        // they stay there.
+        if self.pending.is_some() {
+            return;
+        }
+        let Some(id) = self.table_tab_on_screen() else {
+            return;
+        };
+        let Some(tab) = self.table_tabs.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        if !tab.edits.is_empty() {
+            return;
+        }
+        tab.edits.changes = std::mem::take(&mut self.changes);
+        tab.edits.history = std::mem::take(&mut self.change_history);
+        // Never the preview the next table replaces.
+        tab.kept |= tab.has_parked_edits();
+        // A plan prepared from these changes must not be confirmed once they are
+        // off screen: the reply to a save clears the changes on screen.
+        self.review = None;
+        self.review_sql.clear();
+        if self.protection.modal_open() {
+            self.protection.clear();
+        }
+        self.recount_parked_edits();
+    }
+
+    /// Give the table tab on screen its parked changes back. They wait with the tab
+    /// while other changes are staged: two sets are never merged into one save.
+    pub(super) fn resume_tab_edits(&mut self) {
+        let Some(id) = self.table_tab_on_screen() else {
+            return;
+        };
+        let Some(tab) = self.table_tabs.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        if tab.edits.is_empty() || !self.changes.is_empty() {
+            return;
+        }
+        let edits = std::mem::take(&mut tab.edits);
+        self.changes = edits.changes;
+        self.change_history = edits.history;
+        self.review = None;
+        self.review_sql.clear();
+        self.recount_parked_edits();
+    }
+
+    /// Drop the changes parked with one tab, or with every tab.
+    pub(super) fn discard_parked_edits(&mut self, id: Option<u64>) {
+        for tab in &mut self.table_tabs {
+            if id.is_none_or(|id| id == tab.id) {
+                tab.edits = ParkedEdits::default();
+            }
+        }
+        self.recount_parked_edits();
     }
     pub(super) fn cache_table_result(&mut self) {
         if let Some(tab) = self
@@ -192,9 +317,22 @@ impl Rustable {
         }
     }
     pub(super) fn restore_table_tab_id(&mut self, id: u64) -> bool {
-        let Some(tab) = self.table_tabs.iter().find(|t| t.id == id).cloned() else {
+        self.load_table_tab(id, true)
+    }
+
+    /// `shown` is false when a SQL editor stays on screen over the table loaded.
+    fn load_table_tab(&mut self, id: u64, shown: bool) -> bool {
+        let Some(index) = self.table_tabs.iter().position(|t| t.id == id) else {
             return false;
         };
+        self.park_tab_edits();
+        // A rename left open names a column of the table being left.
+        self.rename = None;
+        self.rename_inline = false;
+        // Parked changes stay in the tab, out of the copy read below.
+        let edits = std::mem::take(&mut self.table_tabs[index].edits);
+        let tab = self.table_tabs[index].clone();
+        self.table_tabs[index].edits = edits;
         self.active_table_tab = Some(id);
         self.browse = tab.browse;
         self.table_display_name = Some((self.browse.table.clone(), tab.title));
@@ -226,6 +364,9 @@ impl Rustable {
             self.indexes.clear();
             self.triggers.clear();
             self.foreign_keys.clear();
+        }
+        if shown {
+            self.resume_tab_edits();
         }
         true
     }
@@ -267,23 +408,22 @@ impl Rustable {
         if !discard || self.pending.is_some() {
             return;
         }
-        let Some(name) = self
-            .table_tabs
-            .iter()
-            .find(|tab| tab.id == id)
-            .map(|tab| tab.browse.table.clone())
-        else {
+        if !self.table_tabs.iter().any(|tab| tab.id == id) {
             return;
-        };
-        if self.edit.as_ref().is_some_and(|edit| edit.table == name) {
-            self.edit = None;
         }
-        if self.browse.table == name {
+        // Only this tab's changes go: what is on screen when it is the tab on screen,
+        // and what is parked with it.
+        if self.table_tab_on_screen() == Some(id) {
+            self.edit = None;
+            self.add_column = None;
             self.rename = None;
             self.rename_inline = false;
+            self.changes.clear();
+            self.clear_change_history();
+            self.review = None;
+            self.review_sql.clear();
         }
-        self.changes.retain(|change| change.table() != name);
-        self.record_changes();
+        self.discard_parked_edits(Some(id));
         self.close_table_tab_id(id);
     }
 
@@ -293,26 +433,22 @@ impl Rustable {
 
     /// `successor` is the table to show if this was the loaded one; otherwise the last tab.
     pub(super) fn close_table_tab_preferring(&mut self, id: u64, successor: Option<u64>) {
-        let Some(name) = self
-            .table_tabs
-            .iter()
-            .find(|t| t.id == id)
-            .map(|t| t.browse.table.clone())
-        else {
+        if !self.table_tabs.iter().any(|t| t.id == id) {
             return;
-        };
+        }
         if self.pending.is_some() {
             return;
         }
-        if self.changes.iter().any(|c| c.table() == name)
-            || (self.cell_draft_changed()
-                && self.edit.as_ref().is_some_and(|edit| edit.table == name))
-            || (self.inline_rename_changed() && self.browse.table == name)
-        {
+        if self.table_tab_unsaved_id(id) {
             self.close_table_confirmation = Some(id);
             return;
         }
         if !self.finish_cell_edit() {
+            return;
+        }
+        // An open editor was staged just now: the tab has changes to ask about.
+        if self.table_tab_unsaved_id(id) {
+            self.close_table_confirmation = Some(id);
             return;
         }
         self.table_tabs.retain(|tab| tab.id != id);
@@ -334,12 +470,13 @@ impl Rustable {
             .filter(|id| self.table_tabs.iter().any(|t| t.id == *id))
             .or_else(|| self.table_tabs.last().map(|t| t.id))
         {
-            self.restore_table_tab_id(next);
-            if !self.table_loaded {
-                self.refresh();
-            }
+            // Under a SQL editor the table's parked changes stay parked.
+            self.load_table_tab(next, !query_active);
             if query_active {
                 self.view = View::Query;
+            }
+            if !self.table_loaded {
+                self.refresh();
             }
         } else if query_active || self.tabs.iter().any(|t| t.open) {
             self.show_query();
@@ -364,41 +501,79 @@ mod tests {
             None,
         )
     }
+    fn insert(app: &mut Rustable, id: u64) {
+        app.changes.push(Change::InsertRow {
+            id,
+            table: app.browse.table.clone(),
+            fields: vec![],
+        });
+        app.record_changes();
+    }
+
+    /// Whether the tab holds changes off screen. The count the window's prompts read
+    /// is checked against the tabs on the way.
+    fn parked(app: &Rustable, id: u64) -> bool {
+        let holding = |tab: &&TableTab| tab.has_parked_edits();
+        assert_eq!(
+            app.parked_edits,
+            app.table_tabs.iter().filter(holding).count()
+        );
+        app.table_tabs
+            .iter()
+            .any(|tab| tab.id == id && tab.has_parked_edits())
+    }
+
+    /// A kept table tab that is already loaded, so showing it requests nothing.
+    fn loaded(app: &mut Rustable, name: &str) -> u64 {
+        app.prepare_table(name.into());
+        app.table_loaded = true;
+        app.keep_table_tab(name);
+        app.active_table_tab.unwrap()
+    }
+
     #[test]
-    fn dirty_table_close_can_cancel_or_discard_only_that_table() {
+    fn closing_a_background_tab_with_changes_asks_and_discards_only_its_own() {
         let mut app = app();
         app.engine = "SQLite".into();
         app.capabilities = crate::db::ConnectorCapabilities::SQLITE;
-        app.prepare_table("first".into());
-        app.keep_table_tab("first");
-        let first = app.active_table_tab.unwrap();
-        app.prepare_table("second".into());
         app.pending = None;
-        app.changes = vec![
-            Change::InsertRow {
-                id: 100,
-                table: "first".into(),
-                fields: vec![],
-            },
-            Change::InsertRow {
-                id: 101,
-                table: "second".into(),
-                fields: vec![],
-            },
-        ];
-        app.record_changes();
+        let first = loaded(&mut app, "first");
+        insert(&mut app, 100);
+        let second = loaded(&mut app, "second");
+        insert(&mut app, 101);
+        assert!(parked(&app, first) && !parked(&app, second));
+        assert_eq!(app.changes.len(), 1, "each tab has its own changes");
+
         app.close_table_tab_id(first);
         assert_eq!(app.close_table_confirmation, Some(first));
-        assert_eq!(app.changes.len(), 2);
+        assert!(app.table_tabs.iter().any(|tab| tab.id == first));
         assert!(app.error.is_none());
         app.resolve_table_close(first, false);
-        assert_eq!(app.changes.len(), 2);
-        assert!(app.table_tabs.iter().any(|tab| tab.id == first));
+        assert!(parked(&app, first), "cancel keeps the tab and its changes");
+        assert_eq!(app.changes.len(), 1);
+
         app.close_table_tab_id(first);
         app.resolve_table_close(first, true);
-        assert_eq!(app.changes.len(), 1);
-        assert_eq!(app.changes[0].table(), "second");
         assert!(!app.table_tabs.iter().any(|tab| tab.id == first));
+        assert_eq!(app.active_table_tab, Some(second));
+        assert!(
+            matches!(app.changes.as_slice(), [Change::InsertRow { id: 101, .. }]),
+            "the tab on screen keeps its own"
+        );
+        assert_eq!(app.parked_edits, 0);
+        assert!(app.has_pending_edits());
+
+        // The tab on screen asks the same way, and loses only what it shows.
+        let third = loaded(&mut app, "third");
+        insert(&mut app, 102);
+        app.close_table_tab_id(third);
+        assert_eq!(app.close_table_confirmation, Some(third));
+        app.resolve_table_close(third, true);
+        assert_eq!(app.active_table_tab, Some(second));
+        assert!(matches!(
+            app.changes.as_slice(),
+            [Change::InsertRow { id: 101, .. }]
+        ));
     }
 
     #[test]
@@ -514,7 +689,10 @@ mod tests {
         assert_eq!(app.table_tabs.len(), 2);
         assert!(app.error.is_none());
         assert!(app.close_table_confirmation.is_some());
-        app.changes.clear();
+        // The changes went to the background with their tab.
+        assert!(app.changes.is_empty());
+        app.close_table_confirmation = None;
+        app.discard_parked_edits(None);
         app.close_named_table_tab("first");
         assert_eq!(app.table_tabs.len(), 1);
     }
@@ -576,5 +754,619 @@ mod tests {
         assert!(matches!(app.pending, Some(Pending::Table)));
         assert_eq!(app.table_tabs.len(), 2);
         assert!(app.prefs.query_history.is_empty());
+    }
+    fn settle(app: &mut Rustable) {
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        while app.pending.is_some() {
+            app.poll();
+            assert!(Instant::now() < until, "database worker did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    type Store = (
+        egui::Context,
+        tempfile::NamedTempFile,
+        rusqlite::Connection,
+        Rustable,
+    );
+
+    /// Acme's customers and orders in a SQLite file, a second connection to see what
+    /// reaches the file, and the customers table on screen.
+    fn store() -> Store {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let observer = rusqlite::Connection::open(file.path()).unwrap();
+        observer
+            .execute_batch(
+                "CREATE TABLE customers(id INTEGER PRIMARY KEY, name TEXT);
+                INSERT INTO customers VALUES (1, 'Acme'), (2, 'Apex');
+                CREATE TABLE orders(id INTEGER PRIMARY KEY, item TEXT);
+                INSERT INTO orders VALUES (10, 'Atlas'), (11, 'Borealis');",
+            )
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Rustable::with_initial_connection(
+            &ctx,
+            Preferences::default(),
+            Command::Open(Some(file.path().into())),
+            None,
+        );
+        settle(&mut app);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        app.safe = false;
+        show(&mut app, "customers");
+        (ctx, file, observer, app)
+    }
+
+    fn show(app: &mut Rustable, table: &str) {
+        app.open_table(table.into());
+        assert!(app.navigation_confirmation.is_none(), "nothing to ask");
+        settle(app);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(app.browse.table, table);
+    }
+
+    fn draft(app: &Rustable, row: usize, column: &str, text: &str) -> CellEdit {
+        let index = app
+            .table
+            .columns
+            .iter()
+            .position(|name| name == column)
+            .unwrap();
+        CellEdit {
+            bulk_rows: vec![],
+            bulk_changed: false,
+            undo_initialized: false,
+            insert_id: None,
+            advance: 0,
+            table: app.browse.table.clone(),
+            row: app.table.rows[row].clone(),
+            original_value: app.table.rows[row][index].clone(),
+            column: column.into(),
+            text: text.into(),
+            kind: 3,
+            focus: false,
+            inspector: false,
+        }
+    }
+
+    /// Type into a cell of the table on screen and leave the cell.
+    fn stage(app: &mut Rustable, row: usize, column: &str, text: &str) {
+        app.edit = Some(draft(app, row, column, text));
+        assert!(app.finish_cell_edit(), "{:?}", app.error);
+    }
+
+    fn save(app: &mut Rustable) {
+        app.confirm_changes_for_test();
+        settle(app);
+    }
+
+    fn value(observer: &rusqlite::Connection, sql: &str) -> String {
+        observer.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    const CUSTOMER_1: &str = "SELECT name FROM customers WHERE id = 1";
+    const CUSTOMER_2: &str = "SELECT name FROM customers WHERE id = 2";
+    const ORDER_10: &str = "SELECT item FROM orders WHERE id = 10";
+
+    #[test]
+    fn another_table_opens_beside_unsaved_changes_which_return_with_their_tab() {
+        let (_ctx, _file, observer, mut app) = store();
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let staged = app.changes.clone();
+        let customers = app.active_table_tab.unwrap();
+        let rows = app.table.clone();
+
+        app.open_table("orders".into());
+        assert!(app.navigation_confirmation.is_none(), "nothing to ask");
+        settle(&mut app);
+        assert_eq!(app.browse.table, "orders");
+        assert_eq!(app.table_tabs.len(), 2, "it opened in a tab of its own");
+        assert!(app.changes.is_empty(), "the tab on screen has no changes");
+        assert!(parked(&app, customers));
+        assert!(app.has_pending_edits() && app.close_blocked());
+        assert_eq!(value(&observer, CUSTOMER_1), "Acme", "nothing was written");
+
+        app.open_table("customers".into());
+        assert!(app.pending.is_none(), "its rows were kept");
+        assert_eq!(app.active_table_tab, Some(customers));
+        assert!(Arc::ptr_eq(&app.table, &rows));
+        assert_eq!(app.changes, staged, "exactly as they were");
+        assert!(!parked(&app, customers));
+        assert_eq!(app.parked_edits, 0);
+        save(&mut app);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(value(&observer, CUSTOMER_1), "Acme Ltd");
+        assert!(!app.has_pending_edits());
+    }
+
+    #[test]
+    fn saving_and_discarding_act_on_the_tab_on_screen_only() {
+        let (_ctx, _file, observer, mut app) = store();
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let staged = app.changes.clone();
+        let customers = app.active_table_tab.unwrap();
+        show(&mut app, "orders");
+        stage(&mut app, 0, "item", "Cobalt");
+        save(&mut app);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(value(&observer, ORDER_10), "Cobalt");
+        assert_eq!(value(&observer, CUSTOMER_1), "Acme", "not saved from here");
+        assert!(app.changes.is_empty());
+        assert!(parked(&app, customers) && app.has_pending_edits());
+
+        stage(&mut app, 1, "item", "Delta");
+        app.discard_changes();
+        assert!(app.changes.is_empty());
+        assert!(parked(&app, customers), "not discarded from here");
+
+        app.activate_table_tab_id(customers);
+        assert_eq!(app.changes, staged);
+        app.discard_changes();
+        assert!(!app.has_pending_edits());
+        assert_eq!(value(&observer, CUSTOMER_1), "Acme");
+    }
+
+    #[test]
+    fn a_schema_change_reloads_a_background_tab_and_leaves_its_changes() {
+        let (_ctx, _file, observer, mut app) = store();
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let staged = app.changes.clone();
+        let customers = app.active_table_tab.unwrap();
+        show(&mut app, "orders");
+        observer
+            .execute_batch(
+                "ALTER TABLE orders ADD COLUMN note TEXT; CREATE TABLE parts(id INTEGER);",
+            )
+            .unwrap();
+        app.refresh_schema();
+        assert!(
+            app.navigation_confirmation.is_none(),
+            "the tab on screen has nothing unsaved"
+        );
+        settle(&mut app);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.objects.iter().any(|object| object.name == "parts"));
+        assert!(parked(&app, customers));
+
+        app.activate_table_tab_id(customers);
+        assert!(
+            matches!(app.pending, Some(Pending::Table)),
+            "rows from before the schema change are not shown"
+        );
+        settle(&mut app);
+        assert_eq!(app.changes, staged);
+        save(&mut app);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(value(&observer, CUSTOMER_1), "Acme Ltd");
+        assert_eq!(value(&observer, CUSTOMER_2), "Apex");
+    }
+
+    #[test]
+    fn a_change_staged_before_its_table_was_altered_is_refused_and_kept() {
+        let (_ctx, _file, observer, mut app) = store();
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let customers = app.active_table_tab.unwrap();
+        show(&mut app, "orders");
+        observer
+            .execute_batch("ALTER TABLE customers ADD COLUMN city TEXT")
+            .unwrap();
+        app.refresh_schema();
+        settle(&mut app);
+        app.activate_table_tab_id(customers);
+        settle(&mut app);
+        assert_eq!(app.table.columns, ["id", "name", "city"]);
+        assert_eq!(app.changes.len(), 1, "the change is still the tab's");
+        // The change names its row by the columns the table had then.
+        save(&mut app);
+        assert!(app.error.is_some());
+        assert_eq!(value(&observer, CUSTOMER_1), "Acme", "nothing was written");
+        assert_eq!(value(&observer, CUSTOMER_2), "Apex");
+        assert_eq!(app.changes.len(), 1, "a refused change stays pending");
+    }
+
+    #[test]
+    fn a_tab_with_unsaved_changes_outlives_its_table() {
+        let (_ctx, _file, observer, mut app) = store();
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let customers = app.active_table_tab.unwrap();
+        show(&mut app, "orders");
+        observer.execute_batch("DROP TABLE customers").unwrap();
+        app.refresh_schema();
+        settle(&mut app);
+        assert!(!app.objects.iter().any(|object| object.name == "customers"));
+        assert!(
+            parked(&app, customers),
+            "its changes are not dropped unasked"
+        );
+        assert!(app.has_pending_edits());
+        assert_eq!(app.browse.table, "orders");
+
+        app.activate_table_tab_id(customers);
+        settle(&mut app);
+        assert!(app.error.is_some(), "the table is gone");
+        assert_eq!(app.changes.len(), 1);
+        app.close_table_tab_id(customers);
+        assert_eq!(app.close_table_confirmation, Some(customers));
+        app.resolve_table_close(customers, true);
+        assert!(!app.table_tabs.iter().any(|tab| tab.id == customers));
+        assert!(!app.has_pending_edits());
+    }
+
+    #[test]
+    fn refreshing_another_tab_asks_nothing_and_leaves_parked_changes() {
+        let (_ctx, _file, _observer, mut app) = store();
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let staged = app.changes.clone();
+        let customers = app.active_table_tab.unwrap();
+        show(&mut app, "orders");
+        app.refresh_current_view();
+        assert!(app.navigation_confirmation.is_none());
+        assert!(matches!(app.pending, Some(Pending::Table)));
+        settle(&mut app);
+        assert!(parked(&app, customers));
+
+        // Refreshing the tab that has them asks, as before.
+        app.activate_table_tab_id(customers);
+        app.refresh_current_view();
+        assert!(app.navigation_confirmation.is_some());
+        assert!(app.pending.is_none());
+        app.resolve_navigation(false);
+        assert_eq!(app.changes, staged);
+    }
+
+    #[test]
+    fn reconnecting_asks_before_parked_changes_are_dropped() {
+        let (_ctx, _file, observer, mut app) = store();
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let customers = app.active_table_tab.unwrap();
+        show(&mut app, "orders");
+        assert!(app.changes.is_empty());
+
+        app.dispatch(Command::Open(None), Pending::Connect(None));
+        assert!(app.navigation_confirmation.is_some());
+        assert!(app.pending.is_none(), "nothing is sent before the answer");
+        app.resolve_navigation(false);
+        assert!(parked(&app, customers), "cancel keeps them");
+
+        app.dispatch(Command::Open(None), Pending::Connect(None));
+        app.resolve_navigation(true);
+        assert!(matches!(app.pending, Some(Pending::Connect(_))));
+        settle(&mut app);
+        assert!(!app.has_pending_edits());
+        assert_eq!(app.parked_edits, 0);
+        assert!(app.table_tabs.iter().all(|tab| !tab.has_parked_edits()));
+        assert_eq!(value(&observer, CUSTOMER_1), "Acme");
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_changes_of_every_tab() {
+        let (_ctx, _file, observer, mut app) = store();
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let customers = app.active_table_tab.unwrap();
+        show(&mut app, "orders");
+        stage(&mut app, 0, "item", "Cobalt");
+        let staged = app.changes.clone();
+        // The row changes under the tab on screen: its save is refused.
+        observer
+            .execute("UPDATE orders SET item = 'Delta' WHERE id = 10", [])
+            .unwrap();
+        save(&mut app);
+        assert!(app.error.is_some());
+        assert_eq!(value(&observer, ORDER_10), "Delta", "nothing was written");
+        assert_eq!(app.changes, staged, "the tab on screen keeps its changes");
+        assert!(parked(&app, customers), "and so does the other tab");
+        assert_eq!(value(&observer, CUSTOMER_1), "Acme");
+
+        app.activate_table_tab_id(customers);
+        assert_eq!(app.changes.len(), 1);
+        save(&mut app);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(value(&observer, CUSTOMER_1), "Acme Ltd");
+    }
+
+    #[test]
+    fn the_same_table_in_two_tabs_keeps_two_sets_of_changes() {
+        let (_ctx, _file, observer, mut app) = store();
+        let first = app.active_table_tab.unwrap();
+        stage(&mut app, 0, "name", "Acme One");
+        // A second tab of the same table, as following a relationship to it opens.
+        app.remember_table_tab();
+        app.prepare_new_table("customers".into());
+        app.refresh();
+        settle(&mut app);
+        let second = app.active_table_tab.unwrap();
+        assert_ne!(first, second);
+        assert!(
+            app.changes.is_empty(),
+            "the first tab's change is not shown here"
+        );
+        assert!(parked(&app, first));
+
+        stage(&mut app, 1, "name", "Apex Two");
+        save(&mut app);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(value(&observer, CUSTOMER_2), "Apex Two");
+        assert_eq!(
+            value(&observer, CUSTOMER_1),
+            "Acme",
+            "the first tab's change is not saved through this one"
+        );
+        assert!(parked(&app, first));
+
+        // Both tabs change the same row; this one saves first.
+        stage(&mut app, 0, "name", "Acme Two");
+        save(&mut app);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(value(&observer, CUSTOMER_1), "Acme Two");
+
+        app.activate_table_tab_id(first);
+        settle(&mut app);
+        assert!(
+            matches!(app.changes.as_slice(), [Change::Cell { value: Value::Text(name), .. }] if name == "Acme One")
+        );
+        save(&mut app);
+        assert!(
+            app.error.is_some(),
+            "the row is not the one this tab loaded"
+        );
+        assert_eq!(
+            value(&observer, CUSTOMER_1),
+            "Acme Two",
+            "nothing is overwritten"
+        );
+        assert_eq!(
+            app.changes.len(),
+            1,
+            "the change stays for the user to decide"
+        );
+    }
+
+    #[test]
+    fn a_reloaded_tab_keeps_a_change_whose_row_is_no_longer_shown() {
+        let (_ctx, _file, observer, mut app) = store();
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let staged = app.changes.clone();
+        let customers = app.active_table_tab.unwrap();
+        show(&mut app, "orders");
+        observer
+            .execute("DELETE FROM customers WHERE id = 1", [])
+            .unwrap();
+        // Its rows are read again when it is shown, as after a statement that changed them.
+        app.invalidate_context_table_snapshots(&["customers".into()]);
+        app.activate_table_tab_id(customers);
+        assert!(matches!(app.pending, Some(Pending::Table)));
+        settle(&mut app);
+        assert_eq!(app.table.rows.len(), 1);
+        assert_eq!(app.changes, staged, "the change is still listed");
+        let Change::Cell { original, .. } = &app.changes[0] else {
+            unreachable!()
+        };
+        assert!(
+            app.table.rows.iter().all(|row| row != original),
+            "and is shown on none of the rows"
+        );
+        save(&mut app);
+        assert!(app.error.is_some());
+        assert_eq!(
+            value(&observer, CUSTOMER_2),
+            "Apex",
+            "no other row takes it"
+        );
+        assert_eq!(
+            value(&observer, "SELECT count(*) || '' FROM customers"),
+            "1"
+        );
+        assert_eq!(app.changes, staged);
+    }
+
+    #[test]
+    fn leaving_a_tab_stages_its_open_editor_or_stays() {
+        let (_ctx, _file, observer, mut app) = store();
+        let customers = app.active_table_tab.unwrap();
+        // Typed and left open: it becomes one of the tab's changes, as on another cell.
+        app.edit = Some(draft(&app, 0, "name", "Acme Ltd"));
+        show(&mut app, "orders");
+        assert!(app.edit.is_none() && app.changes.is_empty());
+        assert!(parked(&app, customers));
+        app.activate_table_tab_id(customers);
+        assert!(
+            matches!(app.changes.as_slice(), [Change::Cell { value: Value::Text(name), .. }] if name == "Acme Ltd")
+        );
+        assert_eq!(value(&observer, CUSTOMER_1), "Acme");
+
+        // A value that cannot be staged: the tab stays, with the editor and its message.
+        app.edit = Some(draft(&app, 1, "id", "not a number"));
+        app.edit.as_mut().unwrap().kind = 1;
+        app.open_table("orders".into());
+        assert_eq!(app.browse.table, "customers");
+        assert!(app.navigation_confirmation.is_none() && app.pending.is_none());
+        assert_eq!(app.edit.as_ref().unwrap().text, "not a number");
+        assert!(app.error.is_some());
+        assert_eq!(app.changes.len(), 1);
+        app.new_tab();
+        assert!(app.view != View::Query);
+        assert_eq!(app.edit.as_ref().unwrap().text, "not a number");
+
+        // Opened and not typed in: nothing to keep.
+        app.error = None;
+        app.edit = None;
+        app.discard_changes();
+        app.edit = Some(draft(&app, 1, "name", "Apex"));
+        show(&mut app, "orders");
+        assert!(app.edit.is_none());
+        assert!(!app.has_pending_edits());
+    }
+
+    #[test]
+    fn closing_the_window_counts_changes_in_background_tabs() {
+        let mut app = app();
+        app.pending = None;
+        let first = loaded(&mut app, "first");
+        insert(&mut app, 100);
+        loaded(&mut app, "second");
+        assert!(app.changes.is_empty() && parked(&app, first));
+        assert!(app.has_pending_edits());
+        assert!(app.close_blocked() && !app.close_work_blocked());
+        // The answer to the window's discard prompt.
+        app.discard_for_close();
+        assert!(!parked(&app, first));
+        assert!(!app.has_pending_edits() && !app.close_blocked());
+    }
+
+    #[test]
+    fn a_sql_editor_opens_over_unsaved_changes_and_they_return_with_the_table() {
+        let mut app = app();
+        app.pending = None;
+        let first = loaded(&mut app, "first");
+        insert(&mut app, 100);
+        app.new_tab();
+        assert!(app.navigation_confirmation.is_none(), "nothing to ask");
+        assert!(app.view == View::Query);
+        assert!(app.changes.is_empty() && parked(&app, first));
+        assert!(app.has_pending_edits());
+
+        // Closing the last editor shows the table again.
+        app.close_tab(app.tab);
+        assert!(app.view != View::Query);
+        assert!(matches!(
+            app.changes.as_slice(),
+            [Change::InsertRow { id: 100, .. }]
+        ));
+        assert!(!parked(&app, first));
+
+        app.show_query();
+        assert!(app.view == View::Query && parked(&app, first));
+        // What is staged from an editor belongs to no tab: leaving it still asks, and
+        // it never joins the table's own changes.
+        app.changes.push(Change::InsertRow {
+            id: 101,
+            table: "second".into(),
+            fields: vec![],
+        });
+        app.record_changes();
+        app.activate_table_tab_id(first);
+        assert!(app.navigation_confirmation.is_some());
+        assert!(app.view == View::Query && parked(&app, first));
+        app.resolve_navigation(false);
+        assert!(matches!(
+            app.changes.as_slice(),
+            [Change::InsertRow { id: 101, .. }]
+        ));
+        app.close_tab(app.tab);
+        assert!(app.navigation_confirmation.is_some(), "closing it asks too");
+        app.resolve_navigation(true);
+        assert!(app.view != View::Query);
+        assert!(matches!(
+            app.changes.as_slice(),
+            [Change::InsertRow { id: 100, .. }]
+        ));
+        assert_eq!(app.parked_edits, 0);
+    }
+
+    #[test]
+    fn no_tab_is_left_while_a_save_is_running() {
+        let mut app = app();
+        app.pending = None;
+        let first = loaded(&mut app, "first");
+        let second = loaded(&mut app, "second");
+        app.activate_table_tab_id(first);
+        insert(&mut app, 100);
+        // The reply to a save clears the changes on screen: they must be the ones sent.
+        app.pending = Some(Pending::Apply);
+        app.open_table("second".into());
+        app.activate_table_tab_id(second);
+        app.new_tab();
+        app.show_query();
+        app.park_tab_edits();
+        assert_eq!(app.active_table_tab, Some(first));
+        assert!(app.view != View::Query);
+        assert_eq!(app.changes.len(), 1);
+        assert_eq!(app.parked_edits, 0);
+        app.pending = None;
+    }
+
+    #[test]
+    fn a_save_awaiting_confirmation_is_dropped_when_its_tab_leaves_the_screen() {
+        let (_ctx, _file, observer, mut app) = store();
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let customers = app.active_table_tab.unwrap();
+        app.preview_changes();
+        settle(&mut app);
+        assert!(app.protection.modal_open(), "the statements wait for a yes");
+        // The reply to a save clears the changes on screen, so the statements of a
+        // tab that left it are never sent.
+        show(&mut app, "orders");
+        assert!(!app.protection.modal_open());
+        assert!(parked(&app, customers));
+        app.confirm_changes_for_test();
+        settle(&mut app);
+        assert_eq!(value(&observer, CUSTOMER_1), "Acme", "nothing was written");
+        assert!(parked(&app, customers));
+    }
+
+    #[test]
+    fn following_a_relationship_leaves_unsaved_changes_with_the_tab_left() {
+        let mut app = app();
+        app.engine = "SQLite".into();
+        app.capabilities = crate::db::ConnectorCapabilities::SQLITE;
+        app.pending = None;
+        let people = loaded(&mut app, "people");
+        insert(&mut app, 100);
+        let key = db::foreign_keys::ForeignKey {
+            name: "manager".into(),
+            schema: None,
+            table: "people".into(),
+            columns: vec!["manager_id".into()],
+            referenced_columns: vec!["id".into()],
+        };
+        app.follow_foreign_key(&key, &["manager_id".into()], &[Value::Integer(9)]);
+        app.pending = None;
+        assert_ne!(app.active_table_tab, Some(people));
+        assert_eq!(app.browse.table, "people");
+        assert!(
+            app.changes.is_empty(),
+            "the same table, and not its changes"
+        );
+        assert!(parked(&app, people));
+        app.table_loaded = true;
+        app.activate_table_tab_id(people);
+        assert!(matches!(
+            app.changes.as_slice(),
+            [Change::InsertRow { id: 100, .. }]
+        ));
+    }
+
+    #[test]
+    fn changes_wait_with_their_tab_and_are_never_merged() {
+        let mut app = app();
+        app.pending = None;
+        let first = loaded(&mut app, "first");
+        insert(&mut app, 100);
+        app.show_query();
+        assert!(parked(&app, first));
+        // Something staged from an editor reaches the table view unasked, as from the
+        // application menu: the tab's own changes stay parked until it is gone.
+        app.changes.push(Change::InsertRow {
+            id: 101,
+            table: "second".into(),
+            fields: vec![],
+        });
+        app.record_changes();
+        app.view = View::Data;
+        app.remember_table_tab();
+        assert!(matches!(
+            app.changes.as_slice(),
+            [Change::InsertRow { id: 101, .. }]
+        ));
+        assert!(parked(&app, first));
+        assert!(app.has_pending_edits());
+        app.discard_changes();
+        app.remember_table_tab();
+        assert!(matches!(
+            app.changes.as_slice(),
+            [Change::InsertRow { id: 100, .. }]
+        ));
+        assert!(!parked(&app, first));
     }
 }

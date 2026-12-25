@@ -83,7 +83,10 @@ impl Rustable {
 
         self.invalidate_schema_snapshots(&removed);
         self.sidebar_selection = Default::default();
-        if removed.contains(&self.browse.table) {
+        // A tab that holds unsaved changes outlives its table. It is still the loaded
+        // one, under a SQL editor, and its rows are asked for when it is shown.
+        let removed_current = removed.contains(&self.browse.table);
+        if removed_current && self.active_table_tab.is_none() {
             self.browse = Browse::default();
             self.table = Arc::default();
             self.columns.clear();
@@ -93,7 +96,7 @@ impl Rustable {
             self.selected = None;
             self.row_selection.clear();
             self.status = "Schema refreshed · the selected table no longer exists".into();
-        } else if !self.browse.table.is_empty() {
+        } else if !removed_current && !self.browse.table.is_empty() {
             // Explicit schema refresh reloads the current table once. Paging,
             // sorting, filtering and ordinary data refresh never take this path.
             self.refresh();

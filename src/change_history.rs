@@ -2,13 +2,14 @@
 //! Retain the current state and reversible changed spans, not full snapshots.
 use super::*;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ChangeHistory {
     current: Vec<Change>,
     steps: Vec<HistoryStep>,
     position: usize,
 }
 
+#[derive(Clone)]
 struct HistoryStep {
     start: usize,
     len: usize,
@@ -123,6 +124,11 @@ impl ChangeHistory {
     fn clear(&mut self) {
         // A successful commit/discard releases the session's history storage.
         *self = Self::default();
+    }
+
+    /// Nothing staged and nothing to undo or redo.
+    pub(super) fn is_empty(&self) -> bool {
+        self.current.is_empty() && self.steps.is_empty()
     }
 }
 
@@ -618,6 +624,32 @@ mod tests {
             inspector: false,
         });
         assert!(app.finish_cell_edit());
+    }
+
+    #[test]
+    fn undo_stays_with_a_tabs_changes_in_the_background_and_back() {
+        let (_ctx, _file, mut app) = fixture();
+        let tab = app.active_table_tab.unwrap();
+        edit(&mut app, "first");
+        let first = app.changes.clone();
+        edit(&mut app, "second");
+        let second = app.changes.clone();
+        // Another table is shown: nothing of this tab's can be undone from there.
+        app.prepare_table("elsewhere".into());
+        assert!(app.changes.is_empty());
+        app.restore_change_history(false);
+        app.restore_change_history(true);
+        assert!(app.changes.is_empty());
+        app.activate_table_tab_id(tab);
+        wait(&mut app);
+        assert_eq!(app.changes, second);
+        app.restore_change_history(false);
+        assert_eq!(app.changes, first);
+        app.restore_change_history(false);
+        assert!(app.changes.is_empty());
+        app.restore_change_history(true);
+        app.restore_change_history(true);
+        assert_eq!(app.changes, second);
     }
 
     #[test]
