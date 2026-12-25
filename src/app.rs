@@ -4017,12 +4017,11 @@ impl Rustable {
         } else {
             Color32::WHITE
         };
-        // Safe mode and Refresh, New query, the pane toggles and Settings
-        // follow the bar; reserve them and their gaps before it takes the rest.
+        // Safe mode and Refresh, the pane toggles and Settings follow the
+        // bar; reserve them and their gaps before it takes the rest.
         let right_controls = crate::icons::toolbar_group_width(2) * 2.0
-            + workspace_toolbar::NEW_QUERY_WIDTH
             + crate::icons::toolbar_group_width(1)
-            + 6.0 * 3.0;
+            + 6.0 * 2.0;
         let width = (ui.available_width() - right_controls - ui.spacing().item_spacing.x).max(1.0);
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(width, crate::icons::TOOLBAR_GROUP_HEIGHT),
@@ -4121,14 +4120,11 @@ impl Rustable {
                 context.summary()
             )
         });
-        // The name and the database button take their own clicks; the rest of
-        // the bar keeps the context menu (or the warehouse context popup).
+        // The database button takes its own clicks; the rest of the bar, the
+        // name included, keeps the context menu (or the warehouse context popup).
         let parts = if transaction.blocks_replacement() {
             transaction_indicator::paint(ui, rect, transaction, &label, &timing);
-            workspace_toolbar::ConnectionBarParts {
-                name: None,
-                database: None,
-            }
+            workspace_toolbar::ConnectionBarParts { database: None }
         } else {
             let environment = format!(
                 "{}{}{}",
@@ -4167,16 +4163,6 @@ impl Rustable {
                 },
             )
         };
-        if let Some(name) = parts.name
-            && name
-                .on_hover_text(format!(
-                    "Connections · {}",
-                    crate::icons::shortcut(ui.ctx(), false, "N")
-                ))
-                .clicked()
-        {
-            self.request_connection_manager();
-        }
         if let Some(database) = parts.database
             && database
                 .on_hover_text(format!(
@@ -4187,13 +4173,6 @@ impl Rustable {
                 .clicked()
         {
             self.open_navigator(true);
-        }
-        if transaction.blocks_replacement()
-            && self.warehouse_context.is_none()
-            && response.clicked()
-        {
-            // The transaction banner hides the name; the whole bar stands in for it.
-            self.request_connection_manager();
         }
         if let Some(context) = &self.warehouse_context {
             let response = response.on_hover_text("Active connection context · click for database, execution settings and cost policy");
@@ -4425,12 +4404,6 @@ impl Rustable {
                             &mut self.inspector,
                         );
                         self.shared_preferences_dirty |= activity_before != self.prefs.activity_visible;
-                        if workspace_toolbar::new_query_button(ui, self.view == View::Query)
-                            .on_hover_text("Open SQL editor")
-                            .clicked()
-                        {
-                            self.open_sql();
-                        }
                         crate::icons::toolbar_group(ui, 2, |ui| {
                             self.safe_mode_toggle(ui, Some(crate::icons::TOOLBAR_BUTTON.x));
                             if ui

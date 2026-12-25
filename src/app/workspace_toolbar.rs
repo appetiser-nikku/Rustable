@@ -3,7 +3,6 @@
 //! shown in place of a workspace whose connection could not be established.
 use super::*;
 
-pub(super) const NEW_QUERY_WIDTH: f32 = 108.0;
 const SIDEBAR_STRIP_WIDTH: f32 = 28.0;
 
 /// A connect that never produced a session. Drawn in place of the workspace
@@ -100,9 +99,8 @@ fn connect_target(command: &Command) -> ConnectTarget {
     }
 }
 
-/// The parts of the connection bar that take their own clicks.
+/// The part of the connection bar that takes its own clicks.
 pub(super) struct ConnectionBarParts {
-    pub name: Option<egui::Response>,
     pub database: Option<egui::Response>,
 }
 
@@ -117,7 +115,7 @@ pub(super) struct ConnectionBarText<'a> {
 }
 
 /// Paint environment, connection name, database button and timing inside the
-/// bar, and return the name's and the database button's own click areas.
+/// bar, and return the database button's own click area. The name is a label.
 pub(super) fn connection_bar_parts(
     ui: &egui::Ui,
     rect: egui::Rect,
@@ -186,26 +184,11 @@ pub(super) fn connection_bar_parts(
     let galley = single_line(
         text.name,
         egui::FontId::proportional(13.0),
-        (end - x - 18.0 - reserved).max(24.0),
+        (end - x - 10.0 - reserved).max(24.0),
     );
-    let name_rect = egui::Rect::from_min_max(
-        egui::pos2(x - 6.0, rect.center().y - 12.0),
-        egui::pos2(x + galley.size().x + 20.0, rect.center().y + 12.0),
-    );
-    let name = clickable(name_rect, "connection-name", "Connections");
-    if name.as_ref().is_some_and(|name| name.hovered()) {
-        labels.rect_filled(name_rect, 12.0, overlay(false));
-    }
-    let chevron = x + galley.size().x + 10.0;
+    let width = galley.size().x;
     labels.galley(centered(&galley, x), galley, ink);
-    crate::icons::paint(
-        &labels,
-        egui::pos2(chevron, rect.center().y),
-        "chevron-down",
-        12.0,
-        ink,
-    );
-    x = name_rect.right() + 6.0;
+    x += width + 10.0;
     let mut database = None;
     if let Some(label) = text.database {
         let galley = single_line(
@@ -255,48 +238,7 @@ pub(super) fn connection_bar_parts(
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
         labels.galley(centered(&galley, x), galley, color);
     }
-    ConnectionBarParts { name, database }
-}
-
-/// The toolbar's query button: the old "SQL" action with the label it earns.
-pub(super) fn new_query_button(ui: &mut egui::Ui, selected: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(NEW_QUERY_WIDTH, crate::icons::TOOLBAR_GROUP_HEIGHT),
-        egui::Sense::click(),
-    );
-    let visuals = ui.style().interact_selectable(&response, selected);
-    ui.painter().rect(
-        rect,
-        16.0,
-        ui.visuals().widgets.inactive.weak_bg_fill,
-        ui.visuals().widgets.noninteractive.bg_stroke,
-        egui::StrokeKind::Inside,
-    );
-    if selected || response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(
-            rect.shrink2(egui::vec2(2.0, 4.0)),
-            12.0,
-            visuals.weak_bg_fill,
-        );
-    }
-    crate::icons::paint(
-        ui.painter(),
-        egui::pos2(rect.left() + 20.0, rect.center().y),
-        "plus",
-        14.0,
-        visuals.fg_stroke.color,
-    );
-    ui.painter().text(
-        egui::pos2(rect.left() + 33.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        "New query",
-        egui::FontId::proportional(13.0),
-        visuals.fg_stroke.color,
-    );
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "New query")
-    });
-    response
+    ConnectionBarParts { database }
 }
 
 /// Two chevrons pointing where the sidebar goes: left to hide, right to show.
@@ -1003,6 +945,8 @@ mod tests {
         fills: Vec<(egui::Rect, Color32)>,
         /// Where full-height vertical lines were drawn.
         vlines: Vec<f32>,
+        /// Where images, the icons among them, were drawn.
+        images: Vec<egui::Rect>,
         /// Text the frame handed to the platform clipboard.
         copied: Vec<String>,
         /// How long the frame said it can wait before the next one.
@@ -1015,8 +959,12 @@ mod tests {
         clip: egui::Rect,
         fills: &mut Vec<(egui::Rect, Color32)>,
         vlines: &mut Vec<f32>,
+        images: &mut Vec<egui::Rect>,
     ) {
         match shape {
+            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                images.push(mesh.calc_bounds());
+            }
             egui::Shape::Rect(rect) if rect.fill.a() > 0 => {
                 let visible = rect.rect.intersect(clip);
                 if visible.is_positive() {
@@ -1033,7 +981,7 @@ mod tests {
             }
             egui::Shape::Vec(shapes) => {
                 for shape in shapes {
-                    collect_visible(shape, clip, fills, vlines);
+                    collect_visible(shape, clip, fills, vlines, images);
                 }
             }
             _ => {}
@@ -1134,6 +1082,7 @@ mod tests {
                 rects: Vec::new(),
                 fills: Vec::new(),
                 vlines: Vec::new(),
+                images: Vec::new(),
                 copied: output
                     .platform_output
                     .commands
@@ -1152,6 +1101,7 @@ mod tests {
                     clipped.clip_rect,
                     &mut painted.fills,
                     &mut painted.vlines,
+                    &mut painted.images,
                 );
             }
             painted
@@ -1889,15 +1839,14 @@ mod tests {
         let mut harness = Harness::new(workspace_app(&ctx), ctx, |app, ctx| app.toolbar(ctx));
         harness.app.changes.push(staged_change());
         let painted = harness.frame(vec![]);
-        // Left to right: the bar, Safe mode and Refresh, New query, the pane
-        // toggles, Settings. Nothing sits to the left of the bar any more.
+        // Left to right: the bar, Safe mode and Refresh, the pane toggles,
+        // Settings. Nothing sits to the left of the bar any more.
         let groups = painted.toolbar_groups();
         let (bar, _) = painted.connection_bar();
         assert_eq!(groups[0].0, bar, "the bar starts the toolbar");
         assert!(bar.left() < 12.0, "{bar:?}");
         let expected = [
             crate::icons::toolbar_group_width(2),
-            NEW_QUERY_WIDTH,
             crate::icons::toolbar_group_width(2),
             crate::icons::toolbar_group_width(1),
         ];
@@ -1906,11 +1855,66 @@ mod tests {
             assert!((rect.width() - width).abs() < 0.1, "{groups:?}");
             assert!(rect.left() >= bar.right() + 5.0, "{groups:?}");
         }
-        assert!(painted.has("New query") && !painted.has("SQL"));
+        // The query button is gone, and so is the room that was kept for it.
+        assert!(!painted.has("New query") && !painted.has("SQL"));
+        toolbar_is_packed(&painted, SIZE.x);
+    }
+
+    /// The bar ends one gap before the buttons, the buttons sit one gap apart
+    /// and the last one ends at the window's edge: no room is kept for a
+    /// button that is not drawn.
+    fn toolbar_is_packed(painted: &Painted, window: f32) {
+        let groups = painted.toolbar_groups();
+        let gap = groups[1].0.left() - groups[0].0.right();
+        assert!((10.0..=16.0).contains(&gap), "{groups:?}");
+        for pair in groups[1..].windows(2) {
+            let gap = pair[1].0.left() - pair[0].0.right();
+            assert!((4.0..=6.0).contains(&gap), "{groups:?}");
+        }
+        let end = groups.last().unwrap().0.right();
+        assert!((0.0..=12.0).contains(&(window - end)), "{groups:?}");
     }
 
     #[test]
-    fn connection_name_raises_the_manager_request_and_the_bar_keeps_appearance_on_right_click() {
+    fn the_toolbar_keeps_no_room_for_a_query_button_at_any_width() {
+        // From the narrowest window the wide toolbar is drawn in, upward.
+        for width in [720.0, 892.0, 1000.0, 1280.0, 1920.0] {
+            let ctx = egui::Context::default();
+            let mut app = workspace_app(&ctx);
+            app.engine = "MySQL".into();
+            app.active_profile = Some(identity("Acme local MySQL"));
+            app.connected_database = Some("acme".into());
+            let mut harness = Harness::new(app, ctx, |app, ctx| app.toolbar(ctx));
+            harness.size = egui::vec2(width, 760.0);
+            harness.frame(vec![]);
+            let painted = harness.frame(vec![]);
+            assert_eq!(painted.toolbar_groups().len(), 4, "width {width}");
+            assert!(!painted.has("New query"), "width {width}");
+            toolbar_is_packed(&painted, width);
+            let (bar, _) = painted.connection_bar();
+            assert!(bar.width() > 400.0, "width {width}: {bar:?}");
+        }
+    }
+
+    #[test]
+    fn the_narrow_toolbar_still_opens_the_sql_editor() {
+        let ctx = egui::Context::default();
+        let mut harness = narrow(workspace_app(&ctx), ctx);
+        let painted = harness.frame(vec![]);
+        assert!(!painted.has("New query"), "{:?}", painted.texts);
+        for text in ["Items", "SQL", "Inspector", "More"] {
+            assert!(painted.has(text), "{text:?}: {:?}", painted.texts);
+        }
+        // Items covers the workspace and its tab strip; SQL leads back to an editor.
+        harness.click(painted.center("Items"), egui::PointerButton::Primary);
+        assert_eq!(harness.app.compact_panel, 1);
+        harness.click(painted.center("SQL"), egui::PointerButton::Primary);
+        assert_eq!(harness.app.compact_panel, 0);
+        assert!(harness.app.view == View::Query && harness.app.tabs[harness.app.tab].open);
+    }
+
+    #[test]
+    fn connection_name_is_a_label_and_the_bar_keeps_appearance_on_right_click() {
         let ctx = egui::Context::default();
         let mut app = workspace_app(&ctx);
         app.child_window = true;
@@ -1924,12 +1928,58 @@ mod tests {
             "{:?}",
             painted.texts
         );
-        let name = painted.center("Meteor local MySQL");
-        harness.click(name, egui::PointerButton::Primary);
-        assert!(!harness.app.connections, "a hosted workspace asks its host");
-        assert!(harness.app.take_manager_request());
-        assert!(!harness.app.take_manager_request());
+        // The name is text and nothing more: the database button follows it
+        // one gap on, with no arrow and no room for one in between.
+        let name = painted
+            .texts
+            .iter()
+            .find(|(text, _)| text == "Meteor local MySQL")
+            .expect("the name")
+            .1;
+        let database = painted.center("meteor");
+        let button = painted
+            .rects
+            .iter()
+            .map(|(rect, _)| *rect)
+            .find(|rect| (rect.height() - 24.0).abs() < 0.1 && rect.contains(database))
+            .expect("the database button");
+        assert!(
+            (button.left() - name.right() - 10.0).abs() < 0.6,
+            "{name:?} {button:?}"
+        );
+        // The only arrow in the bar is the database button's own.
+        let (bar, _) = painted.connection_bar();
+        let icons: Vec<_> = painted
+            .images
+            .iter()
+            .filter(|icon| bar.contains_rect(**icon))
+            .collect();
+        assert_eq!(icons.len(), 2, "{icons:?}");
+        assert!(
+            icons.iter().all(|icon| button.contains_rect(**icon)),
+            "{icons:?} {button:?}"
+        );
+
+        // A click on it opens nothing, here or in the host.
+        let name = name.center();
+        let clicked = harness.click(name, egui::PointerButton::Primary);
+        assert!(!harness.app.take_manager_request() && !harness.app.connections);
         assert!(!harness.app.take_connection_edit_request());
+        assert!(!harness.app.navigator.open);
+        assert_eq!(clicked.texts.len(), painted.texts.len(), "no menu opened");
+
+        // Resting on it says what the rest of the bar says, not "Connections".
+        harness.frame(vec![egui::Event::PointerMoved(name)]);
+        harness.time += 2.0;
+        harness.frame(vec![]);
+        let hovered = harness.frame(vec![]);
+        assert!(
+            hovered.containing("Right-click to edit connection appearance"),
+            "{:?}",
+            hovered.texts
+        );
+        assert!(!hovered.containing("Connections"), "{:?}", hovered.texts);
+        harness.frame(vec![egui::Event::PointerGone]);
 
         // The database button lives in the bar and still browses databases.
         harness.click(painted.center("meteor"), egui::PointerButton::Primary);
@@ -1948,10 +1998,31 @@ mod tests {
         assert!(harness.app.take_connection_edit_request());
         assert!(harness.app.take_manager_request());
 
-        // Outside a host the same click opens the manager here, as the plug did.
+        // The name is as inert outside a host.
         harness.app.child_window = false;
         harness.click(name, egui::PointerButton::Primary);
-        assert!(harness.app.connections);
+        assert!(!harness.app.connections);
+        assert!(!harness.app.take_manager_request());
+    }
+
+    #[test]
+    fn the_switcher_shortcut_still_raises_the_manager_request() {
+        let ctx = egui::Context::default();
+        let mut app = workspace_app(&ctx);
+        app.child_window = true;
+        let mut harness = Harness::new(app, ctx, |app, ctx| {
+            app.manager_shortcut(ctx);
+            app.toolbar(ctx);
+        });
+        harness.frame(vec![egui::Event::Key {
+            key: egui::Key::N,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }]);
+        assert!(!harness.app.connections, "a hosted workspace asks its host");
+        assert!(harness.app.take_manager_request());
         assert!(!harness.app.take_manager_request());
     }
 
@@ -2136,9 +2207,8 @@ mod tests {
         });
         assert!((heading.height() - line).abs() < 0.5, "{heading:?}");
 
-        // The rest of the toolbar has nothing to act on.
-        harness.click(painted.center("New query"), egui::PointerButton::Primary);
-        assert!(harness.app.view == View::Data);
+        // The toolbar offers no query button, and the workspace none either.
+        assert!(!painted.has("New query"));
 
         harness.click(
             painted.center("Edit connection…"),
@@ -2146,12 +2216,12 @@ mod tests {
         );
         assert!(harness.app.take_connection_edit_request());
         assert!(harness.app.take_manager_request());
-        // The name still raises the plain manager request.
+        // The name is a label here too.
         harness.click(
             painted.center("Amber local MySQL"),
             egui::PointerButton::Primary,
         );
-        assert!(harness.app.take_manager_request());
+        assert!(!harness.app.take_manager_request());
         assert!(!harness.app.take_connection_edit_request());
     }
 
