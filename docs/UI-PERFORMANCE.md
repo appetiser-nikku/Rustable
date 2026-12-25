@@ -3297,3 +3297,269 @@ and 120 Hz; GPU and compositor; multiple monitors, mixed DPI, monitor disconnect
 reconnect; window moving, snapping and tiling; macOS and Windows; the welcome and
 "Select a connection" screens. These are CPU layout and tessellation figures from a
 headless egui context on one Linux machine. The app was not run.
+
+#### Measured a third time (2026-12-26)
+
+Candidate `1e9af4c76ce1b0b6ce62e7c8e1830055c9d6c593` against the same base
+`74926d933b5b423f2852dfc50a7b641505bbda94`, measured between 2026-12-25 23:07 and
+2026-12-26 01:28 (+08:00) with a clean working tree. Since the block above the tab
+strip (fixed-width tabs with icons, one order, dragging, an unsaved dot), the
+toolbar, the connection strip and switcher, the grid footer, where unsaved changes
+are kept and the safe-mode button had all changed, so every suite was run again.
+Machine, toolchain, profile, scale, fixtures, sample counts and the `mise` shim are
+as above, and the script was not edited.
+
+Seven script runs of five pairs each: the default suite; `--connection-shell
+--workspace-tabs --connection-list`; `--connection-activity`;
+`--postgres-connections`; `--native-clicks`; `--grid-selection --cell-editor
+--query-editor`; and `--query-protection`, added because the safe-mode button
+changed. All seven ended inconclusive; none returned a regression verdict. Each
+run's two binaries were then measured again through the script's own `measure`,
+`parse_output` and `compare`: 40 pairs of every suite, a second 40 for the tab strip
+and the list, 100 for the default suite with the grid and query-editor cases, 200
+for the toolbar, the connection form, clicks and query protection, and 40 pairs of
+every suite with the clock held up as described above. The script run with
+`--pending-rows` was again left out: `pending_row_reopen_frame_benchmark` still
+panics at `src/insert_row_benchmark.rs:55` on both binaries. The pending-row
+comparison was measured directly, 40 pairs. Still not covered by any workload: the
+welcome and "Select a connection" screens and tab dragging.
+
+Machine state: quiet. Nothing else compiled during a measurement, the desktop
+session held about a sixth of one core, and no other heavy process ran through a
+batch. **The idle machine's clock noise is as described above, so most standard
+batches are again inconclusive, not passes.** The tables give the largest standard
+batch first and the held-clock result in the last column; the held-clock batches are
+a supplement under an artificial load and compare the two revisions with each other
+only.
+
+Tab strip and saved-connection list, 40 pairs (median of per-run CPU milliseconds,
+p50 / p95 / p99 / max). The 8-tab cases draw no all-tabs button on the candidate,
+where the base draws one:
+
+| Case | Base | Candidate | p95 result | Clock held |
+| --- | --- | --- | --- | --- |
+| `connections/list/20/idle` | 0.1499 / 0.2453 / 0.3962 / 0.4726 | 0.1385 / 0.2551 / 0.3745 / 0.4268 | +4.0% · inconclusive | -7.0% · pass |
+| `connections/list/20/scroll` | 0.1581 / 0.1899 / 0.2370 / 0.2689 | 0.1521 / 0.1824 / 0.1986 / 0.2409 | -4.0% · inconclusive | -4.1% · pass |
+| `connections/list/20/search` | 0.0540 / 0.1626 / 0.2212 / 0.2364 | 0.0511 / 0.1557 / 0.1886 / 0.2005 | -4.2% · pass | -7.7% · pass |
+| `connections/list/200/idle` | 0.6125 / 0.7337 / 0.8582 / 1.0935 | 0.4252 / 0.5108 / 0.5617 / 0.8010 | -30.4% · pass | -33.2% · pass |
+| `connections/list/200/scroll` | 0.6288 / 0.7557 / 0.9179 / 1.1075 | 0.4434 / 0.5291 / 0.6184 / 0.8157 | -30.0% · pass | -30.1% · pass |
+| `connections/list/200/search` | 0.3732 / 0.7528 / 1.1206 / 1.2707 | 0.2573 / 0.4848 / 0.5545 / 0.6315 | -35.6% · inconclusive | -31.4% · pass |
+| `connections/list/2000/idle` | 7.7120 / 9.2463 / 10.2005 / 10.8117 | 4.0024 / 4.6802 / 5.1469 / 5.3683 | -49.4% · pass | -42.8% · pass |
+| `connections/list/2000/scroll` | 7.5492 / 8.9407 / 9.7528 / 10.2980 | 3.8595 / 4.5494 / 5.1616 / 5.5717 | -49.1% · pass | -42.6% · pass |
+| `connections/list/2000/search` | 0.9992 / 8.4795 / 11.6850 / 12.1956 | 0.4207 / 4.0329 / 4.4798 / 4.6284 | -52.4% · pass | -48.2% · pass |
+| `tabs/strip/300/idle` | 0.6180 / 0.7377 / 0.8985 / 1.0864 | 0.0651 / 0.0816 / 0.0932 / 0.1025 | -88.9% · pass | -89.5% · pass |
+| `tabs/strip/300/switch` | 0.6220 / 0.7432 / 0.9647 / 1.0818 | 0.0783 / 0.0967 / 0.1097 / 0.1199 | -87.0% · pass | -87.3% · pass |
+| `tabs/strip/8/idle` | 0.0645 / 0.1985 / 0.2253 / 0.2433 | 0.0700 / 0.1902 / 0.2126 / 0.2261 | -4.2% · inconclusive | -0.2% · pass |
+| `tabs/strip/8/switch` | 0.0559 / 0.0697 / 0.0800 / 0.0868 | 0.0587 / 0.0740 / 0.0850 / 0.0925 | +6.1% · pass | +0.8% · pass |
+
+A second standard 40-pair batch read -21.9%, -8.0% and -13.1% for the 20-row list,
+-29.8%, -29.4% and -35.1% for 200 rows, -47.7%, -47.3% and -51.0% for 2,000 rows,
+-89.7% and -88.2% for 300 tabs, and -2.6% and +7.0% for 8 tabs. The gains of the two
+earlier measurements hold with the new tab look and the opened-order strip. The
+2,000-row list still costs 4.6802 ms at p95 at rest on the candidate; it is still
+not virtualized.
+
+Candidate-only cases from the same 40 standard runs, 160 samples each; absolute
+costs with no baseline. The `shell/window` cases are not comparable with the blocks
+above: a connection now opens on an empty SQL editor instead of loading its first
+table, so the fixture's window draws no grid.
+
+| Case | p50 / p95 / p99 / max, median of runs | Worst run maximum |
+| --- | --- | ---: |
+| `shell/strip/2-open/30-saved` | 0.0258 / 0.0338 / 0.0473 / 0.0554 | 0.2237 |
+| `shell/switcher/2-open/30-saved` | 0.1179 / 0.1465 / 0.2154 / 1.0209 | 4.7353 |
+| `shell/strip/12-open/210-saved` | 0.0395 / 0.0500 / 0.0584 / 0.0640 | 0.2870 |
+| `shell/switcher/12-open/210-saved` | 0.2015 / 0.2502 / 0.2721 / 0.3188 | 0.6751 |
+| `shell/window/1-connections/idle` | 0.1515 / 0.1843 / 0.2088 / 0.2308 | 0.6998 |
+| `shell/window/8-connections/idle` | 0.1717 / 0.2017 / 0.2206 / 0.2530 | 0.7315 |
+| `shell/window/8-connections/switch` | 0.1669 / 0.2019 / 0.2277 / 0.2648 | 0.7366 |
+| `tabs/list/300` | 0.1066 / 0.1296 / 0.1411 / 0.1530 | 0.4938 |
+| `tabs/unsaved/300/switch` | 0.0829 / 0.1029 / 0.1232 / 0.1271 | 0.5486 |
+
+Three manual, ignored benchmarks, run by name on the candidate's binary, 40 runs
+each, 160 samples per case; no baseline exists. All three ran and printed results.
+`title_bar_toolbar_frame_benchmark` draws the toolbar as the window's title bar at
+960, 1280 and 2560 points wide, idle and busy;
+`connection_strip_drag_frame_benchmark` carries a tile along the strip with 2 and 12
+connections open; `table_footer_staged_changes_frame_benchmark` draws the table
+workspace with no staged changes, with 12 in the footer at 1280 points, and with 12
+in their own row at 640 points. The first title-bar case is the first case of its
+process, where the clock is still rising; with the clock held the six title-bar
+cases read 0.0458 to 0.0460 ms at p50 idle and 0.0592 to 0.0624 ms busy.
+
+| Case | p50 / p95 / p99 / max, median of runs | Worst run maximum |
+| --- | --- | ---: |
+| `titlebar/toolbar/960/false` | 0.0737 / 0.1066 / 0.1404 / 0.1531 | 0.3662 |
+| `titlebar/toolbar/960/true` | 0.0461 / 0.0613 / 0.0774 / 0.0954 | 0.5647 |
+| `titlebar/toolbar/1280/false` | 0.0311 / 0.0364 / 0.0455 / 0.0496 | 0.3500 |
+| `titlebar/toolbar/1280/true` | 0.0407 / 0.0511 / 0.0635 / 0.0731 | 0.1934 |
+| `titlebar/toolbar/2560/false` | 0.0310 / 0.0397 / 0.0465 / 0.0526 | 0.3215 |
+| `titlebar/toolbar/2560/true` | 0.0418 / 0.0581 / 0.0713 / 0.0777 | 0.3274 |
+| `shell/strip-drag/2-open` | 0.0257 / 0.0320 / 0.0458 / 0.0662 | 0.1538 |
+| `shell/strip-drag/12-open` | 0.0408 / 0.0557 / 0.0857 / 0.1326 | 0.8782 |
+| `footer/staged/none` | 0.0385 / 0.0543 / 0.0719 / 0.0868 | 0.2961 |
+| `footer/staged/footer` | 0.0374 / 0.0493 / 0.0650 / 0.0712 | 0.4457 |
+| `footer/staged/row` | 0.0466 / 0.0584 / 0.0739 / 0.0789 | 0.3079 |
+
+Default suite with `--grid-selection --cell-editor --query-editor`, 100 pairs. Where
+the last column has two results, the first is from the default suite's own binaries
+and the second from this run's:
+
+| Case | Base | Candidate | p95 result | Clock held |
+| --- | --- | --- | --- | --- |
+| `grid/cell-entry` | 0.0125 / 0.0199 / 0.0323 / 0.0415 | 0.0125 / 0.0197 / 0.0279 / 0.0412 | -1.2% · inconclusive | -0.8% · pass |
+| `grid/horizontal mouse/layout` | 0.6264 / 0.8168 / 0.9727 / 1.0923 | 0.6450 / 0.8422 / 1.0270 / 1.1344 | +3.1% · pass | +3.9% · pass; +2.9% · pass |
+| `grid/horizontal mouse/tessellation` | 0.1325 / 0.2315 / 0.3110 / 0.3877 | 0.1304 / 0.2382 / 0.3219 / 0.4021 | +2.9% · pass | +0.7% · pass; -0.0% · pass |
+| `grid/horizontal mouse/wheel_layout` | 0.6165 / 0.8070 / 0.9311 / 0.9311 | 0.6374 / 0.8575 / 0.9574 / 0.9574 | +6.3% · pass | +3.8% · pass; +4.0% · pass |
+| `grid/horizontal precise/layout` | 0.6249 / 0.8243 / 0.9959 / 1.1107 | 0.6482 / 0.8538 / 1.0350 / 1.1256 | +3.6% · pass | +3.7% · pass; +3.1% · pass |
+| `grid/horizontal precise/tessellation` | 0.1330 / 0.2395 / 0.3223 / 0.4034 | 0.1324 / 0.2373 / 0.3167 / 0.3888 | -0.9% · inconclusive | +0.4% · pass; -3.2% · pass |
+| `grid/horizontal precise/wheel_layout` | 0.6249 / 0.8243 / 0.9959 / 1.1107 | 0.6482 / 0.8538 / 1.0350 / 1.1256 | +3.6% · pass | +3.7% · pass; +3.1% · pass |
+| `grid/selected-cell-edit/false` | 0.1018 / 0.1440 / 0.1697 / 0.1885 | 0.1039 / 0.1468 / 0.1681 / 0.1870 | +2.0% · inconclusive | -0.4% · pass |
+| `grid/selected-cell-edit/true` | 0.0408 / 0.0539 / 0.0628 / 0.0710 | 0.0419 / 0.0560 / 0.0655 / 0.0803 | +3.8% · inconclusive | +0.2% · pass |
+| `grid/selection/row-tail-click` | 0.2223 / 0.2700 / 0.3385 / 0.4000 | 0.2229 / 0.2685 / 0.3114 / 0.3694 | -0.5% · pass | +0.6% · pass |
+| `grid/selection/select-all` | 0.2202 / 0.2692 / 0.3365 / 0.4026 | 0.2222 / 0.2662 / 0.3161 / 0.3937 | -1.1% · pass | +0.7% · pass |
+| `grid/vertical mouse/layout` | 0.6473 / 0.8102 / 1.0287 / 1.2309 | 0.6707 / 0.8283 / 1.0202 / 1.1756 | +2.2% · pass | +1.9% · pass; +4.5% · pass |
+| `grid/vertical mouse/tessellation` | 0.1297 / 0.2275 / 0.3013 / 0.3737 | 0.1294 / 0.2351 / 0.3176 / 0.4208 | +3.3% · inconclusive | -0.2% · pass; +5.8% · pass |
+| `grid/vertical mouse/wheel_layout` | 0.6531 / 0.8319 / 1.0903 / 1.0903 | 0.6795 / 0.8505 / 0.9782 / 0.9782 | +2.2% · inconclusive | +2.5% · pass; +3.1% · pass |
+| `grid/vertical precise/layout` | 0.6424 / 0.7999 / 0.9463 / 1.0875 | 0.6662 / 0.8208 / 0.9765 / 1.1120 | +2.6% · pass | +2.7% · pass; +3.7% · pass |
+| `grid/vertical precise/tessellation` | 0.1287 / 0.2235 / 0.2995 / 0.4097 | 0.1267 / 0.2254 / 0.3071 / 0.3884 | +0.8% · inconclusive | +3.7% · pass; +2.2% · pass |
+| `grid/vertical precise/wheel_layout` | 0.6424 / 0.7999 / 0.9463 / 1.0875 | 0.6662 / 0.8208 / 0.9765 / 1.1120 | +2.6% · pass | +2.7% · pass; +3.7% · pass |
+| `query/editor-history` | 0.8969 / 1.0592 / 1.3182 / 1.3949 | 0.9039 / 1.0469 / 1.2713 / 1.4094 | -1.2% · pass | -3.3% · inconclusive |
+| `query/editor-results/0/1280` | 0.1032 / 0.2775 / 0.3382 / 1.0399 | 0.1051 / 0.2325 / 0.3244 / 0.7928 | -16.2% · inconclusive | -0.2% · pass |
+| `query/editor-results/128/760` | 0.1230 / 0.1883 / 0.2161 / 0.3115 | 0.1253 / 0.1784 / 0.2111 / 0.3182 | -5.3% · inconclusive | +1.0% · pass |
+| `query/editor-results/4/1280` | 0.1112 / 0.1645 / 0.2003 / 0.3170 | 0.1137 / 0.1788 / 0.2258 / 0.3223 | +8.7% · inconclusive | +1.4% · pass |
+| `query/editor-results/4/500` | 0.1136 / 0.1660 / 0.2033 / 0.3048 | 0.1152 / 0.1667 / 0.2022 / 0.3095 | +0.4% · inconclusive | +1.9% · pass |
+| `sidebar/20` | 0.1213 / 0.2152 / 0.2493 / 0.2493 | 0.1186 / 0.2236 / 0.2656 / 0.2656 | +3.9% · inconclusive | +4.4% · pass; +4.9% · pass |
+| `sidebar/200` | 0.0934 / 0.1160 / 0.1529 / 0.1529 | 0.0977 / 0.1233 / 0.1532 / 0.1532 | +6.3% · inconclusive | +4.0% · pass; +3.6% · pass |
+| `sidebar/2000` | 0.1225 / 0.1532 / 0.1938 / 0.1938 | 0.1270 / 0.1556 / 0.1888 / 0.1888 | +1.6% · inconclusive | +3.6% · pass; +3.9% · pass |
+| `workspace/12/false` | 0.7029 / 0.9169 / 1.2385 / 1.2385 | 0.7063 / 0.9331 / 1.2915 / 1.2915 | +1.8% · inconclusive | -0.8% · pass; +1.2% · pass |
+| `workspace/12/true` | 0.8221 / 1.0923 / 1.4659 / 1.4659 | 0.8239 / 1.0884 / 1.4537 / 1.4537 | -0.4% · pass | +2.0% · pass; +0.6% · pass |
+| `workspace/120/false` | 0.9577 / 1.2596 / 1.6529 / 1.6529 | 0.9749 / 1.2757 / 1.6591 / 1.6591 | +1.3% · pass | +0.7% · pass; -0.6% · pass |
+| `workspace/120/true` | 1.2445 / 1.5983 / 2.0071 / 2.0071 | 1.2586 / 1.6005 / 2.0051 / 2.0051 | +0.1% · pass | +1.9% · pass; +2.6% · pass |
+
+Toolbar, `--connection-activity`, 200 pairs. The fixtures call the toolbar with no
+window host, so they measure the toolbar row, not the title bar:
+
+| Case | Base | Candidate | p95 result | Clock held |
+| --- | --- | --- | --- | --- |
+| `connection/activity/1280/false/false` | 0.0417 / 0.0509 / 0.0620 / 0.0678 | 0.0276 / 0.0310 / 0.0405 / 0.0472 | -39.0% · inconclusive | -32.3% · pass |
+| `connection/activity/1280/false/true` | 0.0544 / 0.0700 / 0.0816 / 0.0893 | 0.0434 / 0.0563 / 0.0688 / 0.0794 | -19.6% · inconclusive | -16.0% · pass |
+| `connection/activity/1280/true/false` | 0.0418 / 0.0501 / 0.0601 / 0.0676 | 0.0275 / 0.0313 / 0.0397 / 0.0447 | -37.5% · inconclusive | -31.4% · pass |
+| `connection/activity/1280/true/true` | 0.0544 / 0.0682 / 0.0815 / 0.0881 | 0.0433 / 0.0535 / 0.0678 / 0.0782 | -21.5% · inconclusive | -17.1% · pass |
+| `connection/activity/760/false/false` | 0.0414 / 0.0496 / 0.0585 / 0.0645 | 0.0275 / 0.0316 / 0.0406 / 0.0459 | -36.3% · inconclusive | -32.0% · pass |
+| `connection/activity/760/false/true` | 0.0472 / 0.0587 / 0.0696 / 0.0768 | 0.0373 / 0.0470 / 0.0597 / 0.0647 | -20.0% · pass | -16.5% · pass |
+| `connection/activity/760/true/false` | 0.0710 / 0.1362 / 0.1539 / 0.1672 | 0.0752 / 0.0983 / 0.1136 / 0.1261 | -27.8% · inconclusive | -33.2% · pass |
+| `connection/activity/760/true/true` | 0.0476 / 0.0642 / 0.0743 / 0.0827 | 0.0380 / 0.0553 / 0.0691 / 0.0770 | -13.9% · inconclusive | -16.0% · pass |
+| `connection/transaction/1280/false/false` | 0.0766 / 0.0912 / 0.1076 / 0.1192 | 0.0736 / 0.0943 / 0.1111 / 0.1259 | +3.4% · inconclusive | -38.9% · pass |
+| `connection/transaction/1280/false/true` | 0.0718 / 0.0930 / 0.1208 / 0.1327 | 0.0764 / 0.1062 / 0.1271 / 0.1453 | +14.2% · inconclusive | -36.1% · pass |
+| `connection/transaction/1280/true/false` | 0.0767 / 0.0906 / 0.1113 / 0.1282 | 0.0725 / 0.0936 / 0.1127 / 0.1267 | +3.3% · inconclusive | -38.8% · pass |
+| `connection/transaction/1280/true/true` | 0.0815 / 0.1060 / 0.1272 / 0.1587 | 0.0759 / 0.1053 / 0.1237 / 0.1350 | -0.6% · inconclusive | -36.5% · pass |
+| `connection/transaction/500/false/false` | 0.0451 / 0.0600 / 0.0723 / 0.0852 | 0.0407 / 0.0546 / 0.0660 / 0.0731 | -9.2% · inconclusive | -8.0% · pass |
+| `connection/transaction/500/false/true` | 0.0450 / 0.0589 / 0.0702 / 0.0825 | 0.0406 / 0.0553 / 0.0660 / 0.0774 | -6.2% · inconclusive | -8.2% · pass |
+| `connection/transaction/500/true/false` | 0.0447 / 0.0602 / 0.0751 / 0.0845 | 0.0405 / 0.0529 / 0.0629 / 0.0713 | -12.0% · inconclusive | -7.8% · pass |
+| `connection/transaction/500/true/true` | 0.0448 / 0.0588 / 0.0707 / 0.0778 | 0.0404 / 0.0532 / 0.0637 / 0.0718 | -9.5% · inconclusive | -6.4% · pass |
+| `connection/transaction/760/false/false` | 0.0601 / 0.0907 / 0.1105 / 0.1368 | 0.0723 / 0.0924 / 0.1053 / 0.1208 | +2.0% · inconclusive | -38.3% · pass |
+| `connection/transaction/760/false/true` | 0.0553 / 0.0778 / 0.0989 / 0.1167 | 0.0770 / 0.1075 / 0.1280 / 0.1427 | +38.2% · inconclusive | -32.7% · pass |
+| `connection/transaction/760/true/false` | 0.1387 / 0.1624 / 0.1972 / 0.2202 | 0.0723 / 0.0929 / 0.1106 / 0.1266 | -42.8% · inconclusive | -37.4% · pass |
+| `connection/transaction/760/true/true` | 0.1271 / 0.1614 / 0.1919 / 0.2086 | 0.0770 / 0.1069 / 0.1274 / 0.1443 | -33.7% · inconclusive | -32.5% · pass |
+
+Connection form, `--postgres-connections`, 200 pairs:
+
+| Case | Base | Candidate | p95 result | Clock held |
+| --- | --- | --- | --- | --- |
+| `postgres/connection-profile/1100x760` | 0.1325 / 0.4150 / 0.4547 / 0.5025 | 0.1333 / 0.4246 / 0.4596 / 0.5064 | +2.3% · inconclusive | +0.2% · pass |
+| `postgres/connection-profile/780x600` | 0.1244 / 0.1639 / 0.1972 / 0.2173 | 0.1258 / 0.1559 / 0.1810 / 0.2031 | -4.9% · inconclusive | +0.6% · pass |
+| `postgres/tls-menu/1100x760` | 0.1470 / 0.4653 / 0.5018 / 0.5478 | 0.1467 / 0.4708 / 0.4967 / 0.5413 | +1.2% · inconclusive | +2.6% · pass |
+| `postgres/tls-menu/780x600` | 0.1420 / 0.1786 / 0.2060 / 0.2333 | 0.1447 / 0.1714 / 0.1903 / 0.2129 | -4.0% · inconclusive | +2.3% · pass |
+
+Clicks, `--native-clicks`, 200 pairs:
+
+| Case | Base | Candidate | p95 result | Clock held |
+| --- | --- | --- | --- | --- |
+| `click/connections` | 0.1740 / 0.2143 / 0.2565 / 0.3227 | 0.1649 / 0.2034 / 0.2404 / 0.2684 | -5.1% · inconclusive | -4.3% · pass |
+| `click/editor` | 0.0721 / 0.0973 / 0.1157 / 0.1295 | 0.0685 / 0.0917 / 0.1109 / 0.1228 | -5.8% · inconclusive | +0.3% · pass |
+
+Query protection, `--query-protection`, 200 pairs:
+
+| Case | Base | Candidate | p95 result | Clock held |
+| --- | --- | --- | --- | --- |
+| `protection/menu` | 0.0156 / 0.0162 / 0.0235 / 0.0261 | 0.0155 / 0.0161 / 0.0232 / 0.0253 | -0.8% · inconclusive | -0.2% · pass |
+| `protection/password` | 0.0402 / 0.0485 / 0.0622 / 0.0790 | 0.0400 / 0.0486 / 0.0613 / 0.0784 | +0.3% · inconclusive | +0.7% · pass |
+| `protection/password_large` | 0.3360 / 0.3690 / 0.4240 / 0.5390 | 0.3347 / 0.3725 / 0.4314 / 0.5574 | +0.9% · pass | -0.7% · pass |
+| `protection/settings` | 0.0738 / 0.2082 / 0.2316 / 0.2655 | 0.0754 / 0.2152 / 0.2441 / 0.2629 | +3.4% · inconclusive | -0.8% · pass |
+
+Pending rows, 40 pairs, measured directly:
+
+| Case | Base | Candidate | p95 result | Clock held |
+| --- | --- | --- | --- | --- |
+| `grid/pending/editing` | 0.2415 / 0.2838 / 0.3191 / 0.4094 | 0.2415 / 0.2831 / 0.3249 / 0.3936 | -0.3% · inconclusive | -0.7% · pass |
+| `grid/pending/idle` | 0.2332 / 0.2902 / 0.3850 / 0.4982 | 0.2310 / 0.2938 / 0.4006 / 0.4658 | +1.2% · inconclusive | +0.4% · pass |
+
+The candidate-only `grid/pending/navigation` was 0.2026 / 0.2403 / 0.2905 / 0.3535
+ms (worst run maximum 0.7529).
+
+Cases above the line, and what was found:
+
+- **`connection/transaction/760/false/true` read above +10% at p95 in all three
+  standard batches** (+40.5% at 5 pairs, +12.3% at 40, +38.2% at 200), and three
+  more transaction-toolbar cases in one or two: `760/false/false` (+50.9%, +14.2%,
+  +2.0%), `1280/true/false` (+33.8%, +14.2%, +3.3%) and `1280/false/true` (-15.7%,
+  -3.8%, +14.2%). The script classes all of them inconclusive. The cause is the
+  measurement, as before: split by the speed each run got, the candidate's p50 is
+  lower than the base's in all eight 760 and 1280 cases, by 25% to 41% in the 20
+  fastest runs of each side and by 37% to 43% in the 20 slowest, and the candidate
+  is at the slow clock more often (in `760/false/true`, 168 of 200 runs against the
+  base's 82). With the clock held all twenty toolbar cases pass, at -6.4% to -38.9%.
+- `sidebar/20` read +36.4% and +21.0% at 5 and 40 pairs with one set of binaries and
+  +2.7% and -8.4% with the other, +3.9% at 100 pairs, and +4.4% and +4.9% (pass)
+  with the clock held. It is the first case of its process.
+- Read above the line in a single batch only: `tabs/strip/8/idle` (+194.1% at 5
+  pairs; -4.2% and -2.6% at 40; -0.2% held), `tabs/strip/8/switch` (+10.2% at 5
+  pairs; +6.1% and +7.0% at 40; +0.8% held), `grid/vertical mouse/layout` (+10.2%
+  and +10.5% in the two five-pair runs; +2.1% to +3.0% in the larger ones),
+  `grid/vertical mouse/wheel_layout`, `grid/cell-entry` (+14.0% at 40 pairs, -44.4%
+  at 5, -1.2% at 100, -0.8% held), `query/editor-results/0/1280` (+11.0% at 40
+  pairs, -53.1% at 5, -16.2% at 100, -0.2% held), `workspace/12/true`,
+  `workspace/120/true` and `connection/activity/760/true/true` (+113.6% at 5 pairs,
+  -13.9% at 200).
+
+With the clock held, the 74 comparable cases gave 93 verdicts (the 19 default cases
+were measured with two sets of binaries): 92 pass, 1 inconclusive
+(`query/editor-history`, -3.3%), no regression, and no p95 rise above 5.8%. The
+steady rises in those batches are small: the sidebar +3.6% to +4.9%, and grid
+scrolling layout +1.9% to +4.5% (p50 +2.7% to +3.5%, against +0.9% to +2.9% in the
+block above; the grid body gained one temporary-memory lookup per frame for the
+corner toggle). The 8-tab strip read -0.2% and +0.8%.
+
+First frames and frames after idle, medians over the runs of a batch; the script
+does not class these. The first frame of the 300-tab strip fell from 2.4074 to
+0.9508 ms at rest and from 1.7982 to 1.0056 ms switching, and its first frame after
+idle from 0.6203 to 0.0650 ms and from 0.6200 to 0.0799 ms (40 standard pairs). With
+8 tabs the first frame read +4% and +3% at rest and +1% and +4% switching in the two
+standard batches, and +4% (2.0182 to 2.1014 ms) and +0% with the clock held. The
+8-tab strip's first frame after idle read +2% and -0% at rest and +9% and +10%
+switching (0.0562 to 0.0611 and 0.0615 ms), and -0% and +6% with the clock held
+(0.0835 to 0.0882 ms). That frame is also a tab switch, and on the candidate it
+costs 1.07 times the same run's median frame in every batch where the base's costs
+1.00: the cost is the switch, not the idle. The busy toolbar's first frame after
+idle, clock held, read 0.1057 to 0.1018 and 0.1039 to 0.1010 ms at 1280 (-4%, -3%)
+and 0.0899 to 0.0903 and 0.0896 to 0.0919 ms at 760 (+0%, +3%); the busy transaction
+toolbar's at 760 read 0.0683 to 0.0621 and 0.0676 to 0.0616 ms (-9%, -9%), where the
+block above had +3% and +4%. In the standard 200-pair batch that frame read 0.0540
+to 0.1144 ms in the light theme and 0.1379 to 0.1128 ms in the dark one, which is
+the clock again.
+
+The claim, and its limit: no comparable case shows a p95 rise that survives a fair
+comparison, no script run returned a regression verdict, and the gains of the first
+measurement hold. Taken the standard way most cases are **inconclusive, not
+passes**, one toolbar case reads above the line in every standard batch for a reason
+that is in the measurement, and the held-clock batches that clear it were taken
+under an artificial load. This is not an overall performance pass. Raw samples, logs
+and per-batch tables are kept with the run outside the repository.
+
+Not measured: native input-to-present timing, frame intervals and missed frames; 60
+and 120 Hz; GPU and compositor; multiple monitors, mixed DPI, monitor disconnect and
+reconnect; window moving, snapping and tiling; macOS and Windows; the title bar in a
+real window (only its headless manual benchmark); the welcome and "Select a
+connection" screens; tab dragging. These are CPU layout and tessellation figures
+from a headless egui context on one Linux machine. The app was not run.
