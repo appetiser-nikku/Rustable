@@ -101,9 +101,7 @@ fn workspace_tab_fixed_pins(
     strip_width: f32,
     spacing: f32,
 ) -> (usize, f32) {
-    let scrolling = (strip_width / 2.0).max(2.0 * WORKSPACE_TAB_MIN_WIDTH + spacing);
-    // The divider after the pinned tabs comes out of the same room.
-    let room = strip_width - scrolling - (1.0 + spacing);
+    let room = workspace_tab_pin_room(strip_width, spacing);
     let (mut fixed, mut taken) = (0, 0.0);
     for width in widths {
         if taken + width + spacing > room {
@@ -113,6 +111,13 @@ fn workspace_tab_fixed_pins(
         taken += width + spacing;
     }
     (fixed, taken)
+}
+
+/// The room the pinned tabs that stay at the left end have in a strip of this width.
+fn workspace_tab_pin_room(strip_width: f32, spacing: f32) -> f32 {
+    let scrolling = (strip_width / 2.0).max(2.0 * WORKSPACE_TAB_MIN_WIDTH + spacing);
+    // The divider after the pinned tabs comes out of the same room.
+    strip_width - scrolling - (1.0 + spacing)
 }
 
 /// Thin line between the pinned tabs and the rest, down the middle of `line`. It is the
@@ -127,6 +132,7 @@ fn workspace_tab_divider(ui: &egui::Ui, line: egui::Rect) {
 }
 
 /// Opens the list of every tab; the strip itself only shows the ones that fit.
+/// Drawn only while the strip scrolls: tabs that are all in view need no list.
 fn workspace_tab_count_button(ui: &mut egui::Ui, count: usize) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(workspace_tab_count_width(count), WORKSPACE_TAB_HEIGHT),
@@ -574,50 +580,70 @@ impl Rustable {
                 let closable = self.pending.is_none();
                 let spacing = ui.spacing().item_spacing.x;
                 ui.horizontal(|ui| {
-                    // The all-tabs and new-tab controls stay at the right end while tabs scroll.
-                    let controls = 24.0
-                        + spacing
-                        + if count == 0 {
-                            0.0
-                        } else {
-                            workspace_tab_count_width(count) + spacing
-                        };
-                    let strip_width =
-                        (ui.available_width() - controls).max(WORKSPACE_TAB_MIN_WIDTH);
+                    // The new-tab control stays at the right end while tabs scroll, and
+                    // so does the all-tabs control, which is there only while they do.
+                    let room = ui.available_width() - (24.0 + spacing);
+                    let mut strip_width = room.max(WORKSPACE_TAB_MIN_WIDTH);
                     let divider = pinned > 0 && unpinned > 0;
                     // The pinned tabs that stay at the left end, and those that scroll
                     // with the rest because the strip has no room to keep them there.
-                    let (fixed, fixed_total) = workspace_tab_fixed_pins(
+                    let (mut fixed, mut fixed_total) = workspace_tab_fixed_pins(
                         pinned_widths.iter().map(|measured| measured.width),
                         strip_width,
                         spacing,
                     );
-                    let (fixed_widths, scrolled_widths) = pinned_widths.split_at(fixed);
-                    let scrolled_total = scrolled_widths
+                    let mut scrolled_total = pinned_widths[fixed..]
                         .iter()
                         .map(|measured| measured.width + spacing)
                         .sum::<f32>();
-                    // A divider ends the pinned tabs that stay put, when tabs scroll
-                    // after them. One follows the last pinned tab, wherever that one is:
-                    // the same line when every pinned tab stays put.
-                    let boundary = fixed > 0 && fixed < count;
                     let divider_width = 1.0 + spacing;
-                    let fixed_taken = fixed_total + if boundary { divider_width } else { 0.0 };
-                    let taken = scrolled_total
-                        + if divider && fixed < pinned {
-                            divider_width
-                        } else {
+                    let measure = |width: f32, pins: (usize, f32, f32)| {
+                        let (fixed, fixed_total, scrolled_total) = pins;
+                        // A divider ends the pinned tabs that stay put, when tabs scroll
+                        // after them. One follows the last pinned tab, wherever that one
+                        // is: the same line when every pinned tab stays put.
+                        let boundary = fixed > 0 && fixed < count;
+                        let fixed_taken = fixed_total + if boundary { divider_width } else { 0.0 };
+                        let taken = scrolled_total
+                            + if divider && fixed < pinned {
+                                divider_width
+                            } else {
+                                0.0
+                            };
+                        // `taken` is where the unpinned tabs start in the scrolling part.
+                        let tab_width =
+                            workspace_tab_width(width - fixed_taken - taken, unpinned, spacing);
+                        let content_width = if count == fixed {
                             0.0
+                        } else {
+                            taken + unpinned as f32 * (tab_width + spacing) - spacing
                         };
-                    // `taken` is where the unpinned tabs start in the scrolling part.
-                    let tab_width =
-                        workspace_tab_width(strip_width - fixed_taken - taken, unpinned, spacing);
-                    let step = tab_width + spacing;
-                    let content_width = if count == fixed {
-                        0.0
-                    } else {
-                        taken + unpinned as f32 * step - spacing
+                        (boundary, fixed_taken, taken, tab_width, content_width)
                     };
+                    let mut measured = measure(strip_width, (fixed, fixed_total, scrolled_total));
+                    // The all-tabs control is drawn only while the tabs do not all fit.
+                    // That is decided in the width the strip has without the control, so
+                    // drawing it is never what makes the tabs overflow, and leaving it
+                    // out never what makes them fit.
+                    let (_, fixed_taken, _, _, content_width) = measured;
+                    let all_tabs = content_width > strip_width - fixed_taken;
+                    if all_tabs {
+                        strip_width = (room - (workspace_tab_count_width(count) + spacing))
+                            .max(WORKSPACE_TAB_MIN_WIDTH);
+                        // The narrower strip may keep fewer pinned tabs at its left end:
+                        // the last of them scroll, a step or two and not a pass anew.
+                        let pin_room = workspace_tab_pin_room(strip_width, spacing);
+                        while fixed > 0 && fixed_total > pin_room {
+                            fixed -= 1;
+                            let width = pinned_widths[fixed].width + spacing;
+                            fixed_total -= width;
+                            scrolled_total += width;
+                        }
+                        measured = measure(strip_width, (fixed, fixed_total, scrolled_total));
+                    }
+                    let (boundary, fixed_taken, taken, tab_width, content_width) = measured;
+                    let (fixed_widths, scrolled_widths) = pinned_widths.split_at(fixed);
+                    let step = tab_width + spacing;
                     // The tab showing is brought into view when another tab shows and
                     // when it is itself pinned or unpinned. When the strip is laid out
                     // anew around it (another tab closed, pinned or unpinned, a pinned
@@ -806,7 +832,7 @@ impl Rustable {
                                 || showing_out.is_some_and(|before| out < before))
                             .then_some(out);
                         });
-                    if count > 0 {
+                    if all_tabs {
                         let all_tabs = workspace_tab_count_button(ui, count);
                         egui::Popup::menu(&all_tabs)
                             // A click on the list's scroll bar must not dismiss it.
@@ -1635,15 +1661,154 @@ mod tests {
                 .iter()
                 .map(|(title, _)| title.as_str())
                 .collect::<Vec<_>>(),
-            ["alpha", "beta", "2"]
+            ["alpha", "beta"]
         );
         assert_eq!(painted[0].1.width(), painted[1].1.width());
         assert!(painted[0].1.width() > 400.0);
-        assert!(painted[1].1.right() < painted[2].1.left());
-        assert!(painted[2].1.right() < 1000.0 - 24.0);
+        // Both are in view, so there is no count: the new-tab control follows the
+        // last tab, one gap on, and ends the strip.
+        let add = new_tab_control(&output);
+        let gap = add.left() - painted[1].1.right();
+        assert!(
+            (gap - ui_spacing(&strip)).abs() < 0.5,
+            "{add:?} {painted:?}"
+        );
+        assert!(add.right() > 1000.0 - 24.0, "{add:?}");
         // No tabs: no count, only the new-tab control.
         let mut strip = self::strip();
         assert!(painted_tabs(&strip.settled()).is_empty());
+    }
+
+    /// The new-tab control's place: its plus is the last image painted in the strip.
+    fn new_tab_control(output: &egui::FullOutput) -> egui::Rect {
+        let plus = painted(output)
+            .into_iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                    Some(mesh.calc_bounds())
+                }
+                _ => None,
+            })
+            .filter(|image| image.bottom() < 50.0)
+            .max_by(|a, b| a.right().total_cmp(&b.right()))
+            .expect("the new-tab control");
+        egui::Rect::from_center_size(plus.center(), egui::vec2(24.0, 24.0))
+    }
+
+    /// The count on the all-tabs control, when the control is drawn.
+    fn all_tabs_count(output: &egui::FullOutput) -> Option<String> {
+        painted_tabs(output)
+            .into_iter()
+            .map(|(title, _)| title)
+            .find(|title| title.parse::<usize>().is_ok())
+    }
+
+    #[test]
+    fn the_all_tabs_control_is_drawn_only_while_the_tabs_do_not_all_fit() {
+        let mut strip = strip();
+        let (mut names, mut tabs) = (Vec::new(), Vec::new());
+        // Tab by tab until the strip is full: each is whole and in view, none is
+        // narrower than readable, and there is no count.
+        let full = loop {
+            names.push(format!("table_{:02}", names.len()));
+            tabs.push(strip.table(names.last().unwrap()));
+            let output = strip.settled();
+            if all_tabs_count(&output).is_some() {
+                break output;
+            }
+            assert!(names.len() < 20, "the strip never filled");
+            assert_eq!(titles(&output), names);
+            for name in &names {
+                let (tab, clip) = tab_and_clip(&output, name).unwrap();
+                assert!(clip.contains_rect(tab), "{name} at {tab:?} in {clip:?}");
+                assert!(tab.width() >= WORKSPACE_TAB_MIN_WIDTH - 0.5, "{name}");
+            }
+            let last = tab_rect(&output, names.last().unwrap()).unwrap();
+            let add = new_tab_control(&output);
+            assert!(add.left() >= last.right() && add.right() > 1000.0 - 24.0);
+        };
+        // One tab more than fits: the strip scrolls, and the count is there for
+        // the tabs out of view, between the tabs and the new-tab control.
+        assert!(names.len() > 4, "{names:?}");
+        assert_eq!(all_tabs_count(&full), Some(names.len().to_string()));
+        let count = tab_rect(&full, &names.len().to_string()).unwrap();
+        let add = new_tab_control(&full);
+        assert!(count.right() <= add.left() && add.right() > 1000.0 - 24.0);
+        assert!(titles(&full).len() < names.len(), "{:?}", titles(&full));
+        assert_in_full_view(&full, names.last().unwrap());
+        // The list it opens is the one it always opened.
+        let output = strip.click(count.center(), egui::PointerButton::Primary);
+        let heading = format!("Open tabs ({})", names.len());
+        assert!(text_point(&output, &heading, true).is_some());
+        for name in &names {
+            assert!(text_point(&output, name, true).is_some(), "{name}");
+        }
+        strip.click(egui::pos2(500.0, 400.0), egui::PointerButton::Primary);
+
+        // Closed back to what fits, the count goes and the tabs take its room.
+        let fitted = names.len() - 1;
+        strip.app.apply_strip_action(tabs[0], StripAction::Close);
+        let output = strip.settled();
+        assert_eq!(all_tabs_count(&output), None);
+        assert_eq!(titles(&output), names[1..]);
+        let last = tab_rect(&output, &names[fitted]).unwrap();
+        assert!(last.right() > count.left(), "{last:?} {count:?}");
+        // Pinned tabs count as the others do.
+        let showing = strip.app.showing_strip_tab().unwrap();
+        strip.app.set_strip_tab_pinned(showing, true);
+        assert_eq!(all_tabs_count(&strip.settled()), None);
+        strip.table("one_more");
+        strip.table("and_another");
+        assert_eq!(
+            all_tabs_count(&strip.settled()),
+            Some((fitted + 2).to_string())
+        );
+    }
+
+    #[test]
+    fn the_all_tabs_control_does_not_come_and_go_where_the_tabs_just_fit() {
+        let mut strip = strip();
+        let names: Vec<_> = (0..6).map(|index| format!("table_{index:02}")).collect();
+        for name in &names {
+            strip.table(name);
+        }
+        // Six tabs of the narrowest width, with the gaps between them.
+        let spacing = ui_spacing(&strip);
+        let needed = 6.0 * (WORKSPACE_TAB_MIN_WIDTH + spacing) - spacing;
+        let output = strip.settled();
+        // The strip's width for its tabs: the new-tab control starts where it ends.
+        let strip_width =
+            new_tab_control(&output).left() - tab_rect(&output, "table_00").unwrap().left();
+        let window = |room: f32| 1000.0 - (strip_width - (needed + room));
+        // Every width around the one at which the tabs just fit, a point at a time.
+        // The count would take more room than any of these widths has to spare.
+        for step in (-70..=70).filter(|step| *step != 0) {
+            let room = step as f32;
+            strip.width = window(room);
+            strip.settled();
+            let shown: Vec<_> = (0..6)
+                .map(|_| {
+                    let output = strip.frame(vec![]);
+                    (all_tabs_count(&output), painted_tabs(&output))
+                })
+                .collect();
+            // The same on every frame: it is never drawn on one and gone on the next.
+            assert!(shown.iter().all(|frame| *frame == shown[0]), "room {room}");
+            let (count, tabs) = &shown[0];
+            if room >= 0.0 {
+                // They fit in the strip without the count, so it is not drawn,
+                // although with it they would not fit.
+                assert_eq!(*count, None, "room {room}");
+                assert_eq!(tabs.len(), 6, "room {room}");
+                let output = strip.frame(vec![]);
+                for name in &names {
+                    let (tab, clip) = tab_and_clip(&output, name).unwrap();
+                    assert!(clip.contains_rect(tab), "room {room}: {name}");
+                }
+            } else {
+                assert_eq!(count.as_deref(), Some("6"), "room {room}");
+            }
+        }
     }
 
     #[test]
@@ -2188,6 +2353,8 @@ mod tests {
             .map(|index| strip.table(&format!("table_{index:03}")))
             .collect();
         strip.app.set_strip_tab_pinned(tabs[4], true);
+        // Narrow enough that six tabs scroll: the list is offered only then.
+        strip.width = 600.0;
         let output = strip.settled();
         let all_tabs = tab_rect(&output, "6").unwrap();
         let output = strip.click(all_tabs.center(), egui::PointerButton::Primary);
