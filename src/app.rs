@@ -9898,19 +9898,26 @@ fn navigation_button(next: bool) -> impl egui::Widget {
     }
 }
 
+/// An ordinary tab's width while the strip has room for every tab at that width.
+const WORKSPACE_TAB_WIDTH: f32 = 200.0;
 /// Narrowest an ordinary tab gets; with more tabs than fit, the strip scrolls instead.
 const WORKSPACE_TAB_MIN_WIDTH: f32 = 128.0;
 /// A pinned tab is as wide as its title needs, up to this.
 const WORKSPACE_TAB_PINNED_MAX_WIDTH: f32 = 180.0;
 /// Pinned tabs: the pin icon sits left of the title and there is no close control.
 const WORKSPACE_TAB_PINNED_INSETS: (f32, f32) = (28.0, 12.0);
-/// An ordinary tab's title runs from the tab's padding to its close control.
-const WORKSPACE_TAB_INSETS: (f32, f32) = (12.0, 30.0);
+/// The icon for what an ordinary tab is, at the tab's left end where a pinned tab has
+/// its pin.
+const WORKSPACE_TAB_ICON_SIZE: f32 = 14.0;
+/// An ordinary tab's title runs from the tab's icon to its close control.
+const WORKSPACE_TAB_INSETS: (f32, f32) = (28.0, 30.0);
 
 fn workspace_tab_width(available: f32, count: usize, spacing: f32) -> f32 {
-    // Tabs share the space left of the all-tabs and new-tab controls, but never
-    // shrink below a readable title; past that the strip scrolls horizontally.
-    ((available - spacing * count as f32) / count.max(1) as f32).max(WORKSPACE_TAB_MIN_WIDTH)
+    // A tab keeps its width while every tab fits at it. With more tabs they narrow
+    // together, sharing the space left of the new-tab control, but never below a
+    // readable title; past that the strip scrolls horizontally.
+    ((available - spacing * count as f32) / count.max(1) as f32)
+        .clamp(WORKSPACE_TAB_MIN_WIDTH, WORKSPACE_TAB_WIDTH)
 }
 
 /// Measured in the selected weight, so selecting a pinned tab does not resize it.
@@ -9958,6 +9965,8 @@ fn same_target_clicks(
 
 /// One tab of the workspace strip, on the response the strip made for its place.
 /// Only tabs in view are drawn. Hover text is built when it is shown, not every frame.
+/// `icon` says what the tab is. A pinned tab has none: it shows its pin in that place,
+/// and has no close control.
 fn workspace_tab(
     ui: &mut egui::Ui,
     response: egui::Response,
@@ -9965,7 +9974,7 @@ fn workspace_tab(
     selected: bool,
     closable: bool,
     preview: bool,
-    pinned: bool,
+    icon: Option<&str>,
 ) -> (egui::Response, bool) {
     let rect = response.rect;
     response.widget_info(|| {
@@ -9980,7 +9989,7 @@ fn workspace_tab(
         ui.label(title);
     };
     paint_workspace_tab_fill(ui, rect, &response, selected);
-    if pinned {
+    let Some(icon) = icon else {
         let (left, right) = WORKSPACE_TAB_PINNED_INSETS;
         paint_workspace_tab_title(
             ui,
@@ -9999,7 +10008,8 @@ fn workspace_tab(
             ui.visuals().weak_text_color(),
         );
         return (response.on_hover_ui(title_on_hover), false);
-    }
+    };
+    // The title starts after the icon: as far left as its insets allow.
     paint_workspace_tab_title(
         ui,
         rect,
@@ -10007,7 +10017,18 @@ fn workspace_tab(
         selected,
         preview,
         WORKSPACE_TAB_INSETS,
-        Some(rect.center().x),
+        Some(rect.left()),
+    );
+    crate::icons::paint(
+        ui.painter(),
+        egui::pos2(rect.left() + 16.0, rect.center().y),
+        icon,
+        WORKSPACE_TAB_ICON_SIZE,
+        if selected {
+            ui.visuals().text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        },
     );
     let mut closed = false;
     if closable {

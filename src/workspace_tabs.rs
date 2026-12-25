@@ -38,6 +38,21 @@ struct PinnedWidth {
     width: f32,
 }
 
+/// Where the table tabs drawn lately are among the objects. A tab's icon says whether
+/// it is a table or a view, and that is looked up when the tab comes into view or the
+/// objects are listed anew, not on every frame.
+#[derive(Default)]
+struct TabObjects {
+    /// The list they were found in: where it is kept and how long it is.
+    list: (usize, usize),
+    /// A table tab's id, and its object's place in the list when it is in the list.
+    found: Vec<(u64, Option<usize>)>,
+}
+
+/// More table tabs than a strip shows at once: past this the tabs in view are looked up
+/// again, so the tabs scrolled through do not add up.
+const TAB_OBJECTS_KEPT: usize = 64;
+
 /// The strip's order for one frame, in buffers kept between frames so that listing
 /// the tabs allocates nothing once the buffers have grown.
 #[derive(Default)]
@@ -50,6 +65,7 @@ pub(super) struct StripOrder {
     measured_with: Option<(f32, egui::FontFamily)>,
     /// Scratch for the title being drawn.
     title: String,
+    tab_objects: TabObjects,
     /// Where the tab showing is in `slots`: looked up again only once it is not there.
     showing_at: Option<usize>,
     /// How far the tab showing reached out of view on the last frame; nothing when it was
@@ -365,6 +381,47 @@ impl Rustable {
         }
     }
 
+    /// The icon for what the tab is: the sidebar's for a table and for a view, and
+    /// the one saved queries have for a SQL editor.
+    fn strip_tab_icon(&self, slot: StripSlot, objects: &mut TabObjects) -> &'static str {
+        let StripTab::Table(id) = slot.tab else {
+            return "file-code";
+        };
+        let table = &self.table_tabs[slot.index].browse.table;
+        let list = (self.objects.as_ptr() as usize, self.objects.len());
+        if objects.list != list {
+            objects.list = list;
+            objects.found.clear();
+        }
+        let named = |at: usize| {
+            self.objects
+                .get(at)
+                .is_some_and(|object| object.name == *table)
+        };
+        let known = objects.found.iter().position(|(tab, _)| *tab == id);
+        let object = match known.map(|known| objects.found[known].1) {
+            Some(object) if object.is_none_or(named) => object,
+            _ => {
+                let object = self.objects.iter().position(|object| object.name == *table);
+                match known {
+                    Some(known) => objects.found[known].1 = object,
+                    None => {
+                        if objects.found.len() >= TAB_OBJECTS_KEPT {
+                            objects.found.clear();
+                        }
+                        objects.found.push((id, object));
+                    }
+                }
+                object
+            }
+        };
+        if object.is_some_and(|at| self.objects[at].kind.contains("view")) {
+            "eye"
+        } else {
+            "sheet"
+        }
+    }
+
     /// A table that the next table opened would replace.
     fn strip_slot_preview(&self, slot: StripSlot) -> bool {
         matches!(slot.tab, StripTab::Table(_)) && !self.table_tabs[slot.index].kept
@@ -569,6 +626,7 @@ impl Rustable {
                     pinned,
                     pinned_widths,
                     title,
+                    tab_objects,
                     showing_at,
                     showing_out,
                     clicked,
@@ -587,8 +645,9 @@ impl Rustable {
                 let closable = self.pending.is_none();
                 let spacing = ui.spacing().item_spacing.x;
                 ui.horizontal(|ui| {
-                    // The new-tab control stays at the right end while tabs scroll, and
-                    // so does the all-tabs control, which is there only while they do.
+                    // The new-tab control follows the last tab. While the tabs scroll
+                    // it is at the strip's right end, after the all-tabs control, which
+                    // is there only while they do.
                     let room = ui.available_width() - (24.0 + spacing);
                     let mut strip_width = room.max(WORKSPACE_TAB_MIN_WIDTH);
                     let divider = pinned > 0 && unpinned > 0;
@@ -692,6 +751,8 @@ impl Rustable {
                         let slot = slots[position];
                         self.write_strip_title(slot, title);
                         let tab_pinned = position < pinned;
+                        // A pinned tab shows its pin where the others show what they are.
+                        let icon = (!tab_pinned).then(|| self.strip_tab_icon(slot, tab_objects));
                         let response = ui.interact(
                             rect,
                             workspace_tab_id(ui.ctx(), key, slot.tab),
@@ -704,7 +765,7 @@ impl Rustable {
                             showing == Some(slot.tab),
                             closable,
                             self.strip_slot_preview(slot),
-                            tab_pinned,
+                            icon,
                         );
                         response.context_menu(|ui| {
                             if let Some(chosen) = workspace_tab_menu(ui, menu(position)) {
@@ -1238,8 +1299,11 @@ mod tests {
     }
 
     #[test]
-    fn tabs_share_the_strip_until_they_would_be_narrower_than_readable() {
-        assert_eq!(workspace_tab_width(1000.0, 2, 8.0), 492.0);
+    fn tabs_keep_their_width_until_the_strip_is_full_then_share_it_down_to_readable() {
+        assert_eq!(workspace_tab_width(1000.0, 1, 8.0), WORKSPACE_TAB_WIDTH);
+        assert_eq!(workspace_tab_width(1000.0, 4, 8.0), WORKSPACE_TAB_WIDTH);
+        // One more than fits at that width: each gives up the same.
+        assert_eq!(workspace_tab_width(1000.0, 5, 8.0), 192.0);
         assert!((workspace_tab_width(1000.0, 7, 8.0) - (1000.0 / 7.0 - 8.0)).abs() < 0.001);
         assert_eq!(workspace_tab_width(1000.0, 8, 8.0), WORKSPACE_TAB_MIN_WIDTH);
         assert_eq!(
@@ -1273,7 +1337,7 @@ mod tests {
     }
 
     #[test]
-    fn a_title_runs_from_the_tabs_padding_to_its_close_control() {
+    fn a_title_runs_from_the_tabs_icon_to_its_close_control() {
         let mut strip = strip();
         for index in 0..12 {
             strip.table(&format!("table_{index:02}"));
@@ -1291,46 +1355,42 @@ mod tests {
         for showing in [tabs[5], tabs[0]] {
             strip.app.activate_strip_tab(showing);
             let output = strip.settled();
-            let (mut centred, mut beside_close, mut cut) = (0, 0, 0);
+            let (mut whole, mut cut) = (0, 0);
             for name in names {
                 let (tab, left, right, shown) = painted_title(&output, name);
                 assert!((tab.width() - WORKSPACE_TAB_MIN_WIDTH).abs() < 0.5);
-                // Never over the padding or under the close control.
-                let (start, end) = (tab.left() + 12.0, tab.right() - 30.0);
-                assert!(left >= start - 0.01 && right <= end + 0.01, "{name}");
-                let middle = (left + right) / 2.0;
+                // It starts after the icon, cut short or not, and is never under the
+                // close control.
+                let (start, end) = (tab.left() + 28.0, tab.right() - 30.0);
+                assert!((left - start).abs() < 0.01, "{name} {left} in {tab:?}");
+                assert!(right <= end + 0.01, "{name} {right} in {tab:?}");
                 if shown.ends_with('…') {
-                    // Cut short, it starts at the padding.
                     assert!(name.starts_with(shown.trim_end_matches('…')), "{shown}");
-                    assert!((left - start).abs() < 0.01, "{name} {left} in {tab:?}");
                     cut += 1;
-                } else if (middle - tab.center().x).abs() < 0.01 {
-                    assert_eq!(shown, name);
-                    centred += 1;
                 } else {
-                    // Whole, but too long to be centred: it ends at the close control.
                     assert_eq!(shown, name);
-                    assert!((right - end).abs() < 0.01, "{name} {right} in {tab:?}");
-                    beside_close += 1;
+                    whole += 1;
                 }
             }
-            assert!(centred > 0 && beside_close > 0 && cut > 0);
-            // At the narrowest width a long name still shows most of itself.
+            assert!(whole > 0 && cut > 0);
+            // At the narrowest width a long name still shows most of itself, beside
+            // the icon: nine of its fifteen letters.
             let (.., shown) = painted_title(&output, "password_resets");
             assert!(
-                shown.ends_with('…') && shown.chars().count() > 10,
+                shown.ends_with('…') && shown.chars().count() >= 10,
                 "{shown}"
             );
             assert_eq!(painted_title(&output, "orders").3, "orders");
         }
 
-        // A single wide tab keeps its title centred.
+        // A tab at its full width has the title at the same place, and whole.
         let mut strip = self::strip();
         strip.table("password_resets");
         let (tab, left, right, shown) = painted_title(&strip.settled(), "password_resets");
         assert_eq!(shown, "password_resets");
-        assert!(tab.width() > 800.0);
-        assert!(((left + right) / 2.0 - tab.center().x).abs() < 0.01);
+        assert_eq!(tab.width(), WORKSPACE_TAB_WIDTH);
+        assert!((left - (tab.left() + 28.0)).abs() < 0.01);
+        assert!(right < tab.right() - 30.0);
 
         // A pinned tab at its widest: the name starts after the pin and is cut short.
         let name = "a_table_with_a_really_long_name_for_a_tab";
@@ -1657,33 +1717,393 @@ mod tests {
     }
 
     #[test]
-    fn a_few_tabs_fill_the_strip_with_the_controls_at_its_right_end() {
+    fn a_few_tabs_keep_their_width_at_the_left_with_the_new_tab_control_after_them() {
         let mut strip = strip();
-        strip.table("alpha");
-        strip.table("beta");
-        let output = strip.settled();
-        let painted = painted_tabs(&output);
-        assert_eq!(
-            painted
-                .iter()
-                .map(|(title, _)| title.as_str())
-                .collect::<Vec<_>>(),
-            ["alpha", "beta"]
-        );
-        assert_eq!(painted[0].1.width(), painted[1].1.width());
-        assert!(painted[0].1.width() > 400.0);
-        // Both are in view, so there is no count: the new-tab control follows the
-        // last tab, one gap on, and ends the strip.
-        let add = new_tab_control(&output);
-        let gap = add.left() - painted[1].1.right();
-        assert!(
-            (gap - ui_spacing(&strip)).abs() < 0.5,
-            "{add:?} {painted:?}"
-        );
-        assert!(add.right() > 1000.0 - 24.0, "{add:?}");
-        // No tabs: no count, only the new-tab control.
+        strip.width = 1280.0;
+        let spacing = ui_spacing(&strip);
+        let names = ["alpha", "beta", "gamma"];
+        let mut start = None;
+        for count in 1..=names.len() {
+            let showing = strip.table(names[count - 1]);
+            let output = strip.settled();
+            let painted = painted_tabs(&output);
+            // No count: every tab is in view.
+            assert_eq!(
+                painted
+                    .iter()
+                    .map(|(title, _)| title.as_str())
+                    .collect::<Vec<_>>(),
+                names[..count]
+            );
+            // The first is at the strip's left end, where it was when it was alone,
+            // and each follows the one before it, one gap on.
+            let start = *start.get_or_insert(painted[0].1.left());
+            assert!(start < 20.0, "{painted:?}");
+            for (index, (title, tab)) in painted.iter().enumerate() {
+                assert_eq!(tab.width(), WORKSPACE_TAB_WIDTH, "{title}");
+                let left = start + index as f32 * (WORKSPACE_TAB_WIDTH + spacing);
+                assert!((tab.left() - left).abs() < 0.01, "{title} at {tab:?}");
+            }
+            // The new-tab control follows the last tab, one gap on.
+            let last = painted[count - 1].1;
+            let add = new_tab_control(&output);
+            assert!(
+                (add.left() - last.right() - spacing).abs() < 0.5,
+                "{add:?} {painted:?}"
+            );
+            assert_eq!(add.center().y, last.center().y);
+            // The rest of the strip is empty, most of the window here, and does
+            // nothing: no tab, no menu.
+            assert!(add.right() < 1280.0 - 500.0, "{add:?}");
+            let empty = egui::pos2((add.right() + 1280.0) / 2.0, last.center().y);
+            for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
+                let output = strip.click(empty, button);
+                assert_eq!(painted_tabs(&output), painted, "{button:?}");
+                assert!(text_point(&output, "Close all", false).is_none());
+            }
+            double_click(&mut strip, empty);
+            assert_eq!(strip.app.strip_tabs().len(), count);
+            assert_eq!(strip.app.showing_strip_tab(), Some(showing));
+            assert!(strip.app.tabs.iter().all(|tab| !tab.open));
+        }
+        // No tabs: only the new-tab control, at the strip's left end.
         let mut strip = self::strip();
-        assert!(painted_tabs(&strip.settled()).is_empty());
+        strip.width = 1280.0;
+        let output = strip.settled();
+        assert!(painted_tabs(&output).is_empty());
+        assert!(new_tab_control(&output).left() < start.unwrap() + spacing + 0.5);
+    }
+
+    #[test]
+    fn tabs_narrow_together_once_the_strip_is_full_and_scroll_at_their_narrowest() {
+        let mut strip = strip();
+        strip.width = 1280.0;
+        let spacing = ui_spacing(&strip);
+        let mut names = vec!["table_00".to_owned()];
+        strip.table(&names[0]);
+        // The strip has the same margin at both ends, and its room for tabs ends a
+        // gap before the new-tab control's place at the right end.
+        let start = tab_rect(&strip.settled(), &names[0]).unwrap().left();
+        let end = 1280.0 - start;
+        let room = end - start - (24.0 + spacing);
+        // How many tabs fit at their full width, and how many at their narrowest.
+        let full = (room / (WORKSPACE_TAB_WIDTH + spacing)).floor() as usize;
+        let fit = ((room + spacing) / (WORKSPACE_TAB_MIN_WIDTH + spacing)).floor() as usize;
+        assert_eq!((full, fit), (5, 9), "in {room} points");
+        loop {
+            let count = names.len();
+            let output = strip.settled();
+            let tabs: Vec<_> = names
+                .iter()
+                .filter_map(|name| tab_rect(&output, name))
+                .collect();
+            let add = new_tab_control(&output);
+            if count > fit {
+                // Narrower than readable they do not get: the strip scrolls, with the
+                // count after it and the new-tab control at the strip's right end.
+                assert!(tabs.len() < count, "{count}");
+                for tab in &tabs {
+                    assert!((tab.width() - WORKSPACE_TAB_MIN_WIDTH).abs() < 0.01);
+                }
+                let all_tabs = tab_rect(&output, &count.to_string()).unwrap();
+                assert!((add.right() - end).abs() < 0.5, "{add:?}");
+                assert!((add.left() - all_tabs.right() - spacing).abs() < 0.5);
+                assert_in_full_view(&output, names.last().unwrap());
+                break;
+            }
+            // Every tab is in view, whole, and there is no count.
+            assert_eq!(tabs.len(), count);
+            assert_eq!(all_tabs_count(&output), None, "{count}");
+            for name in &names {
+                let (tab, clip) = tab_and_clip(&output, name).unwrap();
+                assert!(clip.contains_rect(tab), "{name} at {tab:?} in {clip:?}");
+            }
+            // They are all as wide as each other: the full width while that fits,
+            // and after that an even share of the strip.
+            let width = if count <= full {
+                WORKSPACE_TAB_WIDTH
+            } else {
+                room / count as f32 - spacing
+            };
+            assert!(width >= WORKSPACE_TAB_MIN_WIDTH - 0.01, "{count}: {width}");
+            assert_eq!(width < WORKSPACE_TAB_WIDTH, count > full, "{count}");
+            for (index, tab) in tabs.iter().enumerate() {
+                assert!((tab.width() - width).abs() < 0.01, "{count}: {tab:?}");
+                let left = start + index as f32 * (width + spacing);
+                assert!((tab.left() - left).abs() < 0.5, "{count}: {tab:?}");
+            }
+            // The new-tab control follows the last of them, one gap on: at the
+            // strip's right end once they share the strip.
+            let last = tabs[count - 1];
+            assert!((add.left() - last.right() - spacing).abs() < 0.5, "{count}");
+            assert_eq!(add.right() > end - spacing - 0.5, count > full, "{count}");
+            names.push(format!("table_{count:02}"));
+            strip.table(names.last().unwrap());
+        }
+        assert_eq!(names.len(), fit + 1);
+
+        // Closed back to what fits at the full width, they are that wide again.
+        while strip.app.strip_tabs().len() > full {
+            let first = strip.app.strip_tabs()[0];
+            strip.app.apply_strip_action(first, StripAction::Close);
+        }
+        let output = strip.settled();
+        assert_eq!(all_tabs_count(&output), None);
+        let tabs = painted_tabs(&output);
+        assert_eq!(tabs.len(), full);
+        assert!((tabs[0].1.left() - start).abs() < 0.5, "{tabs:?}");
+        for (_, tab) in &tabs {
+            assert_eq!(tab.width(), WORKSPACE_TAB_WIDTH);
+        }
+    }
+
+    /// Where the strip paints this icon at this size, left to right, with its colour.
+    fn painted_icons(
+        strip: &Strip,
+        output: &egui::FullOutput,
+        name: &str,
+        size: f32,
+    ) -> Vec<(egui::Rect, Color32)> {
+        let Ok(egui::load::TexturePoll::Ready { texture }) = strip.ctx.try_load_texture(
+            &format!("bytes://lucide/{name}.svg"),
+            egui::TextureOptions::LINEAR,
+            egui::load::SizeHint::Width((size * strip.ctx.pixels_per_point()).ceil() as u32),
+        ) else {
+            return Vec::new();
+        };
+        let mut icons: Vec<_> = painted(output)
+            .into_iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == texture.id => {
+                    Some((mesh.calc_bounds(), mesh.vertices[0].color))
+                }
+                _ => None,
+            })
+            .filter(|(icon, _)| icon.bottom() < 50.0)
+            .collect();
+        icons.sort_by(|a, b| a.0.left().total_cmp(&b.0.left()));
+        icons
+    }
+
+    /// The icons a tab can show for what it is, and the pin of a pinned tab.
+    const TAB_ICONS: [(&str, f32); 4] = [
+        ("sheet", 14.0),
+        ("eye", 14.0),
+        ("file-code", 14.0),
+        ("pin", 12.0),
+    ];
+
+    /// The one icon painted on the tab: its name, place and colour.
+    fn tab_icon(
+        strip: &Strip,
+        output: &egui::FullOutput,
+        title: &str,
+    ) -> (&'static str, egui::Rect, Color32) {
+        let tab = tab_rect(output, title).unwrap_or_else(|| panic!("no tab {title}"));
+        let mut found = Vec::new();
+        for (name, size) in TAB_ICONS {
+            for (icon, colour) in painted_icons(strip, output, name, size) {
+                if tab.contains(icon.center()) {
+                    found.push((name, icon, colour));
+                }
+            }
+        }
+        assert_eq!(found.len(), 1, "{title}: {found:?}");
+        found[0]
+    }
+
+    fn object(name: &str, kind: &str) -> Object {
+        Object {
+            name: name.into(),
+            kind: kind.into(),
+            schema: None,
+            display_name: None,
+            foreign_keys: vec![],
+            metadata_error: None,
+            columns: Vec::new(),
+            ddl: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_tab_shows_what_it_is_before_its_title_in_every_theme() {
+        for appearance in [
+            Appearance::Dark,
+            Appearance::Light,
+            Appearance::SolarizedDark,
+            Appearance::SolarizedLight,
+        ] {
+            let mut strip = strip();
+            strip.width = 1280.0;
+            apply_theme(&strip.ctx, appearance);
+            strip.app.objects = vec![
+                object("orders", "table"),
+                object("open_orders", "view"),
+                object("order_totals", "materialized view"),
+            ];
+            let orders = strip.table("orders");
+            let open_orders = strip.table("open_orders");
+            strip.table("order_totals");
+            // A table the sidebar does not list is still a table's tab.
+            strip.table("not_listed");
+            let pinned = strip.table("pinned");
+            strip.app.set_strip_tab_pinned(pinned, true);
+            let query = strip.query();
+            let visuals = strip.ctx.style().visuals.clone();
+            let (quiet, plain) = (visuals.weak_text_color(), visuals.text_color());
+            assert_ne!(quiet, plain, "{appearance:?}");
+            let kinds = [
+                ("orders", "sheet", orders),
+                ("open_orders", "eye", open_orders),
+                ("SQL Query 1", "file-code", query),
+            ];
+            for (_, _, showing) in kinds {
+                strip.app.activate_strip_tab(showing);
+                let output = strip.settled();
+                for (title, kind, tab) in [
+                    ("orders", "sheet", Some(orders)),
+                    ("open_orders", "eye", Some(open_orders)),
+                    ("order_totals", "eye", None),
+                    ("not_listed", "sheet", None),
+                    ("SQL Query 1", "file-code", Some(query)),
+                ] {
+                    let (name, icon, colour) = tab_icon(&strip, &output, title);
+                    assert_eq!(name, kind, "{appearance:?}: {title}");
+                    // In the plain text colour on the tab showing, quiet on the rest.
+                    assert_eq!(
+                        colour,
+                        if tab == Some(showing) { plain } else { quiet },
+                        "{appearance:?}: {title}"
+                    );
+                    // At the tab's left end, with the title starting after it.
+                    let (tab, left, _, shown) = painted_title(&output, title);
+                    assert_eq!(tab.width(), WORKSPACE_TAB_WIDTH);
+                    assert_eq!(icon.size(), egui::vec2(14.0, 14.0));
+                    assert!((icon.center().x - (tab.left() + 16.0)).abs() < 0.01);
+                    assert!((icon.center().y - tab.center().y).abs() < 0.01);
+                    assert!((left - (tab.left() + 28.0)).abs() < 0.01, "{title}");
+                    assert!(icon.right() < left);
+                    assert_eq!(shown, title);
+                }
+                // A pinned tab keeps its pin there, and shows no other icon.
+                let (name, icon, colour) = tab_icon(&strip, &output, "pinned");
+                let tab = tab_rect(&output, "pinned").unwrap();
+                assert_eq!((name, colour), ("pin", quiet), "{appearance:?}");
+                assert!((icon.center().x - (tab.left() + 16.0)).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tabs_icon_follows_the_objects_as_they_are_listed() {
+        let mut strip = strip();
+        strip.table("open_orders");
+        strip.table("orders");
+        // Tabs restored before the objects are listed: tables, as far as is known.
+        let output = strip.settled();
+        assert_eq!(tab_icon(&strip, &output, "open_orders").0, "sheet");
+        assert_eq!(tab_icon(&strip, &output, "orders").0, "sheet");
+        strip.app.objects = vec![object("orders", "table"), object("open_orders", "view")];
+        let output = strip.frame(vec![]);
+        assert_eq!(tab_icon(&strip, &output, "open_orders").0, "eye");
+        assert_eq!(tab_icon(&strip, &output, "orders").0, "sheet");
+        // Listed anew, in another order and with the view replaced by a table.
+        strip.app.objects = vec![
+            object("customers", "table"),
+            object("open_orders", "table"),
+            object("orders", "view"),
+        ];
+        let output = strip.frame(vec![]);
+        assert_eq!(tab_icon(&strip, &output, "open_orders").0, "sheet");
+        assert_eq!(tab_icon(&strip, &output, "orders").0, "eye");
+        // Each tab was looked up once for this list, and is not looked up again.
+        let found = strip.app.tab_strip_order.tab_objects.found.clone();
+        assert_eq!(found.len(), 2);
+        assert!(found.contains(&(strip.app.table_tabs[0].id, Some(1))));
+        assert!(found.contains(&(strip.app.table_tabs[1].id, Some(2))));
+        strip.settled();
+        assert_eq!(strip.app.tab_strip_order.tab_objects.found, found);
+    }
+
+    #[test]
+    fn the_close_control_ends_a_tab_at_its_full_width_and_at_its_narrowest() {
+        for (count, width) in [(3, WORKSPACE_TAB_WIDTH), (12, WORKSPACE_TAB_MIN_WIDTH)] {
+            let mut strip = strip();
+            strip.width = 1280.0;
+            let tabs: Vec<_> = (0..count)
+                .map(|index| strip.table(&format!("table_{index:02}")))
+                .collect();
+            strip.app.activate_strip_tab(tabs[0]);
+            let output = strip.settled();
+            let tab = tab_rect(&output, "table_01").unwrap();
+            assert!((tab.width() - width).abs() < 0.01, "{tab:?}");
+            // Its cross is at the tab's right end, clear of the title.
+            let crosses = painted_icons(&strip, &output, "x", 12.0);
+            let (cross, _) = crosses
+                .iter()
+                .find(|(cross, _)| tab.contains(cross.center()))
+                .expect("the close control");
+            assert!((cross.center().x - (tab.right() - 19.0)).abs() < 0.01);
+            assert!((cross.center().y - tab.center().y).abs() < 0.01);
+            let (_, _, title_ends, _) = painted_title(&output, "table_01");
+            assert!(title_ends < cross.left(), "{title_ends} {cross:?}");
+            strip.click(cross.center(), egui::PointerButton::Primary);
+            assert_eq!(strip.app.strip_tabs().len(), count - 1);
+            assert!(!strip.app.strip_tabs().contains(&tabs[1]));
+            // A middle click anywhere on a tab closes it as well.
+            let output = strip.settled();
+            let tab = tab_rect(&output, "table_02").unwrap();
+            strip.click(tab.center(), egui::PointerButton::Middle);
+            assert_eq!(strip.app.strip_tabs().len(), count - 2);
+            assert!(!strip.app.strip_tabs().contains(&tabs[2]));
+        }
+    }
+
+    /// Whether the title on the strip tab is painted in italics.
+    fn italic(output: &egui::FullOutput, title: &str) -> bool {
+        painted(output)
+            .into_iter()
+            .find_map(|shape| match shape {
+                egui::Shape::Text(text) if text.galley.text() == title && text.pos.y < 36.0 => {
+                    Some(text.galley.job.sections[0].format.italics)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no tab {title}"))
+    }
+
+    #[test]
+    fn a_preview_and_a_tab_with_unsaved_changes_keep_their_marks_after_the_icon() {
+        let mut strip = strip();
+        strip.table("kept");
+        strip.app.prepare_table("preview".into());
+        strip.app.table_loaded = true;
+        let output = strip.settled();
+        // A preview's title is in italics, a kept tab's is not.
+        assert!(italic(&output, "preview") && !italic(&output, "kept"));
+        for title in ["preview", "kept"] {
+            let (tab, left, ..) = painted_title(&output, title);
+            assert!((left - (tab.left() + 28.0)).abs() < 0.01, "{title}");
+            assert_eq!(tab_icon(&strip, &output, title).0, "sheet");
+        }
+        // Unsaved changes put the mark at the start of the title, after the icon.
+        // The tab is kept with them.
+        strip.stage_insert("preview");
+        let output = strip.settled();
+        let (tab, left, _, shown) = painted_title(&output, "• preview");
+        assert_eq!(shown, "• preview");
+        assert!((left - (tab.left() + 28.0)).abs() < 0.01);
+        assert_eq!(tab_icon(&strip, &output, "• preview").0, "sheet");
+        assert!(!italic(&output, "• preview"));
+
+        // A double-click on a preview keeps it: its title is upright from then on.
+        let mut strip = self::strip();
+        strip.app.prepare_table("preview".into());
+        strip.app.table_loaded = true;
+        let output = strip.settled();
+        assert!(italic(&output, "preview"));
+        double_click(&mut strip, tab_rect(&output, "preview").unwrap().center());
+        assert!(!italic(&strip.settled(), "preview"));
     }
 
     /// The new-tab control's place: its plus is the last image painted in the strip.
@@ -1730,9 +2150,10 @@ mod tests {
                 assert!(clip.contains_rect(tab), "{name} at {tab:?} in {clip:?}");
                 assert!(tab.width() >= WORKSPACE_TAB_MIN_WIDTH - 0.5, "{name}");
             }
+            // The new-tab control follows the last tab.
             let last = tab_rect(&output, names.last().unwrap()).unwrap();
             let add = new_tab_control(&output);
-            assert!(add.left() >= last.right() && add.right() > 1000.0 - 24.0);
+            assert!((add.left() - last.right() - ui_spacing(&strip)).abs() < 0.5);
         };
         // One tab more than fits: the strip scrolls, and the count is there for
         // the tabs out of view, between the tabs and the new-tab control.
@@ -1811,9 +2232,16 @@ mod tests {
                 for name in &names {
                     let (tab, clip) = tab_and_clip(&output, name).unwrap();
                     assert!(clip.contains_rect(tab), "room {room}: {name}");
+                    // Fitting is decided at the narrowest width: the tabs share the
+                    // room there is beyond it, far short of their full width.
+                    let width = WORKSPACE_TAB_MIN_WIDTH + (room - spacing).max(0.0) / 6.0;
+                    assert!((tab.width() - width).abs() < 0.01, "room {room}: {tab:?}");
                 }
             } else {
                 assert_eq!(count.as_deref(), Some("6"), "room {room}");
+                for (title, tab) in tabs.iter().filter(|(title, _)| title != "6") {
+                    assert_eq!(tab.width(), WORKSPACE_TAB_MIN_WIDTH, "room {room}: {title}");
+                }
             }
         }
     }
@@ -1859,6 +2287,51 @@ mod tests {
         strip.menu("gamma", "Unpin tab");
         assert_eq!(strip.titles(), ["SQL Query 1", "alpha", "gamma"]);
         assert!(!strip.app.strip_tab_pinned(gamma));
+    }
+
+    #[test]
+    fn pinned_tabs_keep_their_place_before_tabs_of_the_full_width() {
+        let mut strip = strip();
+        strip.width = 1280.0;
+        let spacing = ui_spacing(&strip);
+        let tabs: Vec<_> = ["alpha", "beta", "gamma", "delta"]
+            .into_iter()
+            .map(|name| strip.table(name))
+            .collect();
+        let before = painted_tabs(&strip.settled());
+        strip.app.set_strip_tab_pinned(tabs[2], true);
+        let output = strip.settled();
+        assert_eq!(titles(&output), ["gamma", "alpha", "beta", "delta"]);
+        // The pinned tab is at the strip's left end, as wide as its title needs.
+        let pinned = tab_rect(&output, "gamma").unwrap();
+        assert_eq!(pinned.left(), before[0].1.left());
+        assert!(pinned.width() < WORKSPACE_TAB_MIN_WIDTH, "{pinned:?}");
+        // After its divider come the others at their full width, then the new-tab
+        // control, and the rest of the strip is empty.
+        let lines = dividers(&output);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0] - pinned.right(), spacing + 0.5);
+        let mut left = pinned.right() + 2.0 * spacing + 1.0;
+        for name in ["alpha", "beta", "delta"] {
+            let tab = tab_rect(&output, name).unwrap();
+            assert_eq!(tab.width(), WORKSPACE_TAB_WIDTH, "{name}");
+            assert!((tab.left() - left).abs() < 0.5, "{name} at {tab:?}");
+            left = tab.right() + spacing;
+        }
+        let add = new_tab_control(&output);
+        assert!((add.left() - left).abs() < 0.5, "{add:?}");
+        assert!(add.right() < 1280.0 - 400.0, "{add:?}");
+
+        // Only pinned tabs: the new-tab control follows the last of them.
+        for tab in &tabs {
+            strip.app.set_strip_tab_pinned(*tab, true);
+        }
+        let output = strip.settled();
+        assert!(dividers(&output).is_empty());
+        let last = painted_tabs(&output).last().unwrap().1;
+        assert!(last.width() < WORKSPACE_TAB_MIN_WIDTH, "{last:?}");
+        let add = new_tab_control(&output);
+        assert!((add.left() - last.right() - spacing).abs() < 0.5, "{add:?}");
     }
 
     #[test]
@@ -2316,12 +2789,17 @@ mod tests {
         let order = &strip.app.tab_strip_order;
         let (buffer, capacity) = (order.slots.as_ptr(), order.slots.capacity());
         assert_eq!(order.slots.len(), 300);
+        // What the icons need is kept for the tabs drawn lately, not for every tab,
+        // and a frame that draws the same tabs looks nothing up.
+        let looked_up = order.tab_objects.found.clone();
+        assert!((in_view..=TAB_OBJECTS_KEPT).contains(&looked_up.len()));
         strip.frame(vec![]);
         let order = &strip.app.tab_strip_order;
         assert_eq!(
             (order.slots.as_ptr(), order.slots.capacity()),
             (buffer, capacity)
         );
+        assert_eq!(order.tab_objects.found, looked_up);
 
         // A tab that was out of view takes clicks and its menu once it is in view.
         strip.app.activate_strip_tab(tabs[150]);
