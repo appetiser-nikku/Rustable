@@ -1369,4 +1369,293 @@ mod tests {
         ));
         assert!(!parked(&app, first));
     }
+
+    // ---- Second review of the unsaved-changes-per-tab change: findings ----
+
+    fn label_center(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == needle => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| label_center(shape, needle)),
+            _ => None,
+        }
+    }
+
+    /// One frame of the saved-queries sidebar, as the app draws it.
+    fn library_frame(
+        ctx: &egui::Context,
+        app: &mut Rustable,
+        time: &mut f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        *time += 0.04;
+        ctx.run(
+            egui::RawInput {
+                time: Some(*time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 700.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.query_library_sidebar(ui));
+            },
+        )
+    }
+
+    /// Click the sidebar row with this text, `times` in a row.
+    fn library_click(
+        ctx: &egui::Context,
+        app: &mut Rustable,
+        time: &mut f64,
+        needle: &str,
+        times: usize,
+    ) {
+        let mut output = library_frame(ctx, app, time, vec![]);
+        for _ in 0..8 {
+            output = library_frame(ctx, app, time, vec![]);
+        }
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| label_center(&shape.shape, needle))
+            .unwrap_or_else(|| panic!("no {needle} in the sidebar"));
+        for _ in 0..times {
+            for pressed in [true, false] {
+                library_frame(
+                    ctx,
+                    app,
+                    time,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        }
+        library_frame(ctx, app, time, vec![]);
+    }
+
+    /// Finding 1. A recovered query is opened from the sidebar while a request is
+    /// running (here: the rows of the tab just shown are still loading). That route
+    /// puts the editor on screen without the checks every other route makes, and
+    /// `park_tab_edits` refuses to park while a request runs: the table tab's changes
+    /// stay on screen as if they had been staged in the editor. Going back to the tab
+    /// they belong to then asks to discard them.
+    #[test]
+    fn review_a_recovered_query_opened_while_rows_load_leaves_the_tabs_changes_with_the_tab() {
+        let (ctx, _file, observer, mut app) = store();
+        let library = tempfile::tempdir().unwrap();
+        app.prefs.query_directory = Some(library.path().to_owned());
+        app.prefs.favorites = vec!["SELECT 'Atlas'".into()];
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let staged = app.changes.clone();
+        let customers = app.active_table_tab.unwrap();
+        show(&mut app, "orders");
+        assert!(parked(&app, customers));
+        // The customers rows are read again when the tab is shown, as after a schema
+        // refresh or a statement that changed them.
+        app.invalidate_context_table_snapshots(&["customers".into()]);
+        app.activate_table_tab_id(customers);
+        assert!(matches!(app.pending, Some(Pending::Table)), "rows loading");
+        assert_eq!(app.changes, staged, "the tab is on screen with its changes");
+
+        // Meanwhile, in the sidebar: Recovered unsaved queries, double-click the first.
+        let mut time = 0.0;
+        library_click(&ctx, &mut app, &mut time, "Recovered unsaved queries", 1);
+        library_click(&ctx, &mut app, &mut time, "Recovered query 1", 2);
+        assert!(
+            app.view == View::Query,
+            "the recovered query is in an editor"
+        );
+        assert!(matches!(app.pending, Some(Pending::Table)), "still loading");
+        settle(&mut app);
+
+        // The changes belong to the customers tab. Showing it again asks nothing and
+        // has them, exactly as when the editor is opened any other way.
+        app.activate_table_tab_id(customers);
+        assert!(
+            app.navigation_confirmation.is_none(),
+            "going back to the tab asks to discard the tab's own changes"
+        );
+        settle(&mut app);
+        assert!(app.view != View::Query);
+        assert_eq!(app.changes, staged);
+        assert_eq!(value(&observer, CUSTOMER_1), "Acme");
+    }
+
+    /// Finding 1, what the prompt does: "Discard" drops the table tab's changes.
+    #[test]
+    fn review_the_discard_prompt_after_that_route_drops_the_table_tabs_changes() {
+        let (ctx, _file, _observer, mut app) = store();
+        let library = tempfile::tempdir().unwrap();
+        app.prefs.query_directory = Some(library.path().to_owned());
+        app.prefs.favorites = vec!["SELECT 'Atlas'".into()];
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let customers = app.active_table_tab.unwrap();
+        show(&mut app, "orders");
+        app.invalidate_context_table_snapshots(&["customers".into()]);
+        app.activate_table_tab_id(customers);
+        let mut time = 0.0;
+        library_click(&ctx, &mut app, &mut time, "Recovered unsaved queries", 1);
+        library_click(&ctx, &mut app, &mut time, "Recovered query 1", 2);
+        settle(&mut app);
+        assert!(app.view == View::Query);
+        app.activate_table_tab_id(customers);
+        // Whatever is asked, the user typed nothing in this editor: answering
+        // "Discard" must not cost the table tab its staged edit.
+        if app.navigation_confirmation.is_some() {
+            app.resolve_navigation(true);
+            settle(&mut app);
+        }
+        assert_eq!(app.active_table_tab, Some(customers));
+        assert!(
+            app.has_pending_edits(),
+            "the customers edit is gone: the prompt named no tab and discarded it"
+        );
+    }
+
+    /// Finding 2. A relationship followed from a query result takes the changes
+    /// staged in the SQL editor to the table tab it opens, unasked, and they are then
+    /// parked with that tab: the editor no longer has the edit made in it, and the
+    /// relationship tab is the one that saves or discards it.
+    #[test]
+    fn review_a_relationship_followed_from_a_query_result_keeps_the_editors_changes_out_of_the_tab()
+    {
+        let (_ctx, _file, _observer, mut app) = store();
+        app.new_tab();
+        let index = app.tab;
+        app.tabs[index].sql = "SELECT id, item FROM orders".into();
+        app.run_query(true);
+        settle(&mut app);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(app.edit_table(), "orders", "the result can be edited");
+        let grid = app.grid();
+        app.edit = Some(CellEdit {
+            bulk_rows: vec![],
+            bulk_changed: false,
+            undo_initialized: false,
+            insert_id: None,
+            advance: 0,
+            table: "orders".into(),
+            row: grid.rows[0].clone(),
+            original_value: grid.rows[0][1].clone(),
+            column: "item".into(),
+            text: "Cobalt".into(),
+            kind: 3,
+            focus: false,
+            inspector: false,
+        });
+        assert!(app.finish_cell_edit(), "{:?}", app.error);
+        let staged = app.changes.clone();
+        assert_eq!(staged.len(), 1);
+
+        // The arrow in a result cell: the row's customer.
+        let key = db::foreign_keys::ForeignKey {
+            name: "customer".into(),
+            schema: None,
+            table: "customers".into(),
+            columns: vec!["id".into()],
+            referenced_columns: vec!["id".into()],
+        };
+        app.follow_foreign_key(&key, &grid.columns, &grid.rows[0]);
+        // Either it asks first, as opening a table or a table tab from an editor
+        // does, or the change stays the editor's.
+        if app.navigation_confirmation.is_none() {
+            settle(&mut app);
+            assert_eq!(app.browse.table, "customers");
+            let relationship = app.active_table_tab.unwrap();
+            app.show_query();
+            assert!(app.view == View::Query);
+            assert!(
+                !parked(&app, relationship),
+                "the edit staged in the editor now belongs to the customers tab"
+            );
+            assert_eq!(app.changes, staged, "the editor still has its edit");
+        }
+    }
+
+    /// Finding 1, the control: the same double-click with no request running parks
+    /// the changes with their tab, and going back asks nothing.
+    #[test]
+    fn review_control_a_recovered_query_opened_with_no_request_running_parks_the_changes() {
+        let (ctx, _file, _observer, mut app) = store();
+        let library = tempfile::tempdir().unwrap();
+        app.prefs.query_directory = Some(library.path().to_owned());
+        app.prefs.favorites = vec!["SELECT 'Atlas'".into()];
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let staged = app.changes.clone();
+        let customers = app.active_table_tab.unwrap();
+        let mut time = 0.0;
+        library_click(&ctx, &mut app, &mut time, "Recovered unsaved queries", 1);
+        library_click(&ctx, &mut app, &mut time, "Recovered query 1", 2);
+        assert!(app.view == View::Query);
+        assert!(app.changes.is_empty() && parked(&app, customers));
+        app.activate_table_tab_id(customers);
+        assert!(app.navigation_confirmation.is_none());
+        assert_eq!(app.changes, staged);
+    }
+
+    fn history_key(ctx: &egui::Context, app: &mut Rustable, redo: bool) {
+        let modifiers = if redo {
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::COMMAND
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.staged_history_shortcuts(ctx),
+        );
+    }
+
+    /// Finding 3. Closing the tab on screen leaves its undo history on screen, so
+    /// undo in the tab shown next brings the closed tab's change back there. The end
+    /// result is what it was before the change (one history for the window); it is
+    /// kept here because the history is now meant to belong to a tab.
+    #[test]
+    #[ignore = "same result as before the change; see the review report"]
+    fn review_undo_does_not_bring_back_the_changes_of_a_tab_that_was_closed() {
+        let (ctx, _file, observer, mut app) = store();
+        app.keep_table_tab("customers");
+        let customers = app.active_table_tab.unwrap();
+        show(&mut app, "orders");
+        app.keep_table_tab("orders");
+        let orders = app.active_table_tab.unwrap();
+        app.activate_table_tab_id(customers);
+        settle(&mut app);
+        assert_eq!(app.browse.table, "customers");
+        stage(&mut app, 0, "name", "Acme Ltd");
+        app.discard_changes();
+        assert!(!app.has_pending_edits());
+        app.close_table_tab_id(customers);
+        assert!(app.close_table_confirmation.is_none(), "nothing to ask");
+        settle(&mut app);
+        assert_eq!(app.active_table_tab, Some(orders));
+
+        history_key(&ctx, &mut app, false);
+        assert!(
+            app.changes.is_empty(),
+            "undo in the orders tab staged the closed customers tab's change: {:?}",
+            app.changes
+        );
+        save(&mut app);
+        assert_eq!(value(&observer, CUSTOMER_1), "Acme");
+    }
 }
