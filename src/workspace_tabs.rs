@@ -342,7 +342,14 @@ impl Rustable {
         use std::fmt::Write as _;
         title.clear();
         match slot.tab {
-            StripTab::Table(_) => title.push_str(&self.table_tabs[slot.index].title),
+            StripTab::Table(_) => {
+                let tab = &self.table_tabs[slot.index];
+                // The mark a SQL editor shows for unsaved text.
+                if self.table_tab_unsaved(tab) {
+                    title.push_str("• ");
+                }
+                title.push_str(&tab.title);
+            }
             StripTab::Query(_) => {
                 let tab = &self.tabs[slot.index];
                 if tab.dirty {
@@ -2168,8 +2175,8 @@ mod tests {
         strip.query();
         strip.app.activate_strip_tab(beta);
         strip.stage_insert("beta");
-        strip.menu("beta", "Close all");
-        assert_eq!(strip.titles(), ["beta"]);
+        strip.menu("• beta", "Close all");
+        assert_eq!(strip.titles(), ["• beta"]);
         let StripTab::Table(id) = beta else {
             unreachable!()
         };
@@ -2181,14 +2188,37 @@ mod tests {
         strip.app.close_table_confirmation = None;
         strip.table("delta");
         strip.app.activate_strip_tab(beta);
-        strip.menu("beta", "Close");
-        assert_eq!(strip.titles(), ["beta", "delta"]);
+        strip.menu("• beta", "Close");
+        assert_eq!(strip.titles(), ["• beta", "delta"]);
         assert_eq!(strip.app.close_table_confirmation, Some(id));
         strip.app.close_table_confirmation = None;
         strip.menu("delta", "Close others");
-        assert_eq!(strip.titles(), ["beta", "delta"]);
+        assert_eq!(strip.titles(), ["• beta", "delta"]);
         assert_eq!(strip.app.close_table_confirmation, Some(id));
         assert_eq!(strip.app.changes.len(), 1);
+    }
+
+    #[test]
+    fn a_tab_with_unsaved_changes_is_marked_on_screen_and_in_the_background() {
+        let mut strip = strip();
+        let alpha = strip.table("alpha");
+        strip.table("beta");
+        strip.app.activate_strip_tab(alpha);
+        assert_eq!(strip.titles(), ["alpha", "beta"]);
+        strip.stage_insert("alpha");
+        assert_eq!(strip.titles(), ["• alpha", "beta"]);
+        // Another table is shown: the mark stays with the tab that has the changes.
+        strip.app.open_table("beta".into());
+        assert_eq!(strip.app.browse.table, "beta");
+        assert!(strip.app.changes.is_empty());
+        assert_eq!(strip.titles(), ["• alpha", "beta"]);
+        // Under a SQL editor too.
+        strip.query();
+        assert_eq!(strip.titles(), ["• alpha", "beta", "SQL Query 1"]);
+        strip.app.activate_strip_tab(alpha);
+        assert_eq!(strip.titles(), ["• alpha", "beta", "SQL Query 1"]);
+        strip.app.discard_changes();
+        assert_eq!(strip.titles(), ["alpha", "beta", "SQL Query 1"]);
     }
 
     #[test]
