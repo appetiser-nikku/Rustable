@@ -397,6 +397,41 @@ fn unsaved_changes_label(count: usize) -> String {
     )
 }
 
+/// Extra space between the staged-changes count and the Discard button.
+const UNSAVED_LABEL_GAP: f32 = 6.0;
+
+/// The colour of the staged-changes count. The light theme's own warning
+/// orange is too pale on its panel for text this small, so a darker amber
+/// stands in there. The other themes use their warning colour as it is.
+fn unsaved_changes_color(visuals: &egui::Visuals) -> Color32 {
+    if visuals.dark_mode || crate::solarized::is_active(visuals) {
+        visuals.warn_fg_color
+    } else {
+        Color32::from_rgb(180, 83, 9)
+    }
+}
+
+/// How wide `unsaved_changes_actions` draws for `count` staged changes: the
+/// count, the gap after it and the three buttons, with `padding` on each side
+/// of a button's text and `gap` between neighbours.
+pub(super) fn unsaved_changes_width(ui: &egui::Ui, count: usize, padding: f32, gap: f32) -> f32 {
+    let measure = |text: String, style: egui::TextStyle| {
+        ui.painter()
+            .layout_no_wrap(text, style.resolve(ui.style()), Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    let button = |text: &str| measure(text.to_owned(), egui::TextStyle::Button) + padding * 2.0;
+    // Each widget is placed on a whole point, so allow one for each.
+    measure(unsaved_changes_label(count), egui::TextStyle::Body)
+        + UNSAVED_LABEL_GAP
+        + button("Discard")
+        + button("Preview")
+        + button("Save changes")
+        + gap * 3.0
+        + 4.0
+}
+
 impl Rustable {
     /// What the plug button did: ask for the connection manager, from the
     /// launcher when this workspace is hosted by one.
@@ -678,67 +713,74 @@ impl Rustable {
     }
 
     /// Discard, Preview and Save for staged changes, in their own row under
-    /// the grid's footer controls. Nothing is drawn without staged changes.
+    /// the grid's footer controls. The grid footer draws them itself when it
+    /// has the room, and this row is for when it has not and for views without
+    /// that footer. Nothing is drawn without staged changes.
     pub(super) fn unsaved_changes_bar(&mut self, ui: &mut egui::Ui) {
         if self.changes.is_empty() {
             return;
         }
-        let idle = self.pending.is_none();
-        let count = self.changes.len();
         egui::TopBottomPanel::bottom(egui::Id::new((ui.ctx().viewport_id(), "unsaved-changes")))
             .exact_height(44.0)
             .show_inside(ui, |ui| {
                 footer_action_buttons(ui);
-                // Idle is the only other thing these wait for.
-                let busy = "Wait for the running operation to finish";
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let save = ui
-                        .add_enabled(
-                            idle && !self.safe,
-                            crate::controls::primary_button(ui, "Save changes"),
-                        )
-                        .on_hover_text(format!(
-                            "Save changes · {}",
-                            crate::icons::shortcut(ui.ctx(), false, "S")
-                        ));
-                    let save = save.on_disabled_hover_text(if self.safe {
-                        "Turn off Safe mode to save changes"
-                    } else {
-                        busy
-                    });
-                    if save.clicked() {
-                        self.save_changes(false);
-                    }
-                    let preview = ui
-                        .add_enabled(idle, egui::Button::new("Preview"))
-                        .on_disabled_hover_text(busy);
-                    if preview.clicked() {
-                        self.preview_changes();
-                    }
-                    preview.context_menu(|ui| self.staged_changes_list(ui));
-                    preview.on_hover_text(format!(
-                        "Preview changes as SQL ({count}) · {}
-Right-click to inspect or remove individual changes",
-                        crate::icons::shortcut(ui.ctx(), true, "P")
-                    ));
-                    if ui
-                        .add_enabled(idle, egui::Button::new("Discard"))
-                        .on_hover_text(format!(
-                            "Discard all changes · {}",
-                            crate::icons::shortcut(ui.ctx(), true, "Backspace")
-                        ))
-                        .on_disabled_hover_text(busy)
-                        .clicked()
-                    {
-                        self.discard_changes();
-                    }
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(unsaved_changes_label(count))
-                            .color(ui.visuals().warn_fg_color),
-                    );
+                    self.unsaved_changes_actions(ui)
                 });
             });
+    }
+
+    /// The staged-changes count with Discard, Preview and Save, for a
+    /// right-to-left row: Save ends up at the right edge.
+    pub(super) fn unsaved_changes_actions(&mut self, ui: &mut egui::Ui) {
+        let idle = self.pending.is_none();
+        let count = self.changes.len();
+        // Idle is the only other thing these wait for.
+        let busy = "Wait for the running operation to finish";
+        let save = ui
+            .add_enabled(
+                idle && !self.safe,
+                crate::controls::primary_button(ui, "Save changes"),
+            )
+            .on_hover_text(format!(
+                "Save changes · {}",
+                crate::icons::shortcut(ui.ctx(), false, "S")
+            ));
+        let save = save.on_disabled_hover_text(if self.safe {
+            "Turn off Safe mode to save changes"
+        } else {
+            busy
+        });
+        if save.clicked() {
+            self.save_changes(false);
+        }
+        let preview = ui
+            .add_enabled(idle, egui::Button::new("Preview"))
+            .on_disabled_hover_text(busy);
+        if preview.clicked() {
+            self.preview_changes();
+        }
+        preview.context_menu(|ui| self.staged_changes_list(ui));
+        preview.on_hover_text(format!(
+            "Preview changes as SQL ({count}) · {}
+Right-click to inspect or remove individual changes",
+            crate::icons::shortcut(ui.ctx(), true, "P")
+        ));
+        if ui
+            .add_enabled(idle, egui::Button::new("Discard"))
+            .on_hover_text(format!(
+                "Discard all changes · {}",
+                crate::icons::shortcut(ui.ctx(), true, "Backspace")
+            ))
+            .on_disabled_hover_text(busy)
+            .clicked()
+        {
+            self.discard_changes();
+        }
+        ui.add_space(UNSAVED_LABEL_GAP);
+        ui.label(
+            RichText::new(unsaved_changes_label(count)).color(unsaved_changes_color(ui.visuals())),
+        );
     }
 
     /// Save, Preview and Discard as menu items, for the narrow layout while
@@ -756,7 +798,10 @@ Right-click to inspect or remove individual changes",
             "Wait for the running operation to finish"
         };
         if count > 0 {
-            ui.label(RichText::new(unsaved_changes_label(count)).color(ui.visuals().warn_fg_color));
+            ui.label(
+                RichText::new(unsaved_changes_label(count))
+                    .color(unsaved_changes_color(ui.visuals())),
+            );
         } else {
             ui.weak("No unsaved changes");
         }
@@ -1379,6 +1424,176 @@ mod tests {
         let discard = harness.frame(vec![]).center("Discard");
         harness.click(discard, egui::PointerButton::Primary);
         assert_eq!(harness.app.changes.len(), 1);
+    }
+
+    fn table_view(view: View) -> Harness {
+        let ctx = egui::Context::default();
+        let mut app = workspace_app(&ctx);
+        app.view = view;
+        app.prefs.activity_visible = false;
+        Harness::new(app, ctx, |app, ctx| app.workspace(ctx))
+    }
+
+    #[test]
+    fn staged_changes_take_the_footers_right_side_and_the_grid_keeps_its_height() {
+        let mut harness = table_view(View::Data);
+        let before = harness.frame(vec![]);
+        assert!(before.has("Import / Export"), "{:?}", before.texts);
+        let row = before.center("Data").y;
+
+        harness.app.changes.push(staged_change());
+        let painted = harness.frame(vec![]);
+        // Nothing is added under the footer, and paging gives its place up.
+        assert_eq!(painted.center("Data").y, row);
+        assert!(!painted.has("Import / Export"), "{:?}", painted.texts);
+        let actions = ["1 change not saved", "Discard", "Preview", "Save changes"];
+        for label in actions {
+            assert_eq!(painted.count(label), 1, "{label}: {:?}", painted.texts);
+            assert!(
+                (painted.center(label).y - row).abs() < 2.0,
+                "{label} is on the footer's row: {:?}",
+                painted.texts
+            );
+        }
+        // Left to right as in the row they come from, ending at the right edge.
+        let left = |label: &str| painted.center(label).x;
+        assert!(left("Discard") < left("Preview") && left("Preview") < left("Save changes"));
+        assert!(SIZE.x - left("Save changes") < 70.0);
+        // The count is laid out from its right edge: its position is where it ends.
+        let (_, count) = painted
+            .texts
+            .iter()
+            .find(|(text, _)| text == actions[0])
+            .unwrap();
+        assert!(count.left() < left("Discard") - 20.0);
+
+        // Search keeps its button, left of the count.
+        assert!(!harness.app.filters_visible);
+        let search = egui::pos2(count.left() - count.width() - 20.0, row);
+        harness.click(search, egui::PointerButton::Primary);
+        assert!(harness.app.filters_visible);
+
+        // The same buttons do what the row's did.
+        let discard = harness.frame(vec![]).center("Discard");
+        let painted = harness.click(discard, egui::PointerButton::Primary);
+        assert!(harness.app.changes.is_empty());
+        assert!(painted.has("Import / Export") && !painted.has("Save changes"));
+    }
+
+    #[test]
+    fn staged_changes_fall_back_to_their_own_row_when_the_footer_is_too_narrow() {
+        let mut harness = table_view(View::Data);
+        harness.size = egui::vec2(640.0, 760.0);
+        harness.frame(vec![]);
+        let row = harness.frame(vec![]).center("Data").y;
+        harness.app.changes.push(staged_change());
+        harness.frame(vec![]);
+        let painted = harness.frame(vec![]);
+        // The footer is as it was, one row higher, and the actions are under it.
+        assert!(painted.has("Import / Export"), "{:?}", painted.texts);
+        assert_eq!(painted.center("Data").y, row - 44.0);
+        for label in ["Discard", "Preview", "Save changes"] {
+            assert_eq!(painted.count(label), 1, "{label}: {:?}", painted.texts);
+            assert!((painted.center(label).y - row).abs() < 2.0, "{label}");
+        }
+    }
+
+    #[test]
+    fn staged_changes_use_the_footer_of_every_table_view_and_their_own_row_in_a_query() {
+        for view in [View::Structure, View::Indexes, View::Triggers] {
+            let mut harness = table_view(view);
+            let row = harness.frame(vec![]).center("Data").y;
+            harness.app.changes.push(staged_change());
+            let painted = harness.frame(vec![]);
+            assert_eq!(painted.center("Data").y, row);
+            assert!(!painted.has("Import / Export"), "{:?}", painted.texts);
+            assert!((painted.center("Save changes").y - row).abs() < 2.0);
+        }
+        // A query's results have no such footer: the row stays under them.
+        let mut harness = table_view(View::Query);
+        harness.app.changes.push(staged_change());
+        let painted = harness.frame(vec![]);
+        for label in ["1 change not saved", "Discard", "Preview", "Save changes"] {
+            assert_eq!(painted.count(label), 1, "{label}: {:?}", painted.texts);
+        }
+    }
+
+    #[test]
+    fn unsaved_changes_count_is_readable_on_the_footer_in_light_and_dark() {
+        let luminance = |color: Color32| {
+            let channel = |value: u8| {
+                let value = f32::from(value) / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            channel(color.r()) * 0.2126 + channel(color.g()) * 0.7152 + channel(color.b()) * 0.0722
+        };
+        let contrast = |a: Color32, b: Color32| {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        let ctx = egui::Context::default();
+        for (appearance, theme) in [
+            (Appearance::Light, egui::Theme::Light),
+            (Appearance::Dark, egui::Theme::Dark),
+        ] {
+            apply_theme(&ctx, appearance);
+            let visuals = &ctx.style_of(theme).visuals;
+            // The footer and the row under it are painted with the panel's fill.
+            let ratio = contrast(unsaved_changes_color(visuals), visuals.panel_fill);
+            assert!(ratio >= 4.5, "{theme:?}: {ratio}");
+        }
+        // Solarized keeps its own yellow, as its palette is the canonical one.
+        for (appearance, theme) in [
+            (Appearance::SolarizedLight, egui::Theme::Light),
+            (Appearance::SolarizedDark, egui::Theme::Dark),
+        ] {
+            apply_theme(&ctx, appearance);
+            let visuals = &ctx.style_of(theme).visuals;
+            assert_eq!(unsaved_changes_color(visuals), crate::solarized::YELLOW);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual table footer CPU measurements with and without staged changes"]
+    fn table_footer_staged_changes_frame_benchmark() {
+        // No changes, changes in the footer, and changes in the row a narrow footer leaves them.
+        for (case, staged, width) in [
+            ("none", 0, 1280.0),
+            ("footer", 12, 1280.0),
+            ("row", 12, 640.0),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = workspace_app(&ctx);
+            app.view = View::Data;
+            app.prefs.activity_visible = false;
+            app.changes
+                .extend(std::iter::repeat_with(staged_change).take(staged));
+            let mut samples = Vec::new();
+            for frame in 0..180 {
+                let start = std::time::Instant::now();
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 760.0),
+                        )),
+                        time: Some(frame as f64 / 120.0 + if frame >= 100 { 30.0 } else { 0.0 }),
+                        ..Default::default()
+                    },
+                    |ctx| app.workspace(ctx),
+                );
+                let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+                if frame >= 20 {
+                    samples.push(start.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            samples.sort_by(f64::total_cmp);
+            crate::ui_benchmark::report(&format!("footer/staged/{case}"), &samples);
+        }
     }
 
     fn settings_button(painted: &Painted) -> egui::Pos2 {

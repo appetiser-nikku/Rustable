@@ -3944,8 +3944,11 @@ impl Rustable {
             );
         }
         // Bottom panels stack upward: this row sits above the activity log
-        // and directly under the grid's own footer controls.
-        self.unsaved_changes_bar(ui);
+        // and directly under the grid's own footer controls. A table view's
+        // footer draws the row itself, and only when it cannot hold the actions.
+        if self.view == View::Query {
+            self.unsaved_changes_bar(ui);
+        }
     }
 
     fn activity_log(&mut self, ui: &mut egui::Ui) {
@@ -5016,7 +5019,12 @@ impl Rustable {
                 } else {
                     table_status_label(self.browse.offset, &grid, selected_count)
                 };
-                let control_geometry = table_control_geometry(ui, self.view, &page_range);
+                // Staged changes are drawn with this footer's own button padding and spacing.
+                let unsaved = if self.changes.is_empty() { 0.0 } else { workspace_toolbar::unsaved_changes_width(ui, self.changes.len(), 6.0, 6.0) };
+                let control_geometry = table_control_geometry(ui, self.view, &page_range, unsaved);
+                if !self.changes.is_empty() && !control_geometry.unsaved {
+                    self.unsaved_changes_bar(ui);
+                }
                 egui::TopBottomPanel::bottom(egui::Id::new((ctx.viewport_id(), "table-view-controls")))
                     .exact_height(control_geometry.height)
                     .show_inside(ui, |ui| {
@@ -5070,6 +5078,11 @@ impl Rustable {
                         }
                         ui.scope_builder(egui::UiBuilder::new().max_rect(control_geometry.right.translate(origin)).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
                                     let grid = self.grid();
+                                    // Staged changes take the place of paging and Import / Export
+                                    // here, so the grid keeps its height. Search stays.
+                                    if control_geometry.unsaved {
+                                        self.unsaved_changes_actions(ui);
+                                    } else {
                                     if self.view == View::Data {
                                         if ui
                                             .add_enabled(
@@ -5139,6 +5152,7 @@ impl Rustable {
                                             ui.close();
                                         }
                                     });
+                                    }
                                     if self.view == View::Data
                                         && ui
                                             .add(filter_button(
@@ -9575,9 +9589,18 @@ struct TableControlGeometry {
     left: egui::Rect,
     center: egui::Rect,
     right: egui::Rect,
+    /// The right side holds the staged-changes actions, not paging and Import / Export.
+    unsaved: bool,
 }
 
-fn table_control_geometry(ui: &egui::Ui, view: View, page_range: &str) -> TableControlGeometry {
+/// `unsaved` is the width the staged-changes actions need, zero with nothing staged.
+/// They take the right side over only when everything then fits on one row.
+fn table_control_geometry(
+    ui: &egui::Ui,
+    view: View,
+    page_range: &str,
+    unsaved: f32,
+) -> TableControlGeometry {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let measure = |text: &str| {
         ui.painter()
@@ -9613,6 +9636,10 @@ fn table_control_geometry(ui: &egui::Ui, view: View, page_range: &str) -> TableC
         0.0
     };
     let width = (ui.available_width() - 16.0).max(1.0);
+    // The staged-changes actions, and beside them the data view's search button.
+    let unsaved_right = unsaved + if view == View::Data { 28.0 + gap } else { 0.0 };
+    let unsaved = unsaved > 0.0 && left + center + unsaved_right + gap * 2.0 <= width;
+    let right = if unsaved { unsaved_right } else { right };
     let rect = |x, y, w, h| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
     let fits_one_line = if center == 0.0 {
         left + right + gap <= width
@@ -9625,6 +9652,7 @@ fn table_control_geometry(ui: &egui::Ui, view: View, page_range: &str) -> TableC
             left: rect(0.0, 0.0, left, 28.0),
             center: rect((width - center) * 0.5, 0.0, center, 28.0),
             right: rect(width - right, 0.0, right, 28.0),
+            unsaved,
         }
     } else if left + center + right + gap * 2.0 <= width {
         // Keep the compact single row when only perfect geometric centering
@@ -9635,6 +9663,7 @@ fn table_control_geometry(ui: &egui::Ui, view: View, page_range: &str) -> TableC
             left: rect(0.0, 0.0, left, 28.0),
             center: rect(center_x, 0.0, center, 28.0),
             right: rect(width - right, 0.0, right, 28.0),
+            unsaved,
         }
     } else {
         let left_rows = (left / width).ceil().max(1.0);
@@ -9655,6 +9684,7 @@ fn table_control_geometry(ui: &egui::Ui, view: View, page_range: &str) -> TableC
                 right.min(width),
                 28.0,
             ),
+            unsaved,
         }
     }
 }
@@ -9669,6 +9699,7 @@ fn query_result_control_geometry(width: f32) -> TableControlGeometry {
             left: rect(0.0, 0.0, 310.0),
             center: rect((width - 140.0) * 0.5, 0.0, 140.0),
             right: rect(width - 234.0, 0.0, 234.0),
+            unsaved: false,
         }
     } else if width >= 550.0 {
         TableControlGeometry {
@@ -9676,6 +9707,7 @@ fn query_result_control_geometry(width: f32) -> TableControlGeometry {
             left: rect(0.0, 0.0, width - 240.0),
             center: rect(0.0, 34.0, width),
             right: rect(width - 234.0, 0.0, 234.0),
+            unsaved: false,
         }
     } else {
         TableControlGeometry {
@@ -9683,6 +9715,7 @@ fn query_result_control_geometry(width: f32) -> TableControlGeometry {
             left: rect(0.0, 0.0, width),
             center: rect(0.0, 68.0, width),
             right: rect(0.0, 34.0, width),
+            unsaved: false,
         }
     }
 }
@@ -14781,7 +14814,14 @@ mod workspace_layout_tests {
                     .iter()
                     .filter_map(|shape| match &shape.shape {
                         egui::Shape::Text(text)
-                            if ["Data", "Import / Export"].contains(&text.galley.text())
+                            if [
+                                "Data",
+                                "Import / Export",
+                                "Discard",
+                                "Preview",
+                                "Save changes",
+                            ]
+                            .contains(&text.galley.text())
                                 && text.pos.y > 500.0 =>
                         {
                             Some((
@@ -14793,7 +14833,19 @@ mod workspace_layout_tests {
                     })
                     .collect();
             }
-            assert_eq!(controls.len(), 2, "width {width}: {controls:?}");
+            // With room, the staged-changes actions stand where Import / Export was.
+            // Without, the footer keeps it and the actions have the row under it.
+            let names: Vec<_> = controls.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(
+                names.contains(&"Import / Export"),
+                width == 520.0,
+                "{names:?}"
+            );
+            assert_eq!(
+                controls.len(),
+                if width == 520.0 { 5 } else { 4 },
+                "{names:?}"
+            );
             for (index, (name, rect)) in controls.iter().enumerate() {
                 assert!(
                     rect.left() >= 0.0 && rect.right() <= width && rect.bottom() <= 700.0,
@@ -14818,7 +14870,14 @@ mod workspace_layout_tests {
 
     #[test]
     fn table_footer_centers_status_and_anchors_navigation_across_widths() {
-        for width in [1280.0, 800.0, 520.0] {
+        // A staged change's actions stand in for paging where the footer has room for
+        // them, as at 1280, and have the row under the footer where it has not.
+        for (width, staged) in [
+            (1280.0, false),
+            (1280.0, true),
+            (800.0, true),
+            (520.0, true),
+        ] {
             let ctx = egui::Context::default();
             let mut app = Rustable::with_preferences(&ctx, Preferences::default());
             app.pending = None;
@@ -14834,13 +14893,15 @@ mod workspace_layout_tests {
                 ..Default::default()
             });
             app.selected = Some(0);
-            app.changes.push(Change::Cell {
-                original_columns: None,
-                table: "t".into(),
-                column: "id".into(),
-                original: vec![Value::Integer(1)],
-                value: Value::Integer(2),
-            });
+            if staged {
+                app.changes.push(Change::Cell {
+                    original_columns: None,
+                    table: "t".into(),
+                    column: "id".into(),
+                    original: vec![Value::Integer(1)],
+                    value: Value::Integer(2),
+                });
+            }
             let expected = "1 of ~4,312,244 rows selected";
             assert_eq!(table_status_label(0, &app.table, 1), expected);
             let mut status_rect = egui::Rect::NOTHING;
@@ -14899,11 +14960,16 @@ mod workspace_layout_tests {
                 (status_rect.center().x - width * 0.5).abs() < 12.0,
                 "status not centered at {width}: {status_rect:?}"
             );
-            assert!(last_button.is_finite(), "missing navigation at {width}");
-            assert!(
-                width - last_button.right() < 35.0,
-                "navigation not right anchored at {width}: {last_button:?}"
-            );
+            assert!(filters_rect.is_finite(), "missing search at {width}");
+            if staged && width == 1280.0 {
+                assert!(!last_button.is_finite(), "paging beside staged changes");
+            } else {
+                assert!(last_button.is_finite(), "missing navigation at {width}");
+                assert!(
+                    width - last_button.right() < 35.0,
+                    "navigation not right anchored at {width}: {last_button:?}"
+                );
+            }
             assert!(
                 !status_rect.expand(3.0).intersects(filters_rect),
                 "status overlaps right controls at {width}"
