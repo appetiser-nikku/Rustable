@@ -206,6 +206,9 @@ struct Preferences {
     redis_browser: crate::redis_preferences::Preferences,
     page_size: usize,
     result_share: result_share::Options,
+    /// Linux draws the title bar in the toolbar's row; this is the way back.
+    #[serde(default)]
+    system_title_bar: bool,
 }
 
 /// Session data contains drafts, never query results. A clean file uses `sql`
@@ -1108,6 +1111,10 @@ impl Rustable {
         }
         self.merge_window_preferences(&mut child);
     }
+    /// The user chose the system's title bar over the app's own.
+    pub(crate) fn system_title_bar(&self) -> bool {
+        self.prefs.system_title_bar
+    }
     pub(crate) fn publish_shared_preferences(&mut self) -> bool {
         if !std::mem::take(&mut self.shared_preferences_dirty) {
             return false;
@@ -1137,6 +1144,7 @@ impl Rustable {
         child.prefs.activity_visible = self.prefs.activity_visible;
         child.prefs.page_size = self.prefs.page_size;
         child.prefs.result_share = self.prefs.result_share;
+        child.prefs.system_title_bar = self.prefs.system_title_bar;
         child.shared_preferences_revision = self.shared_preferences_revision;
     }
     pub(crate) fn merge_window_preferences(&mut self, child: &mut Self) -> bool {
@@ -1163,6 +1171,7 @@ impl Rustable {
         self.prefs.activity_visible = child.prefs.activity_visible;
         self.prefs.page_size = child.prefs.page_size;
         self.prefs.result_share = child.prefs.result_share;
+        self.prefs.system_title_bar = child.prefs.system_title_bar;
         self.prefs.history.truncate(100);
         self.shared_preferences_revision = self.shared_preferences_revision.wrapping_add(1);
         child.shared_preferences_revision = self.shared_preferences_revision;
@@ -1189,6 +1198,7 @@ impl Rustable {
             redis_browser: self.prefs.redis_browser.clone(),
             page_size: self.prefs.page_size,
             result_share: self.prefs.result_share,
+            system_title_bar: self.prefs.system_title_bar,
             connections_migrated: true,
             ..Default::default()
         };
@@ -4093,6 +4103,18 @@ impl Rustable {
         ui: &mut egui::Ui,
         transaction: db::TransactionState,
     ) {
+        self.connection_status_in(ui, transaction, None);
+    }
+
+    /// The connection bar, and where it was drawn. In the toolbar row it takes
+    /// the width the row leaves. The title bar gives it a `slot` instead, and
+    /// it is then as wide as what it says while there is room.
+    fn connection_status_in(
+        &mut self,
+        ui: &mut egui::Ui,
+        transaction: db::TransactionState,
+        slot: Option<workspace_toolbar::PillSlot>,
+    ) -> egui::Rect {
         let style = self.connection_bar_style();
         // A connection that was never established has no identity colour to show.
         let unreachable = self.connection_unreachable() && self.pending.is_none();
@@ -4108,20 +4130,80 @@ impl Rustable {
         } else {
             Color32::WHITE
         };
-        // Safe mode and Refresh, the pane toggles and Settings follow the
-        // bar; reserve them and their gaps before it takes the rest.
-        let right_controls = crate::icons::toolbar_group_width(2) * 2.0
-            + crate::icons::toolbar_group_width(1)
-            + 6.0 * 2.0;
-        let width = (ui.available_width() - right_controls - ui.spacing().item_spacing.x).max(1.0);
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(width, crate::icons::TOOLBAR_GROUP_HEIGHT),
-            egui::Sense::click(),
+        let progress = self.worker.progress();
+        let elapsed = if progress.active {
+            progress.elapsed
+        } else {
+            self.started.elapsed()
+        };
+        let timing = if self.pending.is_some() {
+            format!("{:.1}s", elapsed.as_secs_f64())
+        } else {
+            self.last_operation_ms
+                .map(|ms| format!("{ms:.1} ms"))
+                .unwrap_or_else(|| "Ready".into())
+        };
+        let name = self.connection_bar_name().to_owned();
+        let environment = format!(
+            "{}{}{}",
+            style.environment.to_uppercase(),
+            if self.safe_mode_active() {
+                " · SAFE MODE"
+            } else {
+                ""
+            },
+            if transaction == db::TransactionState::Disconnected {
+                db::TransactionState::Disconnected.label()
+            } else {
+                ""
+            },
         );
+        let context = self
+            .warehouse_context
+            .as_ref()
+            .map(|context| format!("{} · {}", self.engine, context.summary()));
+        let in_title_bar = slot.is_some();
+        let (rect, response, timing_fits) = match slot {
+            Some(slot) => {
+                let content = (!transaction.blocks_replacement()).then(|| {
+                    workspace_toolbar::connection_bar_width(
+                        ui,
+                        &environment,
+                        &name,
+                        (!unreachable)
+                            .then(|| self.connected_database.as_deref().unwrap_or("Databases")),
+                        if unreachable {
+                            Some("Not connected")
+                        } else {
+                            context.as_deref()
+                        },
+                        if unreachable { "" } else { &timing },
+                    )
+                });
+                let (rect, timing_fits) = slot.place(content);
+                let response =
+                    ui.interact(rect, ui.id().with("connection-bar"), egui::Sense::click());
+                (rect, response, timing_fits)
+            }
+            None => {
+                // Safe mode and Refresh, the pane toggles and Settings follow the
+                // bar; reserve them and their gaps before it takes the rest.
+                let right_controls = crate::icons::toolbar_group_width(2) * 2.0
+                    + crate::icons::toolbar_group_width(1)
+                    + 6.0 * 2.0;
+                let width =
+                    (ui.available_width() - right_controls - ui.spacing().item_spacing.x).max(1.0);
+                let (rect, response) = ui.allocate_exact_size(
+                    egui::vec2(width, crate::icons::TOOLBAR_GROUP_HEIGHT),
+                    egui::Sense::click(),
+                );
+                (rect, response, true)
+            }
+        };
         #[cfg(unix)]
         if self.matrix_interaction_locked() {
             self.matrix_working_bar(ui.ctx(), rect, transaction);
-            return;
+            return rect;
         }
         let painter = ui.painter().with_clip_rect(rect);
         let active = self.pending.is_some();
@@ -4152,20 +4234,6 @@ impl Rustable {
             // repeating activity pattern, never an invented completion fraction.
             paint_connection_activity(&painter, rect, self.started.elapsed().as_secs_f32(), ink);
         }
-        let progress = self.worker.progress();
-        let elapsed = if progress.active {
-            progress.elapsed
-        } else {
-            self.started.elapsed()
-        };
-        let timing = if self.pending.is_some() {
-            format!("{:.1}s", elapsed.as_secs_f64())
-        } else {
-            self.last_operation_ms
-                .map(|ms| format!("{ms:.1} ms"))
-                .unwrap_or_else(|| "Ready".into())
-        };
-        let name = self.connection_bar_name().to_owned();
         let location = if self.view == View::Query {
             format!("Query {}", self.tab + 1)
         } else {
@@ -4217,24 +4285,6 @@ impl Rustable {
             transaction_indicator::paint(ui, rect, transaction, &label, &timing);
             workspace_toolbar::ConnectionBarParts { database: None }
         } else {
-            let environment = format!(
-                "{}{}{}",
-                style.environment.to_uppercase(),
-                if self.safe_mode_active() {
-                    " · SAFE MODE"
-                } else {
-                    ""
-                },
-                if transaction == db::TransactionState::Disconnected {
-                    db::TransactionState::Disconnected.label()
-                } else {
-                    ""
-                },
-            );
-            let context = self
-                .warehouse_context
-                .as_ref()
-                .map(|context| format!("{} · {}", self.engine, context.summary()));
             let error = ui.visuals().error_fg_color;
             workspace_toolbar::connection_bar_parts(
                 ui,
@@ -4250,7 +4300,13 @@ impl Rustable {
                     } else {
                         context.as_deref().map(|context| (context, ink))
                     },
-                    timing: if unreachable { "" } else { &timing },
+                    // The first thing the title bar gives up when room runs out.
+                    timing: if unreachable || !timing_fits {
+                        ""
+                    } else {
+                        &timing
+                    },
+                    keep_database: in_title_bar,
                 },
             )
         };
@@ -4318,18 +4374,29 @@ impl Rustable {
                 self.request_connection_edit();
             }
         }
-        if self.pending.is_some()
-            && !self.query_action_visible(ui.ctx())
-            && ui
-                .add(crate::icons::widget("x"))
+        if self.pending.is_some() && !self.query_action_visible(ui.ctx()) {
+            let cancel = crate::icons::widget("x");
+            let cancel = if in_title_bar {
+                // The title bar keeps this place beside the bar free for it.
+                let place = egui::Rect::from_min_size(
+                    egui::pos2(rect.right() + 4.0, rect.center().y - 12.0),
+                    egui::vec2(24.0, 24.0),
+                );
+                ui.put(place, cancel)
+            } else {
+                ui.add(cancel)
+            };
+            if cancel
                 .on_hover_text(format!(
                     "Cancel database operation · {}",
                     crate::icons::shortcut(ui.ctx(), false, ".")
                 ))
                 .clicked()
-        {
-            self.request_query_cancel(ui.ctx());
+            {
+                self.request_query_cancel(ui.ctx());
+            }
         }
+        rect
     }
 
     fn safe_mode_toggle(&mut self, ui: &mut egui::Ui, width: Option<f32>) {
@@ -4418,6 +4485,11 @@ impl Rustable {
     }
 
     fn toolbar_with_transaction(&mut self, ctx: &egui::Context, transaction: db::TransactionState) {
+        // Where the app draws the window's title bar the toolbar is that bar,
+        // unless the window is too narrow for more than the connection's name.
+        if crate::title_bar::own(ctx) && self.title_bar_toolbar(ctx, transaction) {
+            return;
+        }
         egui::TopBottomPanel::top(egui::Id::new((ctx.viewport_id(), "toolbar")))
             .exact_height(44.0)
             .show(ctx, |ui| {
@@ -4467,6 +4539,7 @@ impl Rustable {
                             }
                             self.safe_mode_toggle(ui, None);
                             if ui.button("Settings…").clicked() { self.settings_open = true; ui.close(); }
+                            if crate::title_bar::system_item(ui, &mut self.prefs.system_title_bar) { self.shared_preferences_dirty = true; }
                         });
                         if self.pending.is_some() && !self.query_action_visible(ctx) && ui.add(crate::icons::shortcut_button("Cancel", false, ".", None)).on_hover_text(format!("Cancel database operation · {}", crate::icons::shortcut(ui.ctx(), false, "."))).clicked() { self.request_query_cancel(ctx); }
                         if transaction.blocks_replacement() {
@@ -4497,23 +4570,27 @@ impl Rustable {
                         self.shared_preferences_dirty |= activity_before != self.prefs.activity_visible;
                         crate::icons::toolbar_group(ui, 2, |ui| {
                             self.safe_mode_toggle(ui, Some(crate::icons::TOOLBAR_BUTTON.x));
-                            if ui
-                                .add_enabled_ui(self.pending.is_none(), |ui| {
-                                    crate::icons::button(ui, "refresh-cw", crate::icons::TOOLBAR_BUTTON, false)
-                                })
-                                .inner
-                                .on_hover_text(format!(
-                                    "Refresh · {}",
-                                    crate::icons::shortcut(ui.ctx(), false, "R")
-                                ))
-                                .clicked()
-                            {
-                                self.refresh_current_view();
-                            }
+                            self.refresh_button(ui, crate::icons::TOOLBAR_BUTTON);
                         });
                     });
                 });
             });
+    }
+
+    fn refresh_button(&mut self, ui: &mut egui::Ui, size: egui::Vec2) {
+        if ui
+            .add_enabled_ui(self.pending.is_none(), |ui| {
+                crate::icons::button(ui, "refresh-cw", size, false)
+            })
+            .inner
+            .on_hover_text(format!(
+                "Refresh · {}",
+                crate::icons::shortcut(ui.ctx(), false, "R")
+            ))
+            .clicked()
+        {
+            self.refresh_current_view();
+        }
     }
 
     fn sidebar(&mut self, ctx: &egui::Context) {
@@ -9142,6 +9219,10 @@ impl Rustable {
             || self.influx_workspace.is_some()
             || self.cassandra_workspace.is_some()
         {
+            // They draw their own toolbar; the window's title bar goes above it.
+            if crate::title_bar::own(ctx) {
+                self.connection_title_bar(ctx);
+            }
             // Specialized views own execution shortcuts, but dialogs still own
             // the keyboard just as they do in the SQL workspace.
             if self.settings_open || crate::session_windows::close_confirmation_open(ctx) {

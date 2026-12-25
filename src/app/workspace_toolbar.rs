@@ -113,6 +113,86 @@ pub(super) struct ConnectionBarText<'a> {
     /// Quiet text after the name and the database button.
     pub note: Option<(&'a str, Color32)>,
     pub timing: &'a str,
+    /// The title bar's order when room runs out: the name is cut before the
+    /// database button is left out.
+    pub keep_database: bool,
+}
+
+/// Where the title bar lets the connection bar stand: centred as a pill, and
+/// slid off centre before anything in it is cut.
+pub(super) struct PillSlot {
+    /// From the icons before the pill to the icons after it.
+    pub span: egui::Rangef,
+    /// The title bar's own centre.
+    pub center: egui::Pos2,
+    /// The width it has when what it says needs no more.
+    pub target: f32,
+}
+
+impl PillSlot {
+    /// The pill's place for what it says, `content` being the width of that
+    /// without and with its timing, and whether the timing is shown. When
+    /// room runs out the timing goes first, and then the name is cut.
+    pub(super) fn place(&self, content: Option<(f32, f32)>) -> (egui::Rect, bool) {
+        let room = self.span.span().max(1.0);
+        let (width, timing) = match content {
+            Some((_, full)) if full <= room => (self.target.max(full), true),
+            Some((tight, _)) => (self.target.max(tight), false),
+            None => (self.target, true),
+        };
+        // On whole points, so its rounded ends are drawn crisp.
+        let size = egui::vec2(width.ceil().min(room), crate::title_bar::PILL_HEIGHT);
+        let left = (self.center.x - size.x / 2.0)
+            .round()
+            .min(self.span.max - size.x)
+            .max(self.span.min);
+        let top = self.center.y - size.y / 2.0;
+        (
+            egui::Rect::from_min_size(egui::pos2(left, top), size),
+            timing,
+        )
+    }
+}
+
+/// How wide the connection bar must be to say all of this uncut, without and
+/// with its timing: the sums `connection_bar_parts` lays its parts out by.
+pub(super) fn connection_bar_width(
+    ui: &egui::Ui,
+    environment: &str,
+    name: &str,
+    database: Option<&str>,
+    note: Option<&str>,
+    timing: &str,
+) -> (f32, f32) {
+    let width = |text: &str, font: egui::FontId| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    let mono = egui::FontId::monospace(11.0);
+    let mut labels = width(name, egui::FontId::proportional(13.0)) + 10.0;
+    if let Some(database) = database {
+        labels += width(database, egui::FontId::proportional(12.0)) + 54.0;
+    }
+    if let Some(note) = note {
+        labels += if database.is_some() { 10.0 } else { 0.0 }
+            + width(note, egui::FontId::proportional(13.0));
+    }
+    let mut room = labels;
+    if !environment.is_empty() {
+        // The marker is cut when it would leave the labels less than this.
+        let marker = width(environment, mono.clone());
+        room = (marker + 17.0 + labels).max((marker + 220.0).min(marker / 0.45));
+    }
+    // A point to spare: a width that only just fits may still be cut.
+    let tight = 12.0 + room + 20.0 + 1.0;
+    let timing = if timing.is_empty() {
+        0.0
+    } else {
+        width(timing, mono)
+    };
+    (tight, tight + timing)
 }
 
 /// Paint environment, connection name, database button and timing inside the
@@ -181,7 +261,18 @@ pub(super) fn connection_bar_parts(
         })
     };
     // The name keeps room for the database button before it starts to clip.
-    let reserved = if text.database.is_some() { 96.0 } else { 0.0 };
+    let reserved = match text.database {
+        Some(label) if text.keep_database => {
+            let label = label.to_owned();
+            painter
+                .layout_no_wrap(label, egui::FontId::proportional(12.0), ink)
+                .size()
+                .x
+                + 54.0
+        }
+        Some(_) => 96.0,
+        None => 0.0,
+    };
     let galley = single_line(
         text.name,
         egui::FontId::proportional(13.0),
@@ -873,17 +964,27 @@ Right-click to inspect or remove individual changes",
 
     /// The one Settings button at the right end of the toolbar.
     pub(super) fn settings_menu(&mut self, ui: &mut egui::Ui) {
+        self.settings_button(ui, false);
+    }
+
+    /// The Settings button and its menu. `quiet`: an icon button with no group
+    /// around it, as the title bar draws its items.
+    fn settings_button(&mut self, ui: &mut egui::Ui, quiet: bool) {
         let ai_on = self.ai_control_on();
         // With the AI button gone, the selected state is what shows AI control is on.
-        let response = crate::icons::toolbar_group(ui, 1, |ui| {
-            crate::icons::button(
-                ui,
-                "sliders-horizontal",
-                crate::icons::TOOLBAR_BUTTON,
-                ai_on,
-            )
-        })
-        .inner
+        let response = if quiet {
+            crate::icons::button(ui, "sliders-horizontal", crate::title_bar::ITEM, ai_on)
+        } else {
+            crate::icons::toolbar_group(ui, 1, |ui| {
+                crate::icons::button(
+                    ui,
+                    "sliders-horizontal",
+                    crate::icons::TOOLBAR_BUTTON,
+                    ai_on,
+                )
+            })
+            .inner
+        }
         .on_hover_text(if ai_on {
             "Settings · AI control is on"
         } else {
@@ -897,17 +998,21 @@ Right-click to inspect or remove individual changes",
             // A fixed width: Find anything's shortcut is pushed to the right edge of
             // whatever width is on offer, and a menu offers most of the window.
             ui.set_width(220.0);
+            // A specialized browser has neither SQL tabs for AI control nor the
+            // navigator: its title bar offers the rest of the menu.
+            let sql = self.has_query_tabs();
             #[cfg(unix)]
-            if self.matrix_menu_section(ui) {
+            if sql && self.matrix_menu_section(ui) {
                 ui.separator();
             }
-            if ui
-                .add(crate::icons::shortcut_menu_item(
-                    "Find anything",
-                    false,
-                    "P",
-                ))
-                .clicked()
+            if sql
+                && ui
+                    .add(crate::icons::shortcut_menu_item(
+                        "Find anything",
+                        false,
+                        "P",
+                    ))
+                    .clicked()
             {
                 self.open_navigator(false);
                 ui.close();
@@ -916,6 +1021,133 @@ Right-click to inspect or remove individual changes",
                 self.settings_open = true;
                 ui.close();
             }
+            if crate::title_bar::system_item(ui, &mut self.prefs.system_title_bar) {
+                self.shared_preferences_dirty = true;
+            }
+        });
+    }
+
+    /// The toolbar as the window's title bar: Safe mode and Refresh before the
+    /// connection bar, a pill at the bar's centre, then the pane toggles and
+    /// Settings before the window buttons. Returns false when the window is
+    /// too narrow for that: the bar then only names the connection, and the
+    /// toolbar row follows under it as it is without a title bar of the app's.
+    pub(super) fn title_bar_toolbar(
+        &mut self,
+        ctx: &egui::Context,
+        transaction: db::TransactionState,
+    ) -> bool {
+        #[cfg(unix)]
+        let working = self.matrix_interaction_locked() && ctx.content_rect().width() < 1000.0;
+        #[cfg(not(unix))]
+        let working = false;
+        if working || crate::session_windows::workspace_width(ctx) < 720.0 {
+            crate::title_bar::plain(ctx, self.connection_bar_name());
+            return false;
+        }
+        crate::title_bar::show(ctx, |ui, bar| {
+            if self.dialog_owns_workspace_shortcuts() {
+                #[cfg(unix)]
+                if self.matrix_interaction_locked() {
+                    ui.visuals_mut().disabled_alpha = 0.82;
+                }
+                ui.disable();
+            }
+            let (area, full) = (bar.rect(), bar.full());
+            let item = crate::title_bar::ITEM;
+            let row = |left: f32, count: f32| {
+                egui::Rect::from_min_size(
+                    egui::pos2(left, area.center().y - item.y / 2.0),
+                    egui::vec2(count * item.x, item.y),
+                )
+            };
+            let trail = row(area.right() - 3.0 * item.x, 3.0);
+            // The cancel button stands beside the pill while one is shown.
+            let cancel = if self.pending.is_some() && !self.query_action_visible(ctx) {
+                28.0
+            } else {
+                0.0
+            };
+            let slot = PillSlot {
+                span: egui::Rangef::new(
+                    area.left() + 8.0 + 2.0 * item.x + 8.0,
+                    trail.left() - 8.0 - cancel,
+                ),
+                center: full.center(),
+                target: (full.width() * 0.38).min(600.0),
+            };
+            let pill = self.connection_status_in(ui, transaction, Some(slot));
+            bar.take(pill.with_max_x(pill.right() + cancel));
+            // Without a connection only Settings and the bar can act.
+            let unreachable = self.connection_unreachable();
+            bar.items(ui, row(pill.left() - 8.0 - 2.0 * item.x, 2.0), |ui| {
+                if unreachable {
+                    ui.disable();
+                }
+                self.safe_mode_toggle(ui, Some(item.x));
+                self.refresh_button(ui, item);
+            });
+            bar.items(ui, trail, |ui| {
+                ui.add_enabled_ui(!unreachable, |ui| {
+                    let activity = self.prefs.activity_visible;
+                    pane_toggles::buttons(
+                        ui,
+                        item,
+                        &mut self.prefs.activity_visible,
+                        &mut self.inspector,
+                    );
+                    self.shared_preferences_dirty |= activity != self.prefs.activity_visible;
+                });
+                self.settings_button(ui, true);
+            });
+        });
+        true
+    }
+
+    /// The title bar over a specialized browser, which draws its own toolbar
+    /// under it: the connection as a pill at the centre, Settings, and the
+    /// window buttons.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn connection_title_bar(&mut self, ctx: &egui::Context) {
+        crate::title_bar::show(ctx, |ui, bar| {
+            let (area, full) = (bar.rect(), bar.full());
+            let item = crate::title_bar::ITEM;
+            let trail = egui::Rect::from_min_size(
+                egui::pos2(area.right() - item.x, area.center().y - item.y / 2.0),
+                item,
+            );
+            let style = self.connection_bar_style();
+            let environment = style.environment.to_uppercase();
+            let name = self.connection_bar_name();
+            let slot = PillSlot {
+                span: egui::Rangef::new(area.left() + 8.0, trail.left() - 8.0),
+                center: full.center(),
+                target: (full.width() * 0.38).min(600.0),
+            };
+            let content = connection_bar_width(ui, &environment, name, None, None, "");
+            let (pill, _) = slot.place(Some(content));
+            let fill = Color32::from_rgb(style.color[0], style.color[1], style.color[2]);
+            ui.painter().rect_filled(pill, pill.height() / 2.0, fill);
+            // It names the connection and takes no clicks, so it moves the
+            // window as the empty bar around it does.
+            connection_bar_parts(
+                ui,
+                pill,
+                if fill.intensity() > 0.6 {
+                    Color32::BLACK
+                } else {
+                    Color32::WHITE
+                },
+                &ConnectionBarText {
+                    environment: &environment,
+                    name,
+                    database: None,
+                    note: None,
+                    timing: "",
+                    keep_database: true,
+                },
+            );
+            bar.items(ui, trail, |ui| self.settings_button(ui, true));
         });
     }
 
@@ -2850,5 +3082,512 @@ mod tests {
         assert!(harness.frame(vec![]).has("New query"));
         harness.app.browse.table = "listings".into();
         assert!(!harness.frame(vec![]).has("New query"));
+    }
+
+    /// A stand-in for the strip of open connections, which the bar starts beside.
+    const STRIP: f32 = 68.0;
+
+    /// A workspace as the window's host draws it where the app draws the
+    /// window's title bar.
+    fn title_bar(app: Rustable, ctx: egui::Context, width: f32) -> Harness {
+        let mut harness = Harness::new(app, ctx, |app, ctx| {
+            crate::title_bar::set(ctx, true, true);
+            egui::SidePanel::left("test-strip")
+                .exact_width(STRIP)
+                .resizable(false)
+                .frame(egui::Frame::NONE)
+                .show(ctx, |_| {});
+            app.begin_workspace_frame(ctx);
+            app.render_workspace_frame(ctx);
+        });
+        harness.size = egui::vec2(width, 640.0);
+        harness.frame(vec![]);
+        harness
+    }
+
+    fn acme(ctx: &egui::Context, name: &str) -> Rustable {
+        let mut app = workspace_app(ctx);
+        app.child_window = true;
+        app.engine = "MySQL".into();
+        app.active_profile = Some(identity(name));
+        app.connected_database = Some("acme".into());
+        app.last_operation_ms = Some(1.2);
+        app
+    }
+
+    fn bar(harness: &Harness) -> egui::Rect {
+        crate::title_bar::bar_rect(&harness.ctx).expect("the title bar is drawn")
+    }
+
+    /// The icons drawn in the bar, left to right.
+    fn bar_icons(painted: &Painted, bar: egui::Rect) -> Vec<egui::Rect> {
+        let mut icons: Vec<_> = painted
+            .images
+            .iter()
+            .copied()
+            .filter(|icon| bar.contains(icon.center()))
+            .collect();
+        icons.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        icons
+    }
+
+    /// The connection bar as the title bar draws it: a pill in the connection's colour.
+    fn pill(painted: &Painted) -> egui::Rect {
+        painted
+            .rects
+            .iter()
+            .find(|(rect, fill)| {
+                (rect.height() - crate::title_bar::PILL_HEIGHT).abs() < 0.1
+                    && *fill == Color32::from_rgb(40, 110, 80)
+            })
+            .unwrap_or_else(|| panic!("no pill: {:?}", painted.rects))
+            .0
+    }
+
+    /// The window buttons end the bar, each drawn where it answers.
+    fn assert_window_buttons(painted: &Painted, bar: egui::Rect, context: &str) {
+        let icons = bar_icons(painted, bar);
+        assert!(icons.len() >= 3, "{context}: {icons:?}");
+        let areas = crate::title_bar::window_buttons_at(bar);
+        for (icon, area) in icons[icons.len() - 3..].iter().zip(areas) {
+            assert!(
+                icon.center().distance(area.center()) < 0.6,
+                "{context}: {icon:?} {area:?}"
+            );
+        }
+        assert!(
+            (bar.right() - areas[2].right() - 5.0).abs() < 0.1,
+            "{context}"
+        );
+    }
+
+    #[test]
+    fn the_title_bar_holds_the_toolbar_around_a_centred_pill_at_every_width() {
+        for width in [960.0, 1280.0, 1920.0, 2560.0] {
+            let ctx = egui::Context::default();
+            let mut harness = title_bar(acme(&ctx, "Acme local MySQL"), ctx, width);
+            let painted = harness.frame(vec![]);
+            let bar = bar(&harness);
+            // One bar, as high as a title bar, from the strip to the window's edge.
+            assert_eq!(
+                bar,
+                egui::Rect::from_min_max(
+                    egui::pos2(STRIP, 0.0),
+                    egui::pos2(width, crate::title_bar::HEIGHT)
+                ),
+                "width {width}"
+            );
+            assert!(
+                painted.toolbar_groups().is_empty(),
+                "no toolbar row under it"
+            );
+            // The pill: about 38% of the bar and at most 600, at the bar's centre,
+            // and everything it says is said in full.
+            let pill = pill(&painted);
+            let target = (bar.width() * 0.38).min(600.0);
+            assert!(
+                (pill.width() - target).abs() < 0.6,
+                "width {width}: {pill:?}"
+            );
+            assert!(
+                (pill.center().x - bar.center().x).abs() < 1.0,
+                "width {width}: {pill:?} in {bar:?}"
+            );
+            assert!(
+                (pill.center().y - bar.center().y).abs() < 0.6,
+                "width {width}"
+            );
+            for text in ["LOCAL", "Acme local MySQL", "acme", "1.2 ms"] {
+                assert!(
+                    painted.has(text),
+                    "width {width}: {text} in {:?}",
+                    painted.texts
+                );
+                assert!(pill.contains(painted.center(text)), "width {width}: {text}");
+            }
+            // Safe mode and Refresh before the pill; the database button's two
+            // icons in it; the pane toggles and Settings after it; then the
+            // window buttons.
+            let icons = bar_icons(&painted, bar);
+            assert_eq!(icons.len(), 10, "width {width}: {icons:?}");
+            let item = crate::title_bar::ITEM;
+            for (index, icon) in icons[..2].iter().enumerate() {
+                let center = pill.left() - 8.0 - item.x * (1.5 - index as f32);
+                assert!(
+                    (icon.center().x - center).abs() < 0.6,
+                    "width {width}: {icon:?}"
+                );
+            }
+            assert!(icons[2..4].iter().all(|icon| pill.contains_rect(*icon)));
+            let buttons = crate::title_bar::window_buttons_at(bar);
+            for (index, icon) in icons[4..7].iter().enumerate() {
+                let center = buttons[0].left() - 16.0 - item.x * (2.5 - index as f32);
+                assert!(
+                    (icon.center().x - center).abs() < 0.6,
+                    "width {width}: {icon:?}"
+                );
+                assert!(icon.left() > pill.right(), "width {width}");
+            }
+            assert_window_buttons(&painted, bar, &format!("width {width}"));
+        }
+    }
+
+    #[test]
+    fn the_title_bar_gives_up_the_timing_first_and_then_cuts_the_name() {
+        let name =
+            "Borealis analytics warehouse read replica for reporting and audits, local MySQL";
+        let ctx = egui::Context::default();
+        let mut harness = title_bar(acme(&ctx, name), ctx, 1600.0);
+        // Centred with everything; slid left with everything; without the
+        // timing; and with the name cut. Each is met, in that order, as the
+        // window narrows, and none comes back.
+        let mut stages = Vec::new();
+        // A cut name is drawn narrower, an ellipsis in place of its end.
+        let name_width = |painted: &Painted| {
+            let (_, rect) = painted.texts.iter().find(|(text, _)| text == name).unwrap();
+            rect.width()
+        };
+        let uncut = name_width(&harness.frame(vec![]));
+        let mut width = 1600.0;
+        while width >= 800.0 {
+            harness.size.x = width;
+            harness.frame(vec![]);
+            let painted = harness.frame(vec![]);
+            let bar = bar(&harness);
+            let pill = pill(&painted);
+            let whole = (name_width(&painted) - uncut).abs() < 0.5;
+            let timing = painted.has("1.2 ms");
+            let centred = (pill.center().x - bar.center().x).abs() < 1.0;
+            let stage = match (centred, timing, whole) {
+                (true, true, true) => 0,
+                (false, true, true) => 1,
+                (false, false, true) => 2,
+                (false, false, false) => 3,
+                other => panic!("width {width}: {other:?}"),
+            };
+            if stages.last() != Some(&stage) {
+                stages.push(stage);
+            }
+            // Whatever gives way, the database button and every icon stay whole,
+            // and the pill stays between the icons on its two sides.
+            assert!(painted.has("acme") && painted.has("LOCAL"), "width {width}");
+            let icons = bar_icons(&painted, bar);
+            assert_eq!(icons.len(), 10, "width {width}: {icons:?}");
+            assert!(
+                icons[1].right() < pill.left() && pill.right() < icons[4].left(),
+                "width {width}"
+            );
+            assert!(icons[0].left() >= bar.left(), "width {width}");
+            assert_window_buttons(&painted, bar, &format!("width {width}"));
+            width -= 20.0;
+        }
+        assert_eq!(stages, [0, 1, 2, 3]);
+        // At the smallest window the app allows, the name is what is cut.
+        harness.size.x = 960.0;
+        harness.frame(vec![]);
+        let painted = harness.frame(vec![]);
+        assert!(!painted.has("1.2 ms"));
+        assert!(
+            name_width(&painted) < uncut - 1.0,
+            "{} of {uncut}",
+            name_width(&painted)
+        );
+    }
+
+    #[test]
+    fn the_title_bar_s_items_do_what_the_toolbar_s_did() {
+        let ctx = egui::Context::default();
+        let mut harness = title_bar(acme(&ctx, "Acme local MySQL"), ctx, 1280.0);
+        let painted = harness.frame(vec![]);
+        let bar = bar(&harness);
+        let icons = bar_icons(&painted, bar);
+        // The pane toggles.
+        let (activity, inspector) = (harness.app.prefs.activity_visible, harness.app.inspector);
+        harness.click(icons[4].center(), egui::PointerButton::Primary);
+        assert_eq!(harness.app.prefs.activity_visible, !activity);
+        assert!(harness.app.shared_preferences_dirty);
+        harness.click(icons[5].center(), egui::PointerButton::Primary);
+        assert_eq!(harness.app.inspector, !inspector);
+        // The database button in the pill.
+        harness.click(painted.center("acme"), egui::PointerButton::Primary);
+        assert!(harness.app.navigator.open);
+        harness.app.navigator.open = false;
+        harness.frame(vec![]);
+        // Settings, with the way back to the system's title bar under it.
+        let open = harness.click(icons[6].center(), egui::PointerButton::Primary);
+        for item in ["Find anything", "Settings…", "Use the system title bar"] {
+            assert!(open.has(item), "{item}: {:?}", open.texts);
+        }
+        harness.app.shared_preferences_dirty = false;
+        harness.click(
+            open.center("Use the system title bar"),
+            egui::PointerButton::Primary,
+        );
+        assert!(harness.app.prefs.system_title_bar && harness.app.shared_preferences_dirty);
+        // The pill keeps its menu.
+        harness.frame(vec![]);
+        let name = painted.center("Acme local MySQL");
+        let menu = harness.click(name, egui::PointerButton::Secondary);
+        assert!(menu.has("Edit connection appearance…"), "{:?}", menu.texts);
+    }
+
+    #[test]
+    fn a_connection_that_failed_or_is_still_opening_has_the_bar_and_its_window_buttons() {
+        // "Can't reach": the bar says so, Settings still opens, the rest is off.
+        let ctx = egui::Context::default();
+        let mut harness = title_bar(refused(&ctx), ctx, 1280.0);
+        let painted = harness.frame(vec![]);
+        assert!(painted.has("Can't reach Amber local MySQL"));
+        let bar = bar(&harness);
+        assert!(painted.has("Not connected") && painted.has("Amber local MySQL"));
+        let icons = bar_icons(&painted, bar);
+        assert_eq!(icons.len(), 8, "{icons:?}");
+        assert_window_buttons(&painted, bar, "failed");
+        let inspector = harness.app.inspector;
+        harness.click(icons[3].center(), egui::PointerButton::Primary);
+        assert_eq!(harness.app.inspector, inspector);
+        let open = harness.click(icons[4].center(), egui::PointerButton::Primary);
+        assert!(open.has("Settings…"), "{:?}", open.texts);
+
+        // Still opening: the pill carries the connection's name while it waits.
+        let ctx = egui::Context::default();
+        let mut app = workspace_app(&ctx);
+        app.child_window = true;
+        app.pending = Some(Pending::ConnectProfile {
+            recent: None,
+            identity: identity("Atlas local MySQL"),
+        });
+        let mut harness = title_bar(app, ctx, 1280.0);
+        let painted = harness.frame(vec![]);
+        assert!(painted.has("Atlas local MySQL"), "{:?}", painted.texts);
+        assert_window_buttons(&painted, bar, "opening");
+    }
+
+    #[test]
+    fn a_specialized_browser_keeps_its_toolbar_under_a_bar_that_names_its_connection() {
+        for scene in ["cassandra", "influx", "dynamo", "document"] {
+            let ctx = egui::Context::default();
+            let mut app = Rustable::specialized_preview(
+                &ctx,
+                scene,
+                crate::document_connection::Engine::MongoDb,
+            );
+            app.active_profile = Some(identity("Cobalt local store"));
+            let mut harness = title_bar(app, ctx, 1280.0);
+            let painted = harness.frame(vec![]);
+            let bar = bar(&harness);
+            let pill = pill(&painted);
+            assert!(
+                (pill.center().x - bar.center().x).abs() < 1.0,
+                "{scene}: {pill:?}"
+            );
+            let name = painted
+                .texts
+                .iter()
+                .find(|(text, rect)| text == "Cobalt local store" && pill.contains(rect.center()));
+            assert!(name.is_some(), "{scene}: {:?}", painted.texts);
+            // Settings, then the window buttons: nothing else is in the bar.
+            let icons = bar_icons(&painted, bar);
+            assert_eq!(icons.len(), 4, "{scene}: {icons:?}");
+            assert_window_buttons(&painted, bar, scene);
+            // Its own toolbar starts under the bar, as it started under the
+            // system's title bar.
+            assert!(
+                painted
+                    .texts
+                    .iter()
+                    .any(|(_, rect)| rect.top() >= bar.bottom()),
+                "{scene}"
+            );
+            let open = harness.click(icons[0].center(), egui::PointerButton::Primary);
+            assert!(open.has("Settings…") && open.has("Use the system title bar"));
+            assert!(!open.has("Find anything"), "{scene}: {:?}", open.texts);
+        }
+    }
+
+    #[test]
+    fn a_window_too_narrow_for_the_pill_names_the_connection_over_the_toolbar_row() {
+        let ctx = egui::Context::default();
+        let mut harness = title_bar(acme(&ctx, "Acme local MySQL"), ctx, 640.0);
+        let painted = harness.frame(vec![]);
+        let bar = bar(&harness);
+        let name = painted
+            .texts
+            .iter()
+            .find(|(text, _)| text == "Acme local MySQL")
+            .expect("the bar names the connection")
+            .1;
+        assert!(bar.contains_rect(name), "{name:?}");
+        assert_window_buttons(&painted, bar, "narrow");
+        // The narrow toolbar row is under it, whole.
+        for text in ["Items", "SQL", "Inspector", "More"] {
+            assert!(painted.center(text).y > bar.bottom(), "{text}");
+        }
+        let open = harness.click(painted.center("More"), egui::PointerButton::Primary);
+        assert!(open.has("Use the system title bar"), "{:?}", open.texts);
+    }
+
+    #[test]
+    fn without_a_title_bar_of_the_app_s_the_toolbar_is_the_row_it_was() {
+        // The same workspace, asked both ways by the one function that decides.
+        let frame = |own: Option<bool>| {
+            let ctx = egui::Context::default();
+            let app = acme(&ctx, "Acme local MySQL");
+            let mut harness = match own {
+                Some(true) => title_bar(app, ctx, 1280.0),
+                Some(false) => {
+                    let mut harness = Harness::new(app, ctx, |app, ctx| {
+                        crate::title_bar::set(ctx, false, true);
+                        app.begin_workspace_frame(ctx);
+                        app.render_workspace_frame(ctx);
+                    });
+                    harness.frame(vec![]);
+                    harness
+                }
+                // A workspace no host has spoken for.
+                None => {
+                    let mut harness = Harness::new(app, ctx, |app, ctx| {
+                        app.begin_workspace_frame(ctx);
+                        app.render_workspace_frame(ctx);
+                    });
+                    harness.frame(vec![]);
+                    harness
+                }
+            };
+            let painted = harness.frame(vec![]);
+            (painted, crate::title_bar::bar_rect(&harness.ctx))
+        };
+        let (unhosted, no_bar) = frame(None);
+        assert_eq!(no_bar, None);
+        let (system, no_bar) = frame(Some(false));
+        assert_eq!(no_bar, None);
+        // The toolbar row: the connection bar and three groups, 44 points high,
+        // and no window button anywhere.
+        for painted in [&unhosted, &system] {
+            assert_eq!(painted.toolbar_groups().len(), 4);
+            toolbar_is_packed(painted, SIZE.x);
+            let (bar, fill) = painted.connection_bar();
+            assert_eq!(fill, Color32::from_rgb(40, 110, 80));
+            assert!((bar.height() - crate::icons::TOOLBAR_GROUP_HEIGHT).abs() < 0.1);
+            assert!(bar.left() < 20.0 && bar.width() > 900.0, "{bar:?}");
+            let icons = painted
+                .images
+                .iter()
+                .filter(|icon| icon.center().y < 44.0)
+                .count();
+            assert_eq!(icons, 7, "{:?}", painted.images);
+        }
+        // Drawn alike down to the last shape.
+        assert_eq!(unhosted.texts, system.texts);
+        assert_eq!(unhosted.rects, system.rects);
+        assert_eq!(unhosted.images, system.images);
+        // And the app's own bar is another layout altogether.
+        let (own, bar) = frame(Some(true));
+        assert!(bar.is_some() && own.toolbar_groups().is_empty());
+    }
+
+    #[test]
+    fn the_choice_of_title_bar_is_saved_and_settings_from_before_it_still_load() {
+        #[derive(Default)]
+        struct Storage(std::collections::HashMap<String, String>);
+        impl eframe::Storage for Storage {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.into(), value);
+            }
+            fn flush(&mut self) {}
+        }
+        let ctx = egui::Context::default();
+        let mut app = workspace_app(&ctx);
+        // The app's own bar is what a new installation gets.
+        assert!(!app.system_title_bar());
+        let mut storage = Storage::default();
+        eframe::App::save(&mut app, &mut storage);
+        let saved: Preferences = eframe::get_value(&storage, "workspace").unwrap();
+        assert!(!saved.system_title_bar);
+
+        app.prefs.system_title_bar = true;
+        eframe::App::save(&mut app, &mut storage);
+        let saved: Preferences = eframe::get_value(&storage, "workspace").unwrap();
+        assert!(saved.system_title_bar);
+        let mut root = Rustable::with_optional_connection(&ctx, saved, None, None);
+        assert!(root.system_title_bar());
+        // Every connection the window opens follows the root, and a choice
+        // made in one of them reaches the root and the others.
+        let request = || crate::session_windows::WindowRequest {
+            recover_sql: false,
+            identity: None,
+            title: "Demo".into(),
+            connection: crate::session_windows::WindowConnection::Demo,
+        };
+        let mut first = root.new_window(&ctx, request());
+        let mut second = root.new_window(&ctx, request());
+        assert!(first.prefs.system_title_bar && second.prefs.system_title_bar);
+        first.prefs.system_title_bar = false;
+        first.shared_preferences_dirty = true;
+        assert!(root.merge_window_preferences(&mut first));
+        assert!(!root.system_title_bar());
+        root.sync_window_preferences(&mut second);
+        assert!(!second.prefs.system_title_bar);
+
+        // Settings written before the preference existed: they load, and with
+        // the app's own bar.
+        let written = storage.0["workspace"].clone();
+        let before = written.replace("system_title_bar:true,", "");
+        let before = before.replace(",system_title_bar:true", "");
+        assert!(written.contains("system_title_bar") && !before.contains("system_title_bar"));
+        storage.0.insert("workspace".into(), before);
+        let loaded: Preferences = eframe::get_value(&storage, "workspace").unwrap();
+        assert!(!loaded.system_title_bar);
+    }
+
+    /// The toolbar drawn as the window's title bar. Not part of the scripted
+    /// suite, whose base revision has no title bar to compare with.
+    #[test]
+    #[ignore = "manual title bar CPU benchmark"]
+    fn title_bar_toolbar_frame_benchmark() {
+        for width in [960.0, 1280.0, 2560.0] {
+            for busy in [false, true] {
+                let ctx = egui::Context::default();
+                let mut app = acme(&ctx, "Acme local MySQL");
+                app.view = View::Query;
+                if busy {
+                    app.pending = Some(Pending::Query(0));
+                }
+                let mut samples = Vec::new();
+                for frame in 0..180 {
+                    // Frame 100 follows a 30 second pause: the first frame after idle.
+                    let time = frame as f64 / 60.0 + if frame >= 100 { 30.0 } else { 0.0 };
+                    app.started = Instant::now() - std::time::Duration::from_secs_f64(time);
+                    let pos =
+                        egui::pos2(100.0 + (frame % 60) as f32 * (width - 200.0) / 60.0, 20.0);
+                    let start = Instant::now();
+                    let output = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(width, 760.0),
+                            )),
+                            time: Some(time),
+                            events: vec![egui::Event::PointerMoved(pos)],
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            crate::title_bar::set(ctx, true, true);
+                            app.toolbar(ctx);
+                            crate::title_bar::window_frame(ctx);
+                        },
+                    );
+                    let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+                    if frame >= 20 {
+                        samples.push(start.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                samples.sort_by(f64::total_cmp);
+                crate::ui_benchmark::report(&format!("titlebar/toolbar/{width}/{busy}"), &samples);
+            }
+        }
     }
 }
