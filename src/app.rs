@@ -320,6 +320,9 @@ struct QueryTab {
     open: bool,
     /// Pinned in the workspace tab strip. Not related to `pins`, the kept results.
     tab_pinned: bool,
+    /// Where the tab stands in the strip among tables and SQL editors alike: see
+    /// `workspace_tabs::next_strip_place`.
+    strip_place: u64,
     id: u64,
     sql: String,
     source_name: Option<String>,
@@ -398,6 +401,7 @@ impl QueryTab {
             completion: Default::default(),
             open: true,
             tab_pinned: false,
+            strip_place: workspace_tabs::next_strip_place(),
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             sql,
             source_name: None,
@@ -2768,9 +2772,16 @@ impl Rustable {
             .or_else(|| self.table_tabs.iter().rev().find(replaceable))
             .map(|tab| tab.id);
         if let Some(id) = replace {
+            // The table opened stands where the preview stood in the strip.
+            self.tab_strip_order.preview_place = self
+                .table_tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .map(|tab| tab.strip_place);
             self.table_tabs.retain(|tab| tab.id != id);
         }
         self.prepare_new_table(name);
+        self.tab_strip_order.preview_place = None;
     }
 
     fn prepare_new_table(&mut self, name: String) {
@@ -5658,6 +5669,7 @@ impl Rustable {
                 self.tabs = std::mem::take(&mut self.window_recovery);
                 for tab in &mut self.tabs {
                     tab.open = true;
+                    tab.strip_place = workspace_tabs::next_strip_place();
                 }
                 self.tab = 0;
             } else if self.tabs[self.tab].sql.is_empty()
@@ -5730,7 +5742,7 @@ impl Rustable {
 
     fn navigate_workspace_tab(&mut self, next: bool) {
         self.remember_table_tab();
-        // Pinned tabs first, then table workspaces before SQL editors, matching the visible strip.
+        // Pinned tabs first, then the rest in the order they were opened, matching the visible strip.
         let visible = self.strip_tabs();
         if visible.len() < 2 {
             return;
@@ -5766,6 +5778,10 @@ impl Rustable {
             self.selected = None;
         }
         self.tab = index;
+        if !self.tabs[index].open {
+            // Reopened, it is a new tab in the strip: at the right end.
+            self.tabs[index].strip_place = workspace_tabs::next_strip_place();
+        }
         self.tabs[index].open = true;
         self.tabs[index].focus_editor = true;
         self.view = View::Query;
@@ -5773,7 +5789,7 @@ impl Rustable {
 
     fn close_active_tab_or_window(&mut self, ctx: &egui::Context) {
         if self.view == View::Query && self.tabs.get(self.tab).is_some_and(|tab| tab.open) {
-            self.close_tab(self.tab);
+            self.close_strip_tab(workspace_tabs::StripTab::Query(self.tabs[self.tab].id));
         } else if !self.browse.table.is_empty() {
             self.close_table_tab();
         } else if self.tabs.iter().any(|tab| tab.open) {
@@ -5789,7 +5805,7 @@ impl Rustable {
     fn close_table_tab(&mut self) {
         self.remember_table_tab();
         if let Some(id) = self.active_table_tab {
-            self.close_table_tab_id(id);
+            self.close_strip_tab(workspace_tabs::StripTab::Table(id));
         }
     }
 

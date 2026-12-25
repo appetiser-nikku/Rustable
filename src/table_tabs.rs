@@ -8,6 +8,9 @@ pub(super) struct TableTab {
     pub kept: bool,
     /// Pinned in the workspace tab strip; a pinned tab is also kept.
     pub tab_pinned: bool,
+    /// Where the tab stands in the strip among tables and SQL editors alike: see
+    /// `workspace_tabs::next_strip_place`. The tabs here are kept in that order.
+    pub strip_place: u64,
     filters: Vec<db::filters::Filter>,
     originals: Vec<Option<db::filters::Filter>>,
     filters_visible: bool,
@@ -135,8 +138,13 @@ impl Rustable {
         // Changes still parked with the tab on screen come back once nothing else is
         // staged, however the tab came to be shown.
         let waiting = !edits.is_empty();
+        let strip_place = match existing {
+            Some(i) => self.table_tabs[i].strip_place,
+            None => self.new_table_strip_place(),
+        };
         let tab = TableTab {
             id,
+            strip_place,
             browse: self.browse.clone(),
             title: self.current_table_name().to_owned(),
             kept,
@@ -164,7 +172,11 @@ impl Rustable {
         if let Some(i) = existing {
             self.table_tabs[i] = tab;
         } else {
-            self.table_tabs.push(tab);
+            // In the strip's order: a table opened in a preview's place is not the last.
+            let at = self
+                .table_tabs
+                .partition_point(|other| other.strip_place < strip_place);
+            self.table_tabs.insert(at, tab);
         }
         if waiting {
             self.resume_tab_edits();

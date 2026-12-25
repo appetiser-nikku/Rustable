@@ -65,6 +65,9 @@ pub(super) struct StripOrder {
     measured_with: Option<(f32, egui::FontFamily)>,
     /// Scratch for the title being drawn.
     title: String,
+    /// The place of the preview that the table being opened replaces: its tab takes
+    /// that place and not the strip's right end.
+    pub(super) preview_place: Option<u64>,
     tab_objects: TabObjects,
     /// Where the tab showing is in `slots`: looked up again only once it is not there.
     showing_at: Option<usize>,
@@ -313,6 +316,15 @@ pub(super) fn next_strip_key() -> u64 {
     NEXT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A tab's place in the strip. Tables and SQL editors share one order: pinned tabs
+/// first, and in each group the tab with the lower place stands further left. A tab
+/// opened gets the next place, so it stands at the right end. The count is one for the
+/// whole run: no place is given twice.
+pub(super) fn next_strip_place() -> u64 {
+    static NEXT_PLACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_PLACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A tab keeps one widget id wherever it is drawn. Only the tabs in view are drawn, so
 /// an id taken from the drawing order would pass from tab to tab as the strip scrolls.
 fn workspace_tab_id(ctx: &egui::Context, key: u64, tab: StripTab) -> egui::Id {
@@ -320,37 +332,60 @@ fn workspace_tab_id(ctx: &egui::Context, key: u64, tab: StripTab) -> egui::Id {
 }
 
 impl Rustable {
-    /// Strip order: pinned tabs first; in each group table workspaces precede SQL editors.
-    /// Returns how many are pinned.
+    /// Strip order: pinned tabs first; in each group tables and SQL editors by their
+    /// place in the strip. The tables are kept in that order and so are the editors, so
+    /// this is one pass that takes the next of either list. Returns how many are pinned.
     fn fill_strip_slots(&self, slots: &mut Vec<StripSlot>) -> usize {
         slots.clear();
         let mut pinned_count = 0;
         for pinned in [true, false] {
-            slots.extend(
-                self.table_tabs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, table)| table.tab_pinned == pinned)
-                    .map(|(index, table)| StripSlot {
+            let mut tables = self
+                .table_tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, table)| table.tab_pinned == pinned)
+                .peekable();
+            let mut editors = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, tab)| tab.open && tab.tab_pinned == pinned)
+                .peekable();
+            loop {
+                let table_next = match (tables.peek(), editors.peek()) {
+                    (Some((_, table)), Some((_, editor))) => table.strip_place < editor.strip_place,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => break,
+                };
+                slots.push(if table_next {
+                    let (index, table) = tables.next().unwrap();
+                    StripSlot {
                         tab: StripTab::Table(table.id),
                         index,
-                    }),
-            );
-            slots.extend(
-                self.tabs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, tab)| tab.open && tab.tab_pinned == pinned)
-                    .map(|(index, tab)| StripSlot {
-                        tab: StripTab::Query(tab.id),
+                    }
+                } else {
+                    let (index, editor) = editors.next().unwrap();
+                    StripSlot {
+                        tab: StripTab::Query(editor.id),
                         index,
-                    }),
-            );
+                    }
+                });
+            }
             if pinned {
                 pinned_count = slots.len();
             }
         }
         pinned_count
+    }
+
+    /// The place of the table tab being made: the place of the preview it replaces,
+    /// and the strip's right end for any other.
+    pub(super) fn new_table_strip_place(&mut self) -> u64 {
+        self.tab_strip_order
+            .preview_place
+            .take()
+            .unwrap_or_else(next_strip_place)
     }
 
     /// The tab's title, written over `title`.
@@ -514,7 +549,63 @@ impl Rustable {
         }
     }
 
-    fn close_strip_tab(&mut self, tab: StripTab) {
+    fn strip_tab_open(&self, tab: StripTab) -> bool {
+        match tab {
+            StripTab::Table(id) => self.table_tabs.iter().any(|table| table.id == id),
+            StripTab::Query(id) => self.tabs.iter().any(|tab| tab.id == id && tab.open),
+        }
+    }
+
+    /// Close one tab. When it is the tab on screen, its neighbour in the strip takes
+    /// the screen: the tab after it, or the tab before it when it is the last.
+    pub(super) fn close_strip_tab(&mut self, tab: StripTab) {
+        let neighbour = (self.showing_strip_tab() == Some(tab))
+            .then(|| {
+                let strip = self.strip_tabs();
+                let at = strip.iter().position(|other| *other == tab)?;
+                strip
+                    .get(at + 1)
+                    .or_else(|| strip.get(at.checked_sub(1)?))
+                    .copied()
+            })
+            .flatten();
+        match tab {
+            StripTab::Table(id) => {
+                let next = match neighbour {
+                    Some(StripTab::Table(next)) => Some(next),
+                    _ => None,
+                };
+                self.close_table_tab_preferring(id, next);
+            }
+            StripTab::Query(id) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+                    self.close_tab(index);
+                }
+            }
+        }
+        let Some(neighbour) = neighbour else {
+            return;
+        };
+        // It stays open when it asks about its changes first or a request is running.
+        // Closing has put a tab on screen by its own rules: the neighbour takes over
+        // from that one the way a click on its tab would.
+        if self.strip_tab_open(tab) || self.showing_strip_tab() == Some(neighbour) {
+            return;
+        }
+        // Changes staged in a SQL editor do not follow to a table tab, and closing a
+        // tab does not ask about them: the editor that took the screen keeps it.
+        if matches!(neighbour, StripTab::Table(_))
+            && self.view == View::Query
+            && self.navigation_needs_discard(None)
+        {
+            return;
+        }
+        self.activate_strip_tab(neighbour);
+    }
+
+    /// One of several tabs closed together: what takes the screen is decided once,
+    /// after the last of them.
+    fn close_strip_tab_among_others(&mut self, tab: StripTab) {
         match tab {
             StripTab::Table(id) => self.close_table_tab_id(id),
             StripTab::Query(id) => {
@@ -538,7 +629,7 @@ impl Rustable {
         // Closing the loaded table can request the rows of the table that takes its place,
         // and a request in flight blocks every later close. So it goes last.
         for tab in close.iter().copied().filter(|tab| Some(*tab) != loaded) {
-            self.close_strip_tab(tab);
+            self.close_strip_tab_among_others(tab);
         }
         if let Some(StripTab::Table(id)) = loaded.filter(|tab| close.contains(tab)) {
             let successor = match keep {
@@ -2742,6 +2833,323 @@ mod tests {
         assert_eq!(strip.app.strip_tabs(), [gamma]);
         assert_eq!(strip.app.showing_strip_tab(), Some(gamma));
         assert_eq!(strip.app.browse.table, "gamma");
+    }
+
+    impl Strip {
+        /// A loaded table tab that the next table opened replaces.
+        fn preview(&mut self, name: &str) -> StripTab {
+            self.app.prepare_table(name.into());
+            self.app.table_loaded = true;
+            self.app.remember_table_tab();
+            StripTab::Table(self.app.active_table_tab.unwrap())
+        }
+
+        /// The rows of the all-tabs list, top to bottom.
+        fn all_tabs_list(&mut self, names: &[&str]) -> Vec<String> {
+            let output = self.settled();
+            let count = self.app.strip_tabs().len().to_string();
+            let all_tabs = tab_rect(&output, &count).expect("the all-tabs control");
+            let output = self.click(all_tabs.center(), egui::PointerButton::Primary);
+            let mut rows: Vec<_> = names
+                .iter()
+                .map(|name| (text_point(&output, name, true).unwrap().y, *name))
+                .collect();
+            rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // Closed again, by a click outside it.
+            self.click(
+                egui::pos2(self.width - 60.0, 400.0),
+                egui::PointerButton::Primary,
+            );
+            rows.into_iter().map(|(_, name)| name.to_owned()).collect()
+        }
+    }
+
+    #[test]
+    fn tables_and_editors_share_one_order_and_a_new_tab_goes_to_the_right_end() {
+        let mut strip = strip();
+        let alpha = strip.table("alpha");
+        let first = strip.query();
+        let beta = strip.table("beta");
+        let second = strip.query();
+        let order = ["alpha", "SQL Query 1", "beta", "SQL Query 2"];
+        assert_eq!(strip.titles(), order);
+        assert_eq!(strip.app.strip_tabs(), [alpha, first, beta, second]);
+        // Showing a tab moves none of them, and neither do the frames in between.
+        for tab in [alpha, second, beta, first] {
+            strip.app.activate_strip_tab(tab);
+            strip.settled();
+            assert_eq!(strip.app.showing_strip_tab(), Some(tab));
+            assert_eq!(strip.titles(), order);
+        }
+        // The next-tab and previous-tab shortcuts walk the strip as it is drawn.
+        for tab in [beta, second, alpha, first] {
+            strip.app.navigate_workspace_tab(true);
+            assert_eq!(strip.app.showing_strip_tab(), Some(tab));
+        }
+        for tab in [alpha, second, beta] {
+            strip.app.navigate_workspace_tab(false);
+            assert_eq!(strip.app.showing_strip_tab(), Some(tab));
+        }
+        // The all-tabs list has them in the strip's order too.
+        strip.width = 420.0;
+        assert_eq!(strip.all_tabs_list(&order), order);
+        strip.width = 1000.0;
+
+        // An editor closed and opened again is a new tab: at the right end, as a
+        // table opened is.
+        strip.app.apply_strip_action(first, StripAction::Close);
+        assert_eq!(strip.titles(), ["alpha", "beta", "SQL Query 1"]);
+        strip.app.reopen_tab();
+        let reopened = strip.app.showing_strip_tab().unwrap();
+        assert_eq!(strip.app.strip_tabs(), [alpha, beta, second, reopened]);
+        let gamma = strip.table("gamma");
+        assert_eq!(
+            strip.app.strip_tabs(),
+            [alpha, beta, second, reopened, gamma]
+        );
+        assert_eq!(
+            strip.titles(),
+            ["alpha", "beta", "SQL Query 1", "SQL Query 2", "gamma"]
+        );
+        // An editor opened from an empty strip's last closed one as well.
+        for tab in strip.app.strip_tabs() {
+            strip.app.apply_strip_action(tab, StripAction::Close);
+        }
+        assert!(strip.app.strip_tabs().is_empty());
+        let delta = strip.table("delta");
+        strip.app.show_query();
+        let shown = strip.app.showing_strip_tab().unwrap();
+        assert_eq!(strip.app.strip_tabs(), [delta, shown]);
+    }
+
+    #[test]
+    fn a_table_opened_in_the_previews_place_stands_where_the_preview_stood() {
+        let mut strip = strip();
+        strip.table("alpha");
+        strip.preview("orders");
+        strip.query();
+        strip.query();
+        let order =
+            |preview: &str| ["alpha", preview, "SQL Query 1", "SQL Query 2"].map(str::to_owned);
+        assert_eq!(strip.titles(), order("orders"));
+        let output = strip.settled();
+        assert!(italic(&output, "orders") && !italic(&output, "alpha"));
+        // Another table takes the preview's tab, from an editor: in its place, and
+        // a preview too.
+        let customers = strip.preview("customers");
+        assert_eq!(strip.titles(), order("customers"));
+        assert_eq!(strip.app.showing_strip_tab(), Some(customers));
+        assert!(italic(&strip.settled(), "customers"));
+        // And again, from the preview itself and from another table's tab.
+        strip.preview("payments");
+        assert_eq!(strip.titles(), order("payments"));
+        strip.app.prepare_table("alpha".into());
+        assert_eq!(strip.titles(), order("payments"));
+        strip.preview("refunds");
+        assert_eq!(strip.titles(), order("refunds"));
+        // Kept, it stays where it is and is no longer replaced: the next preview is
+        // a new tab at the right end.
+        strip.app.keep_table_tab("refunds");
+        strip.preview("invoices");
+        let mut kept: Vec<_> = order("refunds").into();
+        kept.push("invoices".into());
+        assert_eq!(strip.titles(), kept);
+        let output = strip.settled();
+        assert!(italic(&output, "invoices") && !italic(&output, "refunds"));
+        // A table that already has a tab is shown in that tab, where it is.
+        strip.app.prepare_table("alpha".into());
+        assert_eq!(strip.titles(), kept);
+    }
+
+    #[test]
+    fn pinned_tabs_stay_at_the_left_in_the_order_they_have_among_the_rest() {
+        let mut strip = strip();
+        let alpha = strip.table("alpha");
+        let first = strip.query();
+        let beta = strip.table("beta");
+        let second = strip.query();
+        strip.app.set_strip_tab_pinned(second, true);
+        strip.app.set_strip_tab_pinned(beta, true);
+        assert_eq!(strip.app.strip_tabs(), [beta, second, alpha, first]);
+        assert_eq!(
+            strip.titles(),
+            ["beta", "SQL Query 2", "alpha", "SQL Query 1"]
+        );
+        // A tab opened now goes to the right end, after the unpinned ones.
+        let gamma = strip.table("gamma");
+        assert_eq!(strip.app.strip_tabs(), [beta, second, alpha, first, gamma]);
+        // Unpinned, a tab is back where it stood.
+        strip.app.set_strip_tab_pinned(beta, false);
+        assert_eq!(strip.app.strip_tabs(), [second, alpha, first, beta, gamma]);
+        strip.app.set_strip_tab_pinned(second, false);
+        assert_eq!(strip.app.strip_tabs(), [alpha, first, beta, second, gamma]);
+    }
+
+    #[test]
+    fn closing_several_tabs_follows_the_order_in_the_strip() {
+        let mut strip = strip();
+        let alpha = strip.table("alpha");
+        let first = strip.query();
+        let beta = strip.table("beta");
+        strip.query();
+        strip.table("gamma");
+        assert_eq!(
+            strip.titles(),
+            ["alpha", "SQL Query 1", "beta", "SQL Query 2", "gamma"]
+        );
+        // To the right of a tab are the tables and editors drawn after it.
+        strip.menu("beta", "Close tabs to the right");
+        assert_eq!(strip.titles(), ["alpha", "SQL Query 1", "beta"]);
+        assert_eq!(strip.app.showing_strip_tab(), Some(beta));
+        strip.menu("alpha", "Close tabs to the right");
+        assert_eq!(strip.titles(), ["alpha"]);
+        assert_eq!(strip.app.showing_strip_tab(), Some(alpha));
+        assert!(!strip.app.strip_tab_open(first));
+
+        let second = strip.query();
+        strip.table("delta");
+        let third = strip.query();
+        assert_eq!(
+            strip.titles(),
+            ["alpha", "SQL Query 1", "delta", "SQL Query 2"]
+        );
+        strip.menu("SQL Query 1", "Close others");
+        assert_eq!(strip.titles(), ["SQL Query 1"]);
+        assert_eq!(strip.app.showing_strip_tab(), Some(second));
+        assert!(!strip.app.strip_tab_open(third));
+    }
+
+    #[test]
+    fn the_neighbour_in_the_strip_takes_the_screen_when_the_tab_on_screen_closes() {
+        let mut strip = strip();
+        let alpha = strip.table("alpha");
+        let first = strip.query();
+        let beta = strip.table("beta");
+        let second = strip.query();
+        let gamma = strip.table("gamma");
+        assert_eq!(strip.app.strip_tabs(), [alpha, first, beta, second, gamma]);
+
+        // An editor closes from its close control: the table after it shows, not the
+        // editor further on.
+        strip.app.activate_strip_tab(first);
+        let output = strip.settled();
+        let tab = tab_rect(&output, "SQL Query 1").unwrap();
+        strip.click(
+            egui::pos2(tab.right() - 19.0, tab.center().y),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(strip.app.strip_tabs(), [alpha, beta, second, gamma]);
+        assert_eq!(strip.app.showing_strip_tab(), Some(beta));
+        assert_eq!(strip.app.browse.table, "beta");
+        assert!(strip.app.view != View::Query);
+
+        // A table closes with the shortcut: the editor after it shows, not the
+        // last table.
+        strip.app.close_table_tab();
+        assert_eq!(strip.app.strip_tabs(), [alpha, second, gamma]);
+        assert_eq!(strip.app.showing_strip_tab(), Some(second));
+        assert!(strip.app.view == View::Query);
+        assert!(strip.app.pending.is_none());
+
+        // A table closes from its menu: the tab after it, here an editor again.
+        strip.app.activate_strip_tab(alpha);
+        strip.menu("alpha", "Close");
+        assert_eq!(strip.app.strip_tabs(), [second, gamma]);
+        assert_eq!(strip.app.showing_strip_tab(), Some(second));
+
+        // The last tab of the strip closes: the one before it.
+        let delta = strip.table("delta");
+        strip.app.activate_strip_tab(delta);
+        strip.app.close_table_tab();
+        assert_eq!(strip.app.strip_tabs(), [second, gamma]);
+        assert_eq!(strip.app.showing_strip_tab(), Some(gamma));
+        strip.app.close_table_tab();
+        assert_eq!(strip.app.showing_strip_tab(), Some(second));
+        // The last editor, with the shortcut, and the strip is empty.
+        let ctx = strip.ctx.clone();
+        strip.app.close_active_tab_or_window(&ctx);
+        assert!(strip.app.strip_tabs().is_empty());
+        assert_eq!(strip.app.showing_strip_tab(), None);
+
+        // A tab that is not on screen closes and the tab on screen stays.
+        let alpha = strip.table("alpha");
+        let editor = strip.query();
+        let beta = strip.table("beta");
+        strip.app.activate_strip_tab(alpha);
+        strip.app.apply_strip_action(editor, StripAction::Close);
+        assert_eq!(strip.app.showing_strip_tab(), Some(alpha));
+        strip.app.apply_strip_action(beta, StripAction::Close);
+        assert_eq!(strip.app.showing_strip_tab(), Some(alpha));
+        assert_eq!(strip.app.strip_tabs(), [alpha]);
+    }
+
+    #[test]
+    fn closing_an_editor_asks_nothing_about_changes_staged_in_an_editor() {
+        let mut strip = strip();
+        let first = strip.query();
+        strip.table("alpha");
+        let second = strip.query();
+        strip.app.activate_strip_tab(first);
+        // A change staged from a result under the editor belongs to no table tab.
+        strip.stage_insert("alpha");
+        assert!(strip.app.view == View::Query);
+        strip.app.apply_strip_action(first, StripAction::Close);
+        // The table is the neighbour, and the changes may not follow to it: the
+        // other editor has the screen, with the changes as they were and no prompt.
+        assert!(!strip.app.strip_tab_open(first));
+        assert_eq!(strip.app.showing_strip_tab(), Some(second));
+        assert_eq!(strip.app.changes.len(), 1);
+        assert!(strip.app.navigation_confirmation.is_none());
+        assert_eq!(strip.app.close_table_confirmation, None);
+    }
+
+    #[test]
+    fn the_order_outlives_what_rebuilds_the_tab_lists() {
+        let mut strip = strip();
+        let alpha = strip.table("alpha");
+        let first = strip.query();
+        let beta = strip.table("beta");
+        let second = strip.query();
+        let gamma = strip.table("gamma");
+        let order = [alpha, first, beta, second, gamma];
+        assert_eq!(strip.app.strip_tabs(), order);
+        // Frames, which record the table on screen in its tab again each time.
+        for tab in order {
+            strip.app.activate_strip_tab(tab);
+            strip.settled();
+            assert_eq!(strip.app.strip_tabs(), order);
+        }
+        // Unsaved changes parked with a tab and taken back by it.
+        strip.app.activate_strip_tab(beta);
+        strip.stage_insert("beta");
+        strip.app.activate_strip_tab(alpha);
+        assert!(strip.app.changes.is_empty());
+        assert_eq!(strip.app.strip_tabs(), order);
+        strip.app.activate_strip_tab(beta);
+        assert_eq!(strip.app.changes.len(), 1);
+        assert_eq!(strip.app.strip_tabs(), order);
+        strip.app.discard_changes();
+        // A schema refresh in which a table is gone takes its tab and no place.
+        strip.app.activate_strip_tab(first);
+        strip
+            .app
+            .invalidate_schema_snapshots(&["beta".to_owned()].into_iter().collect());
+        assert_eq!(strip.app.strip_tabs(), [alpha, first, second, gamma]);
+        strip.app.activate_strip_tab(gamma);
+        strip.settled();
+        assert_eq!(strip.app.strip_tabs(), [alpha, first, second, gamma]);
+        assert_eq!(
+            strip.titles(),
+            ["alpha", "SQL Query 1", "SQL Query 2", "gamma"]
+        );
+        // Tables opened after a reconnect dropped the table tabs stand after the
+        // editors that stayed.
+        strip.app.activate_strip_tab(first);
+        strip.app.table_tabs.clear();
+        strip.app.active_table_tab = None;
+        strip.app.browse = Browse::default();
+        let delta = strip.table("delta");
+        assert_eq!(strip.app.strip_tabs(), [first, second, delta]);
     }
 
     /// How many of the tabs were made into widgets by the last frame.
