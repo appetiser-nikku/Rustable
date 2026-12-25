@@ -290,7 +290,7 @@ struct SessionWindow {
 }
 
 impl SessionWindow {
-    /// Known while connecting and after a failure too, so the tile sits in its
+    /// Known while connecting and after a failure too, so the tile shows its
     /// group from the start and can still be edited.
     fn profile_id(&self) -> Option<crate::connection_profiles::ProfileId> {
         self.app
@@ -475,10 +475,10 @@ impl SessionWindows {
         ctx.request_repaint();
     }
 
-    /// Open connections in the strip's order, which follows the manager list's.
-    fn tiles(&mut self) -> Vec<connection_strip::Tile> {
-        let order = self.root.connection_list_sections();
-        connection_strip::tiles(&self.windows, self.root.saved_connections(), &order)
+    /// Open connections in the strip's order: the order they were opened in, until
+    /// a tile is moved.
+    fn tiles(&self) -> Vec<connection_strip::Tile> {
+        connection_strip::tiles(&self.windows, self.root.saved_connections())
     }
 
     fn open_switcher(&mut self) {
@@ -527,28 +527,6 @@ impl SessionWindows {
                 window.app = Some(Box::new(self.root.new_window(ctx, request)));
             }
         }
-    }
-
-    /// Where a new connection goes so that its group's tiles follow the saved list.
-    fn insert_index(&self, profile: Option<crate::connection_profiles::ProfileId>) -> usize {
-        let saved = self.root.saved_connections();
-        let place = |id: Option<crate::connection_profiles::ProfileId>| {
-            let index = saved
-                .profiles
-                .iter()
-                .position(|profile| Some(profile.id) == id)?;
-            Some((saved.profiles[index].group, index))
-        };
-        let Some((group, order)) = place(profile) else {
-            return self.windows.len();
-        };
-        self.windows
-            .iter()
-            .position(|window| match place(window.profile_id()) {
-                Some((other_group, other_order)) => other_group == group && other_order > order,
-                None => group.is_none(),
-            })
-            .unwrap_or(self.windows.len())
     }
 
     fn collect_requests(
@@ -600,21 +578,18 @@ impl SessionWindows {
             let id = egui::ViewportId::from_hash_of(("database-session", self.next_id));
             self.next_id += 1;
             opened = Some(id);
-            let index = self.insert_index(profile);
-            self.windows.insert(
-                index,
-                SessionWindow {
-                    id,
-                    title: request.title.clone(),
-                    profile,
-                    request: Some(request),
-                    app: None,
-                    parked: Vec::new(),
-                    active_slot: 0,
-                    closed: false,
-                    connected: false,
-                },
-            );
+            // The newest connection takes the last place on the strip.
+            self.windows.push(SessionWindow {
+                id,
+                title: request.title.clone(),
+                profile,
+                request: Some(request),
+                app: None,
+                parked: Vec::new(),
+                active_slot: 0,
+                closed: false,
+                connected: false,
+            });
         }
         opened
     }
@@ -790,7 +765,14 @@ impl SessionWindows {
             }
             Action::Reconnect(id) => self.request_reconnect(ctx, id),
             Action::Edit(id) => self.edit_connection(ctx, id),
-            Action::Move(from, to) => self.windows.swap(from, to),
+            Action::Move(from, to) => {
+                if from.max(to) < self.windows.len() {
+                    let window = self.windows.remove(from);
+                    self.windows.insert(to, window);
+                    // The strip was drawn before the move.
+                    ctx.request_repaint();
+                }
+            }
             Action::Close(id) => self.request_close(ctx, &[id]),
             Action::CloseOthers(id) => {
                 let others: Vec<_> = tiles
@@ -2282,7 +2264,7 @@ mod launcher_tests {
     }
 
     #[test]
-    fn switcher_opens_saved_connections_in_group_order_and_reconnect_keeps_the_tile() {
+    fn switcher_opens_saved_connections_and_reconnect_keeps_the_tile() {
         use crate::connection_profiles::{ConnectionKind, Profile};
         let mut harness = Harness::new();
         harness.manager.root.connection_list_mut().groups_first = true;
@@ -2322,11 +2304,11 @@ mod launcher_tests {
         let first = harness.manager.windows[0].id;
         assert_eq!(harness.manager.showing(), Some(first));
         assert_eq!(harness.manager.windows[0].profile_id(), Some(scratch));
-        // A grouped connection opened later still sits before the ungrouped one.
+        // A grouped connection opened later takes the last place, as any does.
         let ctx = harness.ctx.clone();
         harness.manager.begin_opening(&ctx, grouped, None);
         harness.settle();
-        assert_eq!(names(&mut harness), ["Meteor local", "Scratch"]);
+        assert_eq!(names(&mut harness), ["Scratch", "Meteor local"]);
         let second = harness
             .manager
             .windows
@@ -2362,7 +2344,7 @@ mod launcher_tests {
         let window = &harness.manager.windows[place];
         assert!(window.id == first && window.app.is_none() && window.request.is_some());
         harness.settle();
-        assert_eq!(names(&mut harness), ["Meteor local", "Scratch"]);
+        assert_eq!(names(&mut harness), ["Scratch", "Meteor local"]);
         assert_eq!(position(&harness), place);
         assert_eq!(harness.manager.windows[place].profile_id(), Some(scratch));
         assert_eq!(harness.manager.showing(), Some(first));
@@ -2578,8 +2560,29 @@ mod launcher_tests {
         }
     }
 
+    /// Every place `value` is painted, from the top of the window down.
+    fn all_painted(output: &egui::FullOutput, value: &str) -> Vec<egui::Rect> {
+        fn collect(shape: &egui::Shape, value: &str, found: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == value => {
+                    found.push(text.visual_bounding_rect());
+                }
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|shape| collect(shape, value, found));
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, value, &mut found);
+        }
+        found.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        found
+    }
+
     #[test]
-    fn strip_and_switcher_order_sections_as_the_manager_list_does() {
+    fn the_strip_keeps_the_order_connections_opened_in_and_the_switcher_follows_it() {
         use crate::connection_profiles::ListSort;
         let mut harness = Harness::new();
         let memory = std::path::Path::new(":memory:");
@@ -2603,7 +2606,7 @@ mod launcher_tests {
             harness.manager.begin_opening(&ctx, profile, None);
             harness.settle();
         }
-        let strip = |harness: &mut Harness| -> Vec<String> {
+        let strip = |harness: &Harness| -> Vec<String> {
             harness
                 .manager
                 .tiles()
@@ -2611,41 +2614,111 @@ mod launcher_tests {
                 .map(|tile| tile.name)
                 .collect()
         };
-        // What the manager list is drawn from, as the names of its sections' members.
-        let listed = |harness: &Harness| -> Vec<String> {
-            let saved = harness.manager.root.saved_connections();
-            saved
-                .list_order(harness.manager.root.connection_list())
+        // The rows under the switcher's "Open" heading, from the top.
+        let open_rows = |harness: &mut Harness| -> Vec<String> {
+            harness.manager.open_switcher();
+            harness.frame(vec![]);
+            let output = harness.frame(vec![]);
+            assert!(painted(&output, "Open (3)").is_some());
+            let popup = switcher_popup(&harness.ctx);
+            let mut rows: Vec<_> = ["Meteor local", "Scratch", "Amber local"]
                 .into_iter()
-                .flat_map(|(_, members)| members)
-                .map(|index| saved.profiles[index].name.clone())
-                .collect()
+                .map(|name| {
+                    // Its first row in the popup: the saved one is further down.
+                    let row = all_painted(&output, name)
+                        .into_iter()
+                        .find(|row| popup.contains_rect(*row))
+                        .expect("an open row");
+                    (row.top(), name.to_owned())
+                })
+                .collect();
+            rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // Each row is above every saved section.
+            let saved = painted(&output, "Meteor").unwrap().top();
+            assert!(rows.iter().all(|(top, _)| *top < saved));
+            harness.key(egui::Key::Escape, egui::Modifiers::NONE);
+            assert!(harness.manager.switcher.is_none());
+            rows.into_iter().map(|(_, name)| name).collect()
         };
-        // The list's default has the connections with no group above the groups.
-        assert_eq!(
-            strip(&mut harness),
-            ["Scratch", "Meteor local", "Amber local"]
-        );
-        assert_eq!(strip(&mut harness), listed(&harness));
+        // The order they opened in, the newest last, however the manager lists them.
+        let opened = ["Meteor local", "Scratch", "Amber local"];
+        assert_eq!(strip(&harness), opened);
         harness.manager.root.connection_list_mut().groups_first = true;
-        assert_eq!(
-            strip(&mut harness),
-            ["Meteor local", "Amber local", "Scratch"]
-        );
-        assert_eq!(strip(&mut harness), listed(&harness));
+        assert_eq!(strip(&harness), opened);
         harness.manager.root.connection_list_mut().sort = ListSort::Name;
-        assert_eq!(
-            strip(&mut harness),
-            ["Amber local", "Meteor local", "Scratch"]
-        );
-        assert_eq!(strip(&mut harness), listed(&harness));
-        // The switcher's saved sections come in the same order.
+        assert_eq!(strip(&harness), opened);
+        assert_eq!(open_rows(&mut harness), opened);
+        // The switcher's saved sections still come in the manager list's order.
         harness.manager.open_switcher();
         harness.frame(vec![]);
         let output = harness.frame(vec![]);
         let top = |name: &str| painted(&output, name).unwrap().top();
         assert!(top("Amber") < top("Meteor") && top("Meteor") < top("Scratch"));
         harness.key(egui::Key::Escape, egui::Modifiers::NONE);
+        // The first tile is dragged down past the last one.
+        let output = harness.frame(vec![]);
+        let tile = |output: &egui::FullOutput, name: &str| {
+            all_painted(output, name)
+                .into_iter()
+                .find(|label| label.right() < 68.0)
+                .expect("a tile's label")
+                .center()
+        };
+        let from = tile(&output, "Meteor");
+        let to = tile(&output, "Amber") + egui::vec2(0.0, 30.0);
+        let button = |pos, button, pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let primary = egui::PointerButton::Primary;
+        harness.frame(vec![
+            egui::Event::PointerMoved(from),
+            button(from, primary, true),
+        ]);
+        for step in [0.3, 0.6, 1.0] {
+            harness.frame(vec![egui::Event::PointerMoved(from + (to - from) * step)]);
+        }
+        // Carried, it has moved nothing and switched to nothing.
+        assert_eq!(strip(&harness), opened);
+        let showing = harness.manager.showing();
+        harness.frame(vec![button(to, primary, false)]);
+        let moved = ["Scratch", "Amber local", "Meteor local"];
+        assert_eq!(strip(&harness), moved);
+        assert_eq!(harness.manager.showing(), showing);
+        assert_eq!(open_rows(&mut harness), moved);
+        // One more opens last, and the moved tile keeps the place it was given.
+        let later = harness.open_demo("Later");
+        harness.settle();
+        assert_eq!(strip(&harness)[..3], moved);
+        assert_eq!(harness.ids()[3], later);
+        // The tile's menu moves it too, one place at a time.
+        let output = harness.frame(vec![]);
+        let label = tile(&output, "Meteor");
+        for pressed in [true, false] {
+            harness.frame(vec![
+                egui::Event::PointerMoved(label),
+                button(label, egui::PointerButton::Secondary, pressed),
+            ]);
+        }
+        let output = harness.frame(vec![]);
+        harness.click(painted(&output, "Move up").unwrap().center());
+        assert_eq!(
+            strip(&harness)[..3],
+            ["Scratch", "Meteor local", "Amber local"]
+        );
+        assert_eq!(harness.ids()[3], later);
+        // Closing one leaves the others as they stand.
+        harness.manager.request_close(&ctx, &[later]);
+        let first = harness.manager.windows[0].id;
+        harness.manager.request_close(&ctx, &[first]);
+        harness.frame(vec![]);
+        assert_eq!(strip(&harness), ["Meteor local", "Amber local"]);
+        // Opened again, a connection is new: it does not go back to an old place.
+        harness.manager.begin_opening(&ctx, scratch, None);
+        harness.settle();
+        assert_eq!(strip(&harness), ["Meteor local", "Amber local", "Scratch"]);
         assert!(!harness.exited);
     }
 
@@ -2690,7 +2763,7 @@ mod launcher_tests {
     }
 
     #[test]
-    fn strip_and_switcher_draw_from_the_order_the_manager_keeps() {
+    fn the_switcher_draws_from_the_order_the_manager_keeps() {
         let mut harness = Harness::new();
         let memory = std::path::Path::new(":memory:");
         let first = save_sqlite(&mut harness, "First", memory);
@@ -2708,14 +2781,15 @@ mod launcher_tests {
             }
             harness.manager.root.connection_list_computed().0 - before
         };
-        // Opening marked the connection as used, which the next frame takes in.
-        harness.frame(vec![]);
-        // The strip alone, then with the switcher open over the workspace.
+        // The strip has its own order and asks for none of this.
         assert_eq!(worked_out(&mut harness), 0);
+        // Opening marked the connections as used, which the switcher takes in once.
+        // From then on it draws from the order that is kept.
         harness.manager.open_switcher();
+        assert_eq!(worked_out(&mut harness), 1);
         assert_eq!(worked_out(&mut harness), 0);
         assert!(harness.manager.switcher.is_some());
-        // A changed option is worked out once, for the strip and the switcher alike.
+        // A changed option is worked out once, for the switcher's saved sections.
         harness.manager.root.connection_list_mut().groups_first = true;
         assert_eq!(worked_out(&mut harness), 1);
         assert!(!harness.exited);
@@ -2858,16 +2932,17 @@ mod launcher_tests {
             .as_ref()
             .unwrap();
         assert!(app.active_profile_id().is_none() && app.close_work_blocked());
-        // It already answers to its profile, and so sits in its group.
+        // It already answers to its profile, and so shows its group.
         assert_eq!(
             harness.manager.windows[window(&harness)].profile_id(),
             Some(grouped)
         );
         let tile = strip_tile(&mut harness, id);
         assert!(tile.group.is_some() && !tile.failed);
+        // The newest has the last place, wherever the manager lists its group.
         harness.manager.root.connection_list_mut().groups_first = true;
         let order: Vec<_> = harness.manager.tiles().iter().map(|tile| tile.id).collect();
-        assert_eq!(order, [id, other]);
+        assert_eq!(order, [other, id]);
         // Asked for again, from the manager or the switcher: the same tile, no copy.
         assert_eq!(ask(&mut harness, grouped), id);
         assert_eq!(harness.manager.windows.len(), 2);

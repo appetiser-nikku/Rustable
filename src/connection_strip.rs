@@ -1,7 +1,7 @@
 //! The strip of open connections down the left edge of the window.
 use super::SessionWindow;
 use crate::{
-    connection_profiles::{ConnectionProfiles, GroupId, ListSection},
+    connection_profiles::{ConnectionProfiles, GroupId},
     connector_catalog::Connector,
 };
 use eframe::egui;
@@ -13,12 +13,11 @@ const UNSAVED_HINT: &str = "This connection is not saved in the manager.";
 
 pub(super) struct Tile {
     pub(super) id: egui::ViewportId,
-    /// Position in `SessionWindows::windows`, which keeps each group's own order.
+    /// Position in `SessionWindows::windows`, which is the strip's order.
     pub(super) index: usize,
     pub(super) name: String,
     label: String,
     pub(super) group: Option<GroupId>,
-    rank: usize,
     logo: Option<Connector>,
     pub(super) failed: bool,
     /// Asked for and not yet connected, or failed.
@@ -35,28 +34,19 @@ pub(super) enum Action {
     NewQuery(egui::ViewportId),
     Reconnect(egui::ViewportId),
     Edit(egui::ViewportId),
-    /// Swap two connections, by their positions in `SessionWindows::windows`.
+    /// Take the connection at the first position in `SessionWindows::windows` and
+    /// put it at the second.
     Move(usize, usize),
     Close(egui::ViewportId),
     CloseOthers(egui::ViewportId),
     IconsOnly(bool),
 }
 
-/// Open connections in strip order: one group's tiles sit together, and the groups
-/// and the connections with no group, each under its own name, follow the manager
-/// list's order: `order` is that list's sections, as the manager keeps them.
-pub(super) fn tiles(
-    windows: &[SessionWindow],
-    saved: &ConnectionProfiles,
-    order: &[ListSection],
-) -> Vec<Tile> {
-    let section = |group: Option<GroupId>| {
-        order
-            .iter()
-            .position(|section| section.group == group)
-            .unwrap_or(order.len())
-    };
-    let mut tiles: Vec<_> = windows
+/// Open connections in strip order, which is the order they were opened in until
+/// a tile is moved: the order of `windows`. A grouped connection shows its
+/// group's name, one with no group its own.
+pub(super) fn tiles(windows: &[SessionWindow], saved: &ConnectionProfiles) -> Vec<Tile> {
+    windows
         .iter()
         .enumerate()
         .filter(|(_, window)| !window.closed)
@@ -75,7 +65,6 @@ pub(super) fn tiles(
                     |group| saved.groups[group].name.clone(),
                 ),
                 group: group.map(|group| saved.groups[group].id),
-                rank: section(group.map(|group| saved.groups[group].id)),
                 logo: profile.map(|profile| Connector::for_connection(&profile.connection)),
                 failed: window.failed(),
                 connecting: window.request.is_some()
@@ -85,21 +74,16 @@ pub(super) fn tiles(
                 connected: app.is_some_and(|app| app.has_connection()),
             }
         })
-        .collect();
-    tiles.sort_by_key(|tile| tile.rank);
-    tiles
+        .collect()
 }
 
-/// The tile a Move up or Move down swaps with: its neighbour in the same group.
+/// The tile a Move up or Move down takes the place of.
 fn neighbour(tiles: &[Tile], position: usize, down: bool) -> Option<&Tile> {
-    let other = if down {
+    tiles.get(if down {
         position + 1
     } else {
         position.checked_sub(1)?
-    };
-    tiles
-        .get(other)
-        .filter(|other| other.rank == tiles[position].rank)
+    })
 }
 
 fn starts_group(tiles: &[Tile], position: usize) -> bool {
@@ -133,8 +117,10 @@ fn tile(ui: &mut egui::Ui, tile: &Tile, showing: bool, icons_only: bool) -> egui
     };
     let label = (!icons_only).then(|| label_galley(ui, &tile.label, width - 10.0, color));
     let height = label.as_ref().map_or(40.0, |label| 44.0 + label.size().y);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
-    if showing || response.hovered() || response.has_focus() {
+    // A click shows the connection; a drag moves its tile along the strip.
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
+    if showing || response.hovered() || response.has_focus() || response.dragged() {
         ui.painter().rect_filled(
             rect.shrink2(egui::vec2(3.0, 0.0)),
             8.0,
@@ -232,11 +218,14 @@ fn menu(
         choose(ui, Action::Edit(tile.id));
     }
     ui.separator();
-    for (label, down) in [("Move up", false), ("Move down", true)] {
+    for (label, down, hint) in [
+        ("Move up", false, "This one is already first."),
+        ("Move down", true, "This one is already last."),
+    ] {
         let other = neighbour(tiles, position, down);
         if ui
             .add_enabled(other.is_some(), egui::Button::new(label))
-            .on_disabled_hover_text("Tiles move among the others of their group.")
+            .on_disabled_hover_text(hint)
             .clicked()
             && let Some(other) = other
         {
@@ -312,12 +301,30 @@ pub(super) fn show(
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.add_space(4.0);
+                        let pointer = ui.ctx().pointer_interact_pos();
+                        // The tile being dragged, and whether it was let go this frame.
+                        let mut dragged = None;
+                        // The first tile whose middle is below the pointer, and the
+                        // middle of the gap above it. None is past the last tile.
+                        let mut gap = None;
+                        let mut end = ui.cursor().top();
                         for (position, tile_data) in tiles.iter().enumerate() {
                             if starts_group(tiles, position) {
                                 ui.add_space(8.0);
                             }
                             let response =
                                 tile(ui, tile_data, showing == Some(tile_data.id), icons_only);
+                            if gap.is_none()
+                                && pointer
+                                    .is_some_and(|pointer| pointer.y < response.rect.center().y)
+                            {
+                                gap = Some((position, (end + response.rect.top()) * 0.5));
+                            }
+                            end = response.rect.bottom();
+                            let released = response.drag_stopped_by(egui::PointerButton::Primary);
+                            if released || response.dragged_by(egui::PointerButton::Primary) {
+                                dragged = Some((position, released));
+                            }
                             if reveal && showing == Some(tile_data.id) {
                                 response.scroll_to_me(None);
                             }
@@ -327,6 +334,22 @@ pub(super) fn show(
                             response.context_menu(|ui| {
                                 menu(ui, tiles, position, icons_only, &mut action);
                             });
+                        }
+                        if let Some((from, released)) = dragged {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            let (gap, y) = gap.unwrap_or((tiles.len(), end + 1.0));
+                            // Taking the tile out moves the ones after it up a place.
+                            let to = gap - usize::from(gap > from);
+                            if to != from && released {
+                                action = Some(Action::Move(tiles[from].index, tiles[to].index));
+                            } else if to != from {
+                                // Where the tile lands if it is let go now.
+                                ui.painter().hline(
+                                    ui.max_rect().x_range().shrink(6.0),
+                                    y,
+                                    egui::Stroke::new(2.0_f32, ui.visuals().selection.stroke.color),
+                                );
+                            }
                         }
                         ui.add_space(4.0);
                     });
@@ -378,17 +401,7 @@ pub(super) fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connection_profiles::{ConnectionKind, ListOptions, ListView, Profile};
-
-    /// The strip's tiles under the order a list with these options has.
-    fn tiles(
-        windows: &[SessionWindow],
-        saved: &ConnectionProfiles,
-        options: &ListOptions,
-    ) -> Vec<Tile> {
-        let order = ListView::default().sections(saved, options);
-        super::tiles(windows, saved, &order)
-    }
+    use crate::connection_profiles::{ConnectionKind, Profile};
 
     fn saved() -> (ConnectionProfiles, Vec<Profile>) {
         let mut saved = ConnectionProfiles::default();
@@ -428,81 +441,56 @@ mod tests {
     }
 
     #[test]
-    fn tiles_cluster_by_group_in_saved_order_and_ungrouped_show_their_own_name() {
+    fn tiles_keep_the_order_the_connections_opened_in_whatever_their_groups() {
         let (saved, profiles) = saved();
-        // Opened in an order that interleaves the groups.
+        // Opened in an order that interleaves the groups, and not the saved list's.
         let windows = vec![
-            open(Some(&profiles[0]), "Scratch", 1),
-            open(Some(&profiles[1]), "Meteor MySQL", 2),
+            open(Some(&profiles[3]), "Meteor Redis", 1),
+            open(Some(&profiles[0]), "Scratch", 2),
             open(None, "notes.sqlite", 3),
             open(Some(&profiles[2]), "Amber MySQL", 4),
-            open(Some(&profiles[3]), "Meteor Redis", 5),
+            open(Some(&profiles[1]), "Meteor MySQL", 5),
         ];
-        // Groups first, as the manager list shows them with that option on.
-        let mut options = ListOptions {
-            groups_first: true,
-            ..Default::default()
-        };
-        let tiles = tiles(&windows, &saved, &options);
-        let labels: Vec<_> = tiles.iter().map(|tile| tile.label.as_str()).collect();
-        assert_eq!(
-            labels,
-            ["Amber", "Meteor", "Meteor", "Scratch", "notes.sqlite"]
-        );
+        let tiles = tiles(&windows, &saved);
         let names: Vec<_> = tiles.iter().map(|tile| tile.name.as_str()).collect();
         assert_eq!(
             names,
             [
-                "Amber MySQL",
-                "Meteor MySQL",
                 "Meteor Redis",
                 "Scratch",
-                "notes.sqlite"
+                "notes.sqlite",
+                "Amber MySQL",
+                "Meteor MySQL"
             ]
         );
-        // Extra space separates groups, and every ungrouped connection stands alone.
+        // A grouped connection shows its group's name, the others their own.
+        let labels: Vec<_> = tiles.iter().map(|tile| tile.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["Meteor", "Scratch", "notes.sqlite", "Amber", "Meteor"]
+        );
+        let places: Vec<_> = tiles.iter().map(|tile| tile.index).collect();
+        assert_eq!(places, [0, 1, 2, 3, 4]);
+        assert!(tiles[1].saved && !tiles[2].saved);
+        assert!(tiles[2].logo.is_none() && tiles[2].group.is_none());
+        // A connection that is closing has no tile, and the others keep their places.
+        let mut windows = windows;
+        windows[1].closed = true;
+        let places: Vec<_> = super::tiles(&windows, &saved)
+            .iter()
+            .map(|tile| tile.index)
+            .collect();
+        assert_eq!(places, [0, 2, 3, 4]);
+        // Two tiles of one group that stand together share their space; every
+        // other tile stands alone.
+        windows.swap(0, 3);
+        let tiles = super::tiles(&windows, &saved);
+        let labels: Vec<_> = tiles.iter().map(|tile| tile.label.as_str()).collect();
+        assert_eq!(labels, ["Amber", "notes.sqlite", "Meteor", "Meteor"]);
         let gaps: Vec<_> = (0..tiles.len())
             .map(|position| starts_group(&tiles, position))
             .collect();
-        assert_eq!(gaps, [false, true, false, true, true]);
-        assert!(tiles[0].saved && !tiles[4].saved);
-        assert!(tiles[4].logo.is_none() && tiles[4].group.is_none());
-        // The list's own default puts the connections with no group above the groups.
-        options.groups_first = false;
-        let names = |options: &ListOptions| -> Vec<String> {
-            self::tiles(&windows, &saved, options)
-                .into_iter()
-                .map(|tile| tile.name)
-                .collect()
-        };
-        assert_eq!(
-            names(&options),
-            [
-                "Scratch",
-                "notes.sqlite",
-                "Amber MySQL",
-                "Meteor MySQL",
-                "Meteor Redis"
-            ]
-        );
-        // Sorted by name the groups trade places when their names say so; inside a
-        // group the strip keeps its own order, which Move up and Move down edit.
-        let mut renamed = saved.clone();
-        renamed.groups[0].name = "Zenith".into();
-        options.sort = crate::connection_profiles::ListSort::Name;
-        assert_eq!(
-            self::tiles(&windows, &renamed, &options)
-                .into_iter()
-                .map(|tile| tile.name)
-                .collect::<Vec<_>>(),
-            [
-                "Scratch",
-                "notes.sqlite",
-                "Meteor MySQL",
-                "Meteor Redis",
-                "Amber MySQL"
-            ]
-        );
+        assert_eq!(gaps, [false, true, true, false]);
     }
 
     #[test]
@@ -542,11 +530,7 @@ mod tests {
         let mut idle = open(None, "Idle", 4);
         idle.request = None;
         idle.app = Some(Box::new(crate::app::Rustable::new(&cc)));
-        let tiles = tiles(
-            &[connecting, failed, waiting, idle],
-            &saved,
-            &ListOptions::default(),
-        );
+        let tiles = tiles(&[connecting, failed, waiting, idle], &saved);
         let marks: Vec<_> = tiles.iter().map(|tile| tile.failed).collect();
         assert_eq!(marks, [false, true, false, false]);
         // Waiting to start or still connecting is a state of its own, not a failure.
@@ -557,27 +541,21 @@ mod tests {
     }
 
     #[test]
-    fn move_stays_inside_the_group_and_swaps_the_two_windows() {
+    fn a_tile_moves_up_or_down_past_any_other_until_it_is_first_or_last() {
         let (saved, profiles) = saved();
-        let mut windows = vec![
+        let windows = vec![
             open(Some(&profiles[1]), "Meteor MySQL", 1),
             open(Some(&profiles[2]), "Amber MySQL", 2),
-            open(Some(&profiles[3]), "Meteor Redis", 3),
+            open(None, "notes.sqlite", 3),
         ];
-        let order = tiles(&windows, &saved, &ListOptions::default());
-        // Amber is alone in its group; Meteor's two tiles can only trade places.
-        assert!(neighbour(&order, 0, false).is_none() && neighbour(&order, 0, true).is_none());
-        assert!(neighbour(&order, 1, false).is_none());
-        let other = neighbour(&order, 1, true).unwrap();
-        assert_eq!(other.name, "Meteor Redis");
+        let order = tiles(&windows, &saved);
+        // Groups do not fence a tile in: only the ends of the strip stop it.
+        assert!(neighbour(&order, 0, false).is_none());
+        assert_eq!(neighbour(&order, 0, true).unwrap().name, "Amber MySQL");
+        assert_eq!(neighbour(&order, 1, false).unwrap().name, "Meteor MySQL");
+        assert_eq!(neighbour(&order, 1, true).unwrap().name, "notes.sqlite");
+        assert_eq!(neighbour(&order, 2, false).unwrap().name, "Amber MySQL");
         assert!(neighbour(&order, 2, true).is_none());
-        let (from, to) = (order[1].index, other.index);
-        windows.swap(from, to);
-        let names: Vec<_> = tiles(&windows, &saved, &ListOptions::default())
-            .into_iter()
-            .map(|tile| tile.name)
-            .collect();
-        assert_eq!(names, ["Amber MySQL", "Meteor Redis", "Meteor MySQL"]);
     }
 
     #[test]
@@ -773,7 +751,7 @@ mod tests {
         let mut windows: Vec<_> = (0..12)
             .map(|id| open(None, &format!("Tile {id:02}"), id))
             .collect();
-        let tiles = tiles(&windows, &saved, &ListOptions::default());
+        let tiles = tiles(&windows, &saved);
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx);
         let fold = 300.0 - ADD_HEIGHT;
@@ -804,7 +782,7 @@ mod tests {
         assert!(in_view(tile), "{tile:?}");
         // A connection that opens takes the last place and the screen.
         windows.push(open(None, "Tile 12", 12));
-        let tiles = self::tiles(&windows, &saved, &ListOptions::default());
+        let tiles = super::tiles(&windows, &saved);
         let opened = Some(tiles[12].id);
         let output = settled(&ctx, &tiles, opened);
         let tile = shown_tile(&ctx, &output);
@@ -812,7 +790,7 @@ mod tests {
         // One that opens behind the connection on screen keeps that one in view.
         wheel_showing(&ctx, &tiles, opened, 5000.0);
         windows.push(open(None, "Tile 13", 13));
-        let tiles = self::tiles(&windows, &saved, &ListOptions::default());
+        let tiles = super::tiles(&windows, &saved);
         let output = settled(&ctx, &tiles, opened);
         let tile = shown_tile(&ctx, &output);
         assert!(in_view(tile), "{tile:?}");
@@ -831,7 +809,7 @@ mod tests {
         let windows: Vec<_> = (0..12)
             .map(|id| open(None, &format!("Tile {id:02}"), id))
             .collect();
-        let mut tiles = tiles(&windows, &saved, &ListOptions::default());
+        let mut tiles = tiles(&windows, &saved);
         for tile in &mut tiles {
             tile.failed = true;
         }
@@ -882,7 +860,7 @@ mod tests {
         let (saved, _) = saved();
         for (failed, offered) in [(true, true), (false, false)] {
             let windows = [open(None, "notes.sqlite", 1)];
-            let mut tiles = tiles(&windows, &saved, &ListOptions::default());
+            let mut tiles = tiles(&windows, &saved);
             tiles[0].failed = failed;
             assert!(!tiles[0].saved);
             let ctx = egui::Context::default();
@@ -925,21 +903,20 @@ mod tests {
         let windows: Vec<_> = (0..12)
             .map(|id| open(Some(&profiles[1 + (id as usize % 3)]), "Connection", id))
             .collect();
-        let tiles = tiles(&windows, &saved, &ListOptions::default());
+        let tiles = tiles(&windows, &saved);
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx);
         let (_, output) = strip_frame(&ctx, &tiles, false, vec![]);
         let first = painted(&output, "Amber").expect("group name under the icon");
         assert!(first.center().x < TEXT_WIDTH);
-        // The second tile belongs to the same group, one tile further down.
-        let second = first.center() + egui::vec2(0.0, 60.0);
+        // The first of that group's tiles is the second connection that opened.
         let mut action = None;
         for pressed in [true, false] {
             action = strip_frame(
                 &ctx,
                 &tiles,
                 false,
-                click(second, egui::PointerButton::Primary, pressed),
+                click(first.center(), egui::PointerButton::Primary, pressed),
             )
             .0;
         }
@@ -1004,5 +981,247 @@ mod tests {
         // Icons only drops the names and narrows the strip.
         let (_, output) = strip_frame(&ctx, &tiles, true, vec![]);
         assert!(painted(&output, "Amber").is_none());
+    }
+
+    /// Four connections with no group, in the order they opened.
+    fn four() -> Vec<SessionWindow> {
+        ["Acme", "Apex", "Atlas", "Cobalt"]
+            .iter()
+            .zip(1..)
+            .map(|(name, id)| open(None, name, id))
+            .collect()
+    }
+
+    /// A frame of the strip in a window tall enough to show four tiles whole.
+    fn tall_frame(
+        ctx: &egui::Context,
+        tiles: &[Tile],
+        events: Vec<egui::Event>,
+    ) -> (Option<Action>, egui::FullOutput) {
+        let mut action = None;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| action = show(ctx, tiles, tiles.first().map(|tile| tile.id), false, false),
+        );
+        (action, output)
+    }
+
+    /// Where each tile's name is painted, by position: a little below the tile's
+    /// middle. Its icon is 24 points higher, above the middle.
+    fn names(ctx: &egui::Context, tiles: &[Tile]) -> Vec<egui::Pos2> {
+        tall_frame(ctx, tiles, vec![]);
+        let (_, output) = tall_frame(ctx, tiles, vec![]);
+        tiles
+            .iter()
+            .map(|tile| painted(&output, &tile.name).unwrap().center())
+            .collect()
+    }
+
+    /// Press on `from`, carry the pointer to `to` and let go there. Returns what
+    /// the strip asked for on the way, then on release, and the frame before it.
+    fn drag(
+        ctx: &egui::Context,
+        tiles: &[Tile],
+        from: egui::Pos2,
+        to: egui::Pos2,
+    ) -> (Option<Action>, Option<Action>, egui::FullOutput) {
+        let press = click(from, egui::PointerButton::Primary, true);
+        let mut carried = tall_frame(ctx, tiles, press).0;
+        let mut output = None;
+        for step in [0.25, 0.5, 0.75, 1.0, 1.0] {
+            let pos = from + (to - from) * step;
+            let frame = tall_frame(ctx, tiles, vec![egui::Event::PointerMoved(pos)]);
+            carried = carried.or(frame.0);
+            output = Some(frame.1);
+        }
+        let release = click(to, egui::PointerButton::Primary, false);
+        let released = tall_frame(ctx, tiles, release).0;
+        (carried, released, output.unwrap())
+    }
+
+    /// Where the mark of the place a dragged tile would land is drawn.
+    fn landing_marks(output: &egui::FullOutput) -> Vec<f32> {
+        clipped_shapes(output)
+            .into_iter()
+            .filter_map(|(_, shape)| match shape {
+                egui::Shape::LineSegment { points, stroke }
+                    if points[0].y == points[1].y && stroke.width == 2.0 =>
+                {
+                    Some(points[0].y)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dragging_a_tile_moves_it_to_where_it_is_dropped() {
+        let (saved, _) = saved();
+        let windows = four();
+        let tiles = tiles(&windows, &saved);
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let names = names(&ctx, &tiles);
+        let icon = egui::vec2(0.0, -24.0);
+        // The first tile, let go between the third and the fourth: nothing moves
+        // until then, and a mark between those two shows where it will land.
+        let (carried, released, output) = drag(&ctx, &tiles, names[0] + icon, names[2]);
+        assert_eq!(carried, None);
+        assert_eq!(released, Some(Action::Move(0, 2)));
+        let marks = landing_marks(&output);
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        assert!(names[2].y < marks[0] && marks[0] < names[3].y + icon.y);
+        // The last tile, let go above the middle of the second.
+        let (carried, released, output) = drag(&ctx, &tiles, names[3], names[1] + icon);
+        assert_eq!((carried, released), (None, Some(Action::Move(3, 1))));
+        let marks = landing_marks(&output);
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        assert!(names[0].y < marks[0] && marks[0] < names[1].y + icon.y);
+        // Past the last tile is the last place, and above the first the first.
+        let below = egui::pos2(names[3].x, 590.0);
+        assert_eq!(
+            drag(&ctx, &tiles, names[1], below).1,
+            Some(Action::Move(1, 3))
+        );
+        let above = egui::pos2(names[0].x, 1.0);
+        assert_eq!(
+            drag(&ctx, &tiles, names[2], above).1,
+            Some(Action::Move(2, 0))
+        );
+        // Let go on either side of its own place, the tile stays: no mark, no move.
+        for to in [names[1] + icon * 2.0, names[1] + egui::vec2(0.0, 20.0)] {
+            let (carried, released, output) = drag(&ctx, &tiles, names[1] + icon, to);
+            assert_eq!((carried, released), (None, None));
+            assert!(landing_marks(&output).is_empty());
+        }
+        // A press and release in one place is still a click, with no mark.
+        let mut action = None;
+        for pressed in [true, false] {
+            let events = click(names[2], egui::PointerButton::Primary, pressed);
+            let (clicked, output) = tall_frame(&ctx, &tiles, events);
+            assert!(landing_marks(&output).is_empty());
+            action = clicked;
+        }
+        assert_eq!(action, Some(Action::Activate(tiles[2].id)));
+        // The other mouse button carries nothing.
+        let mut carried = None;
+        for events in [
+            click(names[0], egui::PointerButton::Secondary, true),
+            vec![egui::Event::PointerMoved(names[2])],
+            click(names[2], egui::PointerButton::Secondary, false),
+        ] {
+            let (action, output) = tall_frame(&ctx, &tiles, events);
+            assert!(landing_marks(&output).is_empty());
+            carried = carried.or(action);
+        }
+        assert_eq!(carried, None);
+        // With nothing held the strip comes to rest.
+        let rests = (0..120).any(|_| {
+            let (_, output) = tall_frame(&ctx, &tiles, vec![]);
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                == std::time::Duration::MAX
+        });
+        assert!(rests, "the strip keeps asking for frames");
+    }
+
+    #[test]
+    fn the_menu_moves_a_tile_up_or_down_wherever_that_is_possible() {
+        let (saved, profiles) = saved();
+        // Two groups and a connection with none, interleaved.
+        let windows = vec![
+            open(Some(&profiles[1]), "Meteor MySQL", 1),
+            open(Some(&profiles[2]), "Amber MySQL", 2),
+            open(None, "notes.sqlite", 3),
+        ];
+        let tiles = tiles(&windows, &saved);
+        let choose = |position: usize, item: &str| {
+            let ctx = egui::Context::default();
+            crate::fonts::install(&ctx);
+            strip_frame(&ctx, &tiles, false, vec![]);
+            let (_, output) = strip_frame(&ctx, &tiles, false, vec![]);
+            let tile = painted(&output, &tiles[position].label).unwrap().center();
+            for pressed in [true, false] {
+                strip_frame(
+                    &ctx,
+                    &tiles,
+                    false,
+                    click(tile, egui::PointerButton::Secondary, pressed),
+                );
+            }
+            let (_, output) = strip_frame(&ctx, &tiles, false, vec![]);
+            let item = painted(&output, item).unwrap().center();
+            let mut action = None;
+            for pressed in [true, false] {
+                action = strip_frame(
+                    &ctx,
+                    &tiles,
+                    false,
+                    click(item, egui::PointerButton::Primary, pressed),
+                )
+                .0
+                .or(action);
+            }
+            action
+        };
+        assert_eq!(choose(0, "Move up"), None);
+        assert_eq!(choose(0, "Move down"), Some(Action::Move(0, 1)));
+        // Past a tile of another group, either way.
+        assert_eq!(choose(1, "Move up"), Some(Action::Move(1, 0)));
+        assert_eq!(choose(1, "Move down"), Some(Action::Move(1, 2)));
+        assert_eq!(choose(2, "Move up"), Some(Action::Move(2, 1)));
+        assert_eq!(choose(2, "Move down"), None);
+    }
+
+    /// CPU cost of the strip while a tile is carried along it: the pointer moves on
+    /// every frame, so every frame works out and marks the place it would land.
+    #[test]
+    #[ignore = "manual connection strip drag CPU benchmark"]
+    fn connection_strip_drag_frame_benchmark() {
+        let (saved, _) = saved();
+        for open_count in [2_u64, 12] {
+            let windows: Vec<_> = (0..open_count)
+                .map(|id| open(None, &format!("Tile {id:02}"), id))
+                .collect();
+            let tiles = tiles(&windows, &saved);
+            let ctx = egui::Context::default();
+            crate::fonts::install(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 820.0));
+            let mut samples = Vec::new();
+            for frame in 0..180_usize {
+                // Frame 100 follows a 30 second pause: the first move after idle.
+                let time = frame as f64 / 120.0 + if frame >= 100 { 30.0 } else { 0.0 };
+                let pos = egui::pos2(34.0, 30.0 + (frame * 7 % 700) as f32);
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                if frame == 0 {
+                    let pos = egui::pos2(34.0, 30.0);
+                    events = click(pos, egui::PointerButton::Primary, true);
+                }
+                let start = std::time::Instant::now();
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        show(ctx, &tiles, tiles.first().map(|tile| tile.id), false, false);
+                    },
+                );
+                let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+                if frame >= 20 {
+                    samples.push(start.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            samples.sort_by(f64::total_cmp);
+            crate::ui_benchmark::report(&format!("shell/strip-drag/{open_count}-open"), &samples);
+        }
     }
 }
