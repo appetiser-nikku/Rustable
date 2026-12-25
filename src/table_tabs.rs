@@ -2312,15 +2312,18 @@ mod tests {
                             egui::Modifiers::COMMAND
                         };
                         let app = &mut self.app;
+                        // Pressed and released: a second press with the key still
+                        // down is a repeat, which the shortcut ignores.
+                        let key = |pressed| egui::Event::Key {
+                            key: egui::Key::Z,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers,
+                        };
                         let _ = self.ctx.run(
                             egui::RawInput {
-                                events: vec![egui::Event::Key {
-                                    key: egui::Key::Z,
-                                    physical_key: None,
-                                    pressed: true,
-                                    repeat: false,
-                                    modifiers,
-                                }],
+                                events: vec![key(true), key(false)],
                                 ..Default::default()
                             },
                             |ctx| app.staged_history_shortcuts(ctx),
