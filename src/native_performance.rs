@@ -224,6 +224,7 @@ pub(crate) fn run() -> eframe::Result {
                 // The fixture's window keeps its system title bar.
                 own_title_bar: false,
                 decorated: true,
+                normal_size: Default::default(),
             };
             Ok(Box::new(Profile {
                 sessions,

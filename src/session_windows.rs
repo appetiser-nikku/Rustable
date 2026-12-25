@@ -19,6 +19,87 @@ const SWITCHER_GAP: f32 = 6.0;
 /// only the launcher it is named after.
 pub const LAUNCHER_SIZE: egui::Vec2 = egui::vec2(1280.0, 820.0);
 pub const MIN_WINDOW_SIZE: egui::Vec2 = egui::vec2(960.0, 640.0);
+/// The key eframe saves the window's place and size under.
+const SAVED_WINDOW: &str = "window";
+/// How long a size must last before it counts as the window's own. A window
+/// manager may resize the window an instant before it says it is maximized.
+const NORMAL_SIZE_SETTLES: f64 = 0.2;
+
+/// The window as eframe saves it (`egui_winit::WindowSettings`), field for
+/// field. An entry that does not read as exactly this is left as it is.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedWindow {
+    inner_position_pixels: Option<egui::Pos2>,
+    outer_position_pixels: Option<egui::Pos2>,
+    fullscreen: bool,
+    maximized: bool,
+    inner_size_points: Option<egui::Vec2>,
+}
+
+/// The size the window has while it is neither maximized nor fullscreen. eframe
+/// saves the size the window has when it is saved, so a window closed maximized
+/// would come back maximized with nothing smaller to be restored to.
+#[derive(Default)]
+struct NormalSize {
+    settled: Option<egui::Vec2>,
+    /// The size last seen on a window that fills nothing, and since when.
+    seen: Option<(egui::Vec2, f64)>,
+}
+
+impl NormalSize {
+    /// A window saved maximized or fullscreen was saved with its normal size.
+    fn restored(storage: Option<&dyn eframe::Storage>) -> Self {
+        let saved = storage
+            .and_then(|storage| eframe::get_value::<SavedWindow>(storage, SAVED_WINDOW))
+            .filter(|saved| saved.maximized || saved.fullscreen);
+        Self {
+            settled: saved.and_then(|saved| saved.inner_size_points),
+            seen: None,
+        }
+    }
+
+    fn observe(&mut self, viewport: &egui::ViewportInfo, time: f64) {
+        if let Some((size, since)) = self.seen
+            && time - since >= NORMAL_SIZE_SETTLES
+        {
+            self.settled = Some(size);
+        }
+        if viewport.minimized == Some(true) {
+            return;
+        }
+        if viewport.maximized == Some(true) || viewport.fullscreen == Some(true) {
+            self.seen = None;
+            return;
+        }
+        let size = viewport
+            .inner_rect
+            .map(|rect| rect.size())
+            .filter(|size| size.is_finite() && size.x >= 1.0 && size.y >= 1.0);
+        if let Some(size) = size
+            && self.seen.is_none_or(|(seen, _)| seen != size)
+        {
+            self.seen = Some((size, time));
+        }
+    }
+
+    /// Call from `save`: eframe has written the window by then. Where it wrote
+    /// a maximized or fullscreen window, its size becomes the normal one.
+    fn keep(&self, storage: &mut dyn eframe::Storage) {
+        let Some(size) = self.settled else {
+            return;
+        };
+        let Some(mut saved) = eframe::get_value::<SavedWindow>(storage, SAVED_WINDOW) else {
+            return;
+        };
+        if (saved.maximized || saved.fullscreen)
+            && saved.inner_size_points.is_some_and(|saved| saved != size)
+        {
+            saved.inner_size_points = Some(size);
+            eframe::set_value(storage, SAVED_WINDOW, &saved);
+        }
+    }
+}
 
 pub enum WindowConnection {
     #[cfg(any(feature = "qa", test))]
@@ -405,6 +486,7 @@ pub struct SessionWindows {
     own_title_bar: bool,
     /// What the window was last told about system decorations.
     decorated: bool,
+    normal_size: NormalSize,
 }
 impl SessionWindows {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -434,6 +516,7 @@ impl SessionWindows {
             fit_window: true,
             own_title_bar: crate::title_bar::SUPPORTED,
             decorated: !crate::title_bar::SUPPORTED,
+            normal_size: NormalSize::restored(cc.storage),
         }
     }
 
@@ -959,6 +1042,7 @@ impl eframe::App for SessionWindows {
             self.decorated = !own_title_bar;
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(self.decorated));
         }
+        ctx.input(|input| self.normal_size.observe(input.viewport(), input.time));
         if std::mem::take(&mut self.fit_window) {
             // Eframe has restored the size the user left, or opened at the default.
             // That size is kept; it is only raised to the minimum where the
@@ -1426,6 +1510,7 @@ impl eframe::App for SessionWindows {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.normal_size.keep(storage);
         eframe::set_value(storage, STRIP_ICONS_ONLY, &self.strip_icons_only);
         // Builds from before the one window resize it to the launcher's size once
         // unless this is set. Nothing here reads it any more.
@@ -1519,6 +1604,7 @@ mod launcher_tests {
             // Today's layout on every platform, unless a test asks for the bar.
             own_title_bar: false,
             decorated: true,
+            normal_size: NormalSize::default(),
         }
     }
 
@@ -3930,6 +4016,149 @@ mod launcher_tests {
         let output = elsewhere.frame(vec![]);
         assert!(painted(&output, "Settings…").is_some());
         assert!(painted(&output, "Use the system title bar").is_none());
+    }
+
+    /// The window entry as eframe writes it, just before it calls the app's `save`.
+    fn saved_window(maximized: bool, fullscreen: bool, size: egui::Vec2) -> String {
+        format!(
+            "(inner_position_pixels:Some((x:0.0,y:27.0)),outer_position_pixels:Some((x:0.0,y:27.0)),\
+             fullscreen:{fullscreen},maximized:{maximized},\
+             inner_size_points:Some((x:{:?},y:{:?})))",
+            size.x, size.y
+        )
+    }
+
+    #[derive(Default)]
+    struct WindowStorage(std::collections::HashMap<String, String>);
+    impl eframe::Storage for WindowStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn a_window_saved_maximized_is_saved_with_the_size_it_had_before() {
+        use eframe::App as _;
+        let normal = egui::vec2(1081.0, 675.0);
+        let filled = egui::vec2(1600.0, 968.0);
+        let ctx = egui::Context::default();
+        let mut manager = test_manager(&ctx);
+        let mut time = 0.0;
+        let mut frame = |manager: &mut SessionWindows, size, maximized, fullscreen, after: f64| {
+            time += after;
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let viewport = egui::ViewportInfo {
+                focused: Some(true),
+                inner_rect: Some(rect),
+                maximized: Some(maximized),
+                fullscreen: Some(fullscreen),
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    viewports: std::iter::once((egui::ViewportId::ROOT, viewport)).collect(),
+                    time: Some(time),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ctx| manager.update(ctx, &mut frame),
+            );
+        };
+        // What eframe wrote, as the host's `save` leaves it.
+        let saved = |manager: &mut SessionWindows, entry: String| {
+            let mut storage = WindowStorage::default();
+            storage.0.insert(SAVED_WINDOW.into(), entry);
+            manager.save(&mut storage);
+            storage
+        };
+        let size = |storage: &WindowStorage| {
+            let window: SavedWindow = eframe::get_value(storage, SAVED_WINDOW).unwrap();
+            (
+                window.maximized,
+                window.fullscreen,
+                window.inner_size_points,
+            )
+        };
+
+        // A normal window is saved as eframe saved it.
+        frame(&mut manager, normal, false, false, 0.0);
+        frame(&mut manager, normal, false, false, 1.0);
+        let entry = saved_window(false, false, normal);
+        assert_eq!(saved(&mut manager, entry.clone()).0[SAVED_WINDOW], entry);
+        // Maximized, the window manager resizes it an instant before it says so.
+        // That size is not the window's own; the one before it is, and is saved.
+        frame(&mut manager, filled, false, false, 3.0);
+        frame(&mut manager, filled, true, false, 0.01);
+        frame(&mut manager, filled, true, false, 5.0);
+        let storage = saved(&mut manager, saved_window(true, false, filled));
+        assert_eq!(size(&storage), (true, false, Some(normal)));
+        // The rest of the entry is as eframe wrote it.
+        assert_eq!(storage.0[SAVED_WINDOW], saved_window(true, false, normal));
+        // Fullscreen from there, and minimized: still the normal size.
+        frame(&mut manager, egui::vec2(1600.0, 1000.0), true, true, 1.0);
+        let storage = saved(
+            &mut manager,
+            saved_window(true, true, egui::vec2(1600.0, 1000.0)),
+        );
+        assert_eq!(size(&storage), (true, true, Some(normal)));
+
+        // The next start reads the entry back: a session that never leaves the
+        // maximized window still saves the normal size.
+        let mut next = test_manager(&ctx);
+        next.normal_size = NormalSize::restored(Some(&storage));
+        frame(&mut next, normal, false, false, 0.0);
+        frame(&mut next, filled, true, false, 0.01);
+        frame(&mut next, filled, true, false, 9.0);
+        let storage = saved(&mut next, saved_window(true, false, filled));
+        assert_eq!(size(&storage), (true, false, Some(normal)));
+        // Restored, the window is slow to shrink; resized by hand after that,
+        // the new size is the normal one once it has lasted.
+        let resized = egui::vec2(1200.0, 700.0);
+        frame(&mut next, filled, false, false, 1.0);
+        frame(&mut next, normal, false, false, 0.05);
+        frame(&mut next, resized, false, false, 2.0);
+        frame(&mut next, filled, true, false, 2.0);
+        let storage = saved(&mut next, saved_window(true, false, filled));
+        assert_eq!(size(&storage), (true, false, Some(resized)));
+
+        // A window entry in another shape is not this code's to rewrite.
+        let unknown = "(maximized:true,inner_size_points:Some((x:1600.0,y:968.0)),tiled:true)";
+        assert_eq!(saved(&mut next, unknown.into()).0[SAVED_WINDOW], unknown);
+        // Nor is there anything to put in a first session's entry before a
+        // normal size was ever seen.
+        let mut first = test_manager(&ctx);
+        frame(&mut first, filled, true, false, 0.0);
+        let entry = saved_window(true, false, filled);
+        assert_eq!(saved(&mut first, entry.clone()).0[SAVED_WINDOW], entry);
+        assert!(NormalSize::restored(None).settled.is_none());
+        let normal_entry =
+            WindowStorage([(SAVED_WINDOW.to_owned(), saved_window(false, false, normal))].into());
+        assert!(NormalSize::restored(Some(&normal_entry)).settled.is_none());
+    }
+
+    #[test]
+    fn a_minimized_window_does_not_change_the_normal_size() {
+        let mut size = NormalSize::default();
+        let viewport = |inner: egui::Vec2, minimized: bool| egui::ViewportInfo {
+            inner_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, inner)),
+            minimized: Some(minimized),
+            maximized: Some(false),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        size.observe(&viewport(egui::vec2(1081.0, 675.0), false), 0.0);
+        size.observe(&viewport(egui::vec2(1081.0, 675.0), false), 1.0);
+        // Minimized windows report whatever the platform likes, nothing included.
+        size.observe(&viewport(egui::vec2(160.0, 28.0), true), 2.0);
+        size.observe(&viewport(egui::Vec2::ZERO, false), 3.0);
+        size.observe(&viewport(egui::vec2(160.0, 28.0), true), 9.0);
+        assert_eq!(size.settled, Some(egui::vec2(1081.0, 675.0)));
     }
 }
 
