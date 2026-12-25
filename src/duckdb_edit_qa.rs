@@ -98,6 +98,13 @@ impl Rustable {
                     "DuckDB native QA error: {:?}",
                     self.app.error
                 );
+                // A connection opens no table by itself: this one is the capture's subject.
+                if self.app.engine == "DuckDB"
+                    && self.app.pending.is_none()
+                    && self.app.browse.table != "\"main\".\"customers\""
+                {
+                    self.app.open_table("\"main\".\"customers\"".into());
+                }
                 if self.stage == 0 && self.app.pending.is_none() && self.app.table_loaded {
                     assert_eq!(self.app.engine, "DuckDB");
                     assert!(self.app.capabilities.row_edits);

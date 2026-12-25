@@ -97,8 +97,8 @@ impl Rustable {
                     "SQL Server native QA error: {:?}",
                     self.app.error
                 );
-                if self.scene.starts_with("index-")
-                    && self.app.engine == "SQL Server"
+                // A connection opens no table by itself: every scene is of this one.
+                if self.app.engine == "SQL Server"
                     && self.app.pending.is_none()
                     && self.app.browse.table != "[dbo].[customers]"
                 {
