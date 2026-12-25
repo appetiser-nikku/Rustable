@@ -329,6 +329,41 @@ pub fn shortcut_menu_item(
     shortcut_widget(label, shift, key, None, true, None)
 }
 
+/// The width a menu needs for these `shortcut_menu_item` rows: the widest
+/// label, the gap and its shortcut on one line. Off macOS a shortcut is spelled
+/// out ("Ctrl+Shift+Enter") and is far wider than the key artwork, so a width
+/// set for the artwork wraps the label. A menu gives it to `Ui::set_width`.
+pub fn shortcut_menu_width(ui: &egui::Ui, rows: &[(&str, bool, &str)]) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text = |text: String| {
+        ui.painter()
+            .layout_no_wrap(text, font.clone(), egui::Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    // As `shortcut_widget` lays a row out: two points between its parts.
+    let (gap, key_art) = (2.0, 14.0);
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+    let widest = rows
+        .iter()
+        .map(|&(label, shift, key)| {
+            let shortcut = if !mac {
+                text(shortcut(ui.ctx(), shift, key))
+            } else {
+                let keys = if shift { 2.0 } else { 1.0 };
+                let last = if key == "Enter" {
+                    key_art
+                } else {
+                    text(key.to_owned())
+                };
+                keys * (key_art + gap) + last
+            };
+            text(label.to_owned()) + gap + 8.0 + gap + shortcut
+        })
+        .fold(0.0, f32::max);
+    (widest + 2.0 * ui.spacing().button_padding.x).ceil() + 1.0
+}
+
 /// Keep a fixed icon slot so starting a query never shifts toolbar controls.
 pub fn query_run_button(
     label: &'static str,

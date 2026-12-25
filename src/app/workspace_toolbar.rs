@@ -3590,4 +3590,126 @@ mod tests {
             }
         }
     }
+
+    /// The caret beside the Run button: its chevron is the 12-point image on
+    /// the Run button's row.
+    fn run_options_caret(painted: &Painted) -> egui::Pos2 {
+        let row = painted.center("Run current").y;
+        painted
+            .rects
+            .iter()
+            .map(|(rect, _)| *rect)
+            .filter(|rect| (rect.size() - egui::vec2(12.0, 12.0)).length() < 0.1)
+            .filter(|rect| (rect.center().y - row).abs() < 8.0)
+            .max_by(|a, b| a.right().total_cmp(&b.right()))
+            .unwrap_or_else(|| panic!("no Run options caret: {:?}", painted.rects))
+            .center()
+    }
+
+    #[test]
+    fn the_run_options_menu_keeps_every_label_on_one_line() {
+        use egui::os::OperatingSystem as Os;
+        // Where a shortcut is spelled out, and where it is drawn as keys.
+        for os in [Os::Nix, Os::Windows, Os::Mac] {
+            let ctx = egui::Context::default();
+            ctx.set_os(os);
+            let mut app = workspace_app(&ctx);
+            app.show_query();
+            let mut harness = Harness::new(app, ctx, |app, ctx| {
+                app.toolbar(ctx);
+                app.render_workspace_frame(ctx);
+            });
+            let closed = harness.frame(vec![]);
+            assert_eq!(closed.count("Run current"), 1, "{os:?}");
+            assert!(!closed.has("Run all"), "{os:?}");
+            let button = closed.center("Run current");
+            harness.click(run_options_caret(&closed), egui::PointerButton::Primary);
+            let open = harness.frame(vec![]);
+
+            let font = egui::TextStyle::Button.resolve(&harness.ctx.style());
+            let line = harness.ctx.fonts_mut(|fonts| fonts.row_height(&font));
+            let in_menu = |text: &str| {
+                let found: Vec<_> = open
+                    .texts
+                    .iter()
+                    .filter(|(painted, rect)| painted == text && rect.center().y < button.y - 12.0)
+                    .map(|(_, rect)| *rect)
+                    .collect();
+                assert_eq!(found.len(), 1, "{os:?} {text:?}: {:?}", open.texts);
+                found[0]
+            };
+            let rows = [
+                ("Run current", "Ctrl+Enter"),
+                ("Run all", "Ctrl+Shift+Enter"),
+            ];
+            let labels = rows.map(|(label, _)| in_menu(label));
+            for (label, (name, _)) in labels.iter().zip(rows) {
+                // One line of text: a wrapped label is two or three lines high.
+                assert!(label.height() < line * 1.5, "{os:?} {name:?}: {label:?}");
+            }
+            // One above the other, from one left edge.
+            assert!(
+                labels[0].bottom() <= labels[1].top() + 0.5,
+                "{os:?} {labels:?}"
+            );
+            assert!(
+                (labels[0].left() - labels[1].left()).abs() < 0.5,
+                "{os:?} {labels:?}"
+            );
+            if os == Os::Mac {
+                // The keys are artwork there, and the menu is no wider for them.
+                assert!(!open.containing("Ctrl+"), "{:?}", open.texts);
+                continue;
+            }
+            let shortcuts = rows.map(|(_, shortcut)| in_menu(shortcut));
+            for ((label, shortcut), (name, _)) in labels.iter().zip(shortcuts).zip(rows) {
+                assert!(
+                    shortcut.height() < line * 1.5,
+                    "{os:?} {name:?}: {shortcut:?}"
+                );
+                // On the label's own line, clear of it by the gap between them.
+                assert!(
+                    (shortcut.center().y - label.center().y).abs() < 2.0,
+                    "{os:?} {name:?}"
+                );
+                assert!(
+                    shortcut.left() >= label.right() + 8.0,
+                    "{os:?} {name:?}: {label:?} {shortcut:?}"
+                );
+            }
+            // Both shortcuts end at the menu's right edge, and the menu is as wide
+            // as its longest row, not as the window.
+            assert!(
+                (shortcuts[0].right() - shortcuts[1].right()).abs() < 0.5,
+                "{os:?}"
+            );
+            let longest = shortcuts[1].right() - labels[1].left();
+            assert!(longest < 240.0, "{os:?}: {longest}");
+            assert!(
+                shortcuts[1].left() - labels[1].right() < 16.0,
+                "{os:?}: a row wider than its label, gap and shortcut"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sql_editors_file_menu_keeps_every_label_on_one_line() {
+        let ctx = egui::Context::default();
+        let mut app = workspace_app(&ctx);
+        app.show_query();
+        let mut harness = Harness::new(app, ctx, |app, ctx| {
+            app.toolbar(ctx);
+            app.render_workspace_frame(ctx);
+        });
+        let closed = harness.frame(vec![]);
+        harness.click(closed.center("File"), egui::PointerButton::Primary);
+        let open = harness.frame(vec![]);
+        let font = egui::TextStyle::Button.resolve(&harness.ctx.style());
+        let line = harness.ctx.fonts_mut(|fonts| fonts.row_height(&font));
+        for label in ["Save SQL", "Open SQL…", "Save SQL As…"] {
+            assert_eq!(open.count(label), 1, "{label:?}: {:?}", open.texts);
+            let rect = open.texts.iter().find(|(text, _)| text == label).unwrap().1;
+            assert!(rect.height() < line * 1.5, "{label:?}: {rect:?}");
+        }
+    }
 }

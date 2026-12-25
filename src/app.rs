@@ -6439,7 +6439,16 @@ impl Rustable {
                         egui::Popup::menu(&caret)
                             .frame(egui::Frame::popup(ui.style()).inner_margin(4.0))
                             .show(|ui| {
-                                ui.set_width(140.0);
+                                // A fixed width, as wide as the rows: a narrower
+                                // one wraps their labels, and a menu left to
+                                // itself offers most of the window.
+                                ui.set_width(
+                                    crate::icons::shortcut_menu_width(
+                                        ui,
+                                        &[("Run current", false, "Enter"), ("Run all", true, "Enter")],
+                                    )
+                                    .max(140.0),
+                                );
                                 ui.spacing_mut().interact_size.y = 20.0;
                                 ui.spacing_mut().item_spacing.y = 1.0;
                                 if ui
