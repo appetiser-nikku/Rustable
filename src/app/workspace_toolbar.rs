@@ -1,7 +1,7 @@
 //! Workspace toolbar pieces: the connection bar's parts, the Settings menu,
 //! the unsaved-changes row, the sidebar's show/hide controls, the message
 //! shown in place of a workspace whose connection could not be established,
-//! and the SQL editor a workspace with nothing else to show starts on.
+//! and the SQL editor a connection opens on.
 use super::*;
 
 const SIDEBAR_STRIP_WIDTH: f32 = 28.0;
@@ -746,12 +746,12 @@ impl Rustable {
         }
     }
 
-    /// A connection that has opened, or a database just chosen on it, never
-    /// leaves the empty state on screen: with no table open it shows a SQL
-    /// editor, with the keyboard in it. That is an editor already open, the
-    /// one shown last or else the first; with none open, the draft kept for
-    /// this connection if there is one, and an empty editor otherwise. A
-    /// workspace without SQL editors is left alone.
+    /// A connection opens on a SQL editor with the keyboard in it, and on no
+    /// table. A database just chosen on it ends the same way while no table
+    /// is open. The editor is one already open, the one shown last or else
+    /// the first; with none open, the draft kept for this connection if
+    /// there is one, and an empty editor otherwise. A workspace without SQL
+    /// editors is left alone.
     pub(super) fn start_on_editor(&mut self) {
         if !self.has_query_tabs()
             || !self.table_tabs.is_empty()
@@ -2732,6 +2732,11 @@ mod tests {
         assert!(harness.app.connect_attempt.is_none());
         let painted = harness.frame(vec![]);
         assert!(!painted.containing("Can't open") && painted.has("Items"));
+        // It opens as any connection does: on a SQL editor, its table listed.
+        let app = &harness.app;
+        assert!(app.view == View::Query && app.tabs[app.tab].open);
+        assert!(app.table_tabs.is_empty() && app.status == "Connected");
+        assert!(painted.has("listings") && painted.has("SQL Query 1"));
     }
 
     /// A workspace on a SQLite file made by `schema`, connected and at rest.
@@ -2749,8 +2754,9 @@ mod tests {
         app.dispatch(Command::Open(Some(path)), Pending::Connect(None));
         settle(&mut app);
         assert!(app.error.is_none(), "{:?}", app.error);
-        // The first table's rows, where there is a table.
-        settle(&mut app);
+        // Connecting was all that was asked of the database: no reply came
+        // after it, so no table's rows were sent for.
+        assert!(app.status == "Connected" && !app.table_loaded);
         let harness = Harness::new(app, ctx, |app, ctx| {
             app.toolbar(ctx);
             app.render_workspace_frame(ctx);
@@ -2808,15 +2814,220 @@ mod tests {
         assert_eq!(harness.app.tabs[tab].sql, "select 1");
     }
 
+    const TABLES: &str = "CREATE TABLE listings(id INTEGER PRIMARY KEY, title TEXT);
+        INSERT INTO listings VALUES(1, 'Acme'), (2, 'Borealis');
+        CREATE TABLE owners(id INTEGER PRIMARY KEY);";
+
+    /// The sidebar's row for a table is filled: that table is the one open.
+    fn highlighted(painted: &Painted, table: &str) -> bool {
+        // The sidebar is at the window's left: its label is the leftmost.
+        let label = painted
+            .texts
+            .iter()
+            .filter(|(text, _)| text == table)
+            .map(|(_, rect)| *rect)
+            .min_by(|a, b| a.left().total_cmp(&b.left()))
+            .unwrap_or_else(|| panic!("{table:?} is not listed: {:?}", painted.texts));
+        painted.rects.iter().any(|(rect, _)| {
+            (rect.height() - 22.0).abs() < 0.1
+                && rect.contains(label.center())
+                && rect.left() < label.left()
+        })
+    }
+
     #[test]
-    fn a_connection_with_a_table_opens_that_table_and_no_editor() {
-        let (_directory, mut harness) =
-            opened("CREATE TABLE listings(id INTEGER PRIMARY KEY)", |_| {});
+    fn a_connection_with_tables_opens_on_an_empty_editor_and_on_none_of_them() {
+        let (_directory, mut harness) = opened(TABLES, |_| {});
         let app = &harness.app;
-        assert!(app.view == View::Data && app.browse.table == "listings");
-        assert_eq!((app.table_tabs.len(), open_editors(app)), (1, 0));
+        assert!(app.view == View::Query && app.pending.is_none());
+        assert!(app.table_tabs.is_empty() && app.browse.table.is_empty());
+        assert!(app.table.rows.is_empty() && app.columns.is_empty());
+        assert_eq!((app.tabs.len(), open_editors(app)), (1, 1));
+        assert!(app.tabs[app.tab].sql.is_empty());
         let painted = harness.frame(vec![]);
-        assert!(painted.has("listings") && !painted.has("SQL Query 1"));
+        // Its tables are listed, none as the one open; the editor is what shows.
+        for table in ["listings", "owners"] {
+            assert_eq!(painted.count(table), 1, "{table}: {:?}", painted.texts);
+            assert!(!highlighted(&painted, table), "{table}");
+        }
+        assert!(painted.has("SQL Query 1"), "{:?}", painted.texts);
+        assert!(!painted.has("Your results will appear here") && !painted.has("Acme"));
+        // No click first: what is typed goes into the editor.
+        assert!(harness.ctx.memory(|memory| memory.focused().is_some()));
+        harness.frame(typed("select 1"));
+        assert_eq!(harness.app.tabs[harness.app.tab].sql, "select 1");
+        assert!(harness.app.pending.is_none() && !harness.app.table_loaded);
+
+        // A table is loaded when the user opens it, and then it is the one marked.
+        harness.app.open_table("listings".into());
+        assert!(matches!(harness.app.pending, Some(Pending::Table)));
+        settle(&mut harness.app);
+        harness.frame(vec![]);
+        let painted = harness.frame(vec![]);
+        assert!(harness.app.view == View::Data && harness.app.table.rows.len() == 2);
+        assert!(highlighted(&painted, "listings") && !highlighted(&painted, "owners"));
+        assert!(painted.has("Borealis"), "{:?}", painted.texts);
+        // The editor it started on is still open, with what was typed.
+        assert_eq!((harness.app.tabs.len(), open_editors(&harness.app)), (1, 1));
+        assert_eq!(harness.app.tabs[0].sql, "select 1");
+    }
+
+    #[test]
+    fn the_draft_kept_for_a_connection_is_shown_in_place_of_its_first_table() {
+        let (_directory, mut harness) = opened(TABLES, |app| {
+            let mut draft = QueryTab::new("select 7".into());
+            draft.open = false;
+            app.window_recovery.push(draft);
+        });
+        let app = &harness.app;
+        assert!(app.view == View::Query && app.window_recovery.is_empty());
+        assert!(app.table_tabs.is_empty() && app.browse.table.is_empty());
+        assert_eq!((app.tabs.len(), open_editors(app)), (1, 1));
+        assert_eq!(app.tabs[0].sql, "select 7");
+        // Shown, with the keyboard in it, and not run.
+        assert!(app.tabs[0].results.is_empty() && app.tabs[0].executed_sql.is_none());
+        let painted = harness.frame(vec![]);
+        assert!(!highlighted(&painted, "listings") && !highlighted(&painted, "owners"));
+        assert!(harness.ctx.memory(|memory| memory.focused().is_some()));
+    }
+
+    /// A reply that a connection has opened, handed to the app where it reads
+    /// the worker's replies. No server is used.
+    fn connected(app: &mut Rustable, engine: &str, tables: &[&str]) {
+        let (sender, receiver) = mpsc::channel();
+        app.worker.rx = receiver;
+        app.pending = Some(Pending::Connect(None));
+        sender
+            .send(Ok(Payload::Connected {
+                context: None,
+                capabilities: Default::default(),
+                dialect: crate::sql::Dialect::for_engine(engine),
+                engine: engine.into(),
+                label: format!("Acme local {engine}"),
+                database: Some("acme".into()),
+                objects: tables.iter().map(|name| table(name)).collect(),
+                schemas: Default::default(),
+            }))
+            .unwrap();
+        app.poll();
+    }
+
+    #[test]
+    fn no_engine_opens_a_table_or_asks_for_its_rows_when_it_connects() {
+        let engines = [
+            "PostgreSQL",
+            "MySQL",
+            "MariaDB",
+            "SingleStore",
+            "SQL Server",
+            "DuckDB",
+            "SQLite",
+            "ClickHouse",
+            "Snowflake",
+        ];
+        for engine in engines {
+            let ctx = egui::Context::default();
+            let mut app = workspace_app(&ctx);
+            app.child_window = true;
+            connected(&mut app, engine, &["listings", "owners", "parcels"]);
+            assert_eq!(app.engine, engine);
+            // Nothing was sent after the connect: a table's rows would be pending.
+            assert!(app.pending.is_none(), "{engine}");
+            assert!(app.status == "Connected" && !app.table_loaded, "{engine}");
+            assert!(app.view == View::Query, "{engine}");
+            assert!(
+                app.table_tabs.is_empty() && app.browse.table.is_empty(),
+                "{engine}"
+            );
+            assert_eq!((app.tabs.len(), open_editors(&app)), (1, 1), "{engine}");
+            assert!(
+                app.tabs[app.tab].sql.is_empty() && app.tabs[app.tab].focus_editor,
+                "{engine}"
+            );
+            assert_eq!(app.objects.len(), 3, "{engine}");
+        }
+    }
+
+    #[test]
+    fn a_connection_that_asks_for_its_database_shows_no_table_under_the_picker() {
+        let ctx = egui::Context::default();
+        let mut app = workspace_app(&ctx);
+        app.child_window = true;
+        let blank = crate::connection::PostgresConfig {
+            database: String::new(),
+            ..Default::default()
+        };
+        app.navigator = navigator::Navigator::new(Some(&Command::OpenPostgres(blank)));
+        // Connected to the server's own database, which has tables.
+        connected(&mut app, "PostgreSQL", &["listings", "owners"]);
+        assert!(app.navigator.open && app.navigator.temporary);
+        assert!(app.pending.is_none() && app.view == View::Query);
+        assert!(app.table_tabs.is_empty() && app.browse.table.is_empty());
+        assert_eq!(open_editors(&app), 1);
+        // The pick asks for a workspace in this one's place. That one opens
+        // as every connection does, which the test above covers.
+        app.open_database_workspace("atlas".into());
+        assert_eq!(app.take_window_requests().len(), 1);
+        assert!(app.replaced_on_database_pick() && app.pending.is_none());
+    }
+
+    #[test]
+    fn a_connection_opened_again_in_a_workspace_keeps_the_editors_that_were_open() {
+        // The workspace had a table and two editors open, the second on screen.
+        let (directory, mut harness) = opened(TABLES, |_| {});
+        harness.frame(typed("select 1"));
+        harness.app.open_table("listings".into());
+        settle(&mut harness.app);
+        harness.app.new_tab();
+        harness.frame(vec![]);
+        harness.frame(typed("select 2"));
+        let app = &harness.app;
+        assert!(app.view == View::Query && app.tab == 1 && app.table_tabs.len() == 1);
+        let ids: Vec<_> = app.tabs.iter().map(|tab| tab.id).collect();
+
+        // The same file opened again in it, as File > Open does: a new session.
+        let reopen = |app: &mut Rustable| {
+            let path = directory.path().join("acme.db");
+            app.dispatch(Command::Open(Some(path)), Pending::Connect(None));
+            assert!(matches!(app.pending, Some(Pending::Connect(_))));
+            settle(app);
+            assert!(app.error.is_none(), "{:?}", app.error);
+            assert!(app.status == "Connected" && !app.table_loaded);
+        };
+        reopen(&mut harness.app);
+        // The editors are as they were, the one on screen still on screen with
+        // the keyboard, and none was added. A table tab belongs to the session
+        // it was loaded in, as before: it is not carried over, and no table is
+        // opened in its place.
+        let app = &harness.app;
+        assert_eq!(app.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(), ids);
+        assert_eq!(
+            app.tabs
+                .iter()
+                .map(|tab| (tab.sql.as_str(), tab.open))
+                .collect::<Vec<_>>(),
+            [("select 1", true), ("select 2", true)]
+        );
+        assert!(app.view == View::Query && app.tab == 1);
+        assert!(app.table_tabs.is_empty() && app.browse.table.is_empty());
+        harness.frame(typed(" -- acme"));
+        assert!(harness.app.tabs[1].sql.contains("-- acme"));
+
+        // With a table on screen when it happens, the editor shown last comes
+        // back in the table's place, with the keyboard.
+        harness.app.open_table("owners".into());
+        settle(&mut harness.app);
+        harness.frame(vec![]);
+        assert!(harness.app.view == View::Data && harness.app.active_table_tab.is_some());
+        reopen(&mut harness.app);
+        let app = &harness.app;
+        assert!(app.view == View::Query && app.tab == 1 && app.table_tabs.is_empty());
+        assert_eq!((app.tabs.len(), open_editors(app)), (2, 2));
+        harness.frame(vec![]);
+        let painted = harness.frame(typed(" local"));
+        assert!(harness.app.tabs[1].sql.contains(" local"));
+        assert_eq!(harness.app.tabs[0].sql, "select 1");
+        assert!(!painted.has("Your results will appear here"));
     }
 
     #[test]

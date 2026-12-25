@@ -602,6 +602,10 @@ mod tests {
         );
         wait(&mut app);
         assert!(app.error.is_none(), "{:?}", app.error);
+        // A connection opens no table by itself: these tests edit this one.
+        app.open_table("t".into());
+        wait(&mut app);
+        assert!(app.error.is_none(), "{:?}", app.error);
         app.safe = false;
         app.view = View::Data;
         (ctx, file, app)

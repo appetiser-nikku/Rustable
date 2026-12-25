@@ -896,6 +896,14 @@ impl Rustable {
     pub(crate) fn connection_list_mut(&mut self) -> &mut crate::connection_profiles::ListOptions {
         &mut self.prefs.connection_list
     }
+    /// A connection opens no table by itself. A test whose subject is a
+    /// table on screen opens the first one, as a click in the sidebar would.
+    #[cfg(test)]
+    pub(crate) fn open_first_table_for_test(&mut self) {
+        if let Some(object) = self.objects.first() {
+            self.open_table(object.name.clone());
+        }
+    }
     #[cfg(test)]
     pub(crate) fn stage_change_for_test(&mut self) {
         self.changes.push(Change::Cell {
@@ -2346,12 +2354,12 @@ impl Rustable {
                         // No database was chosen in the profile: ask first.
                         self.navigator.temporary = true;
                         self.open_navigator(true);
-                    } else if let Some(object) = self.objects.first() {
-                        self.open_table(object.name.clone());
                     }
                     if std::mem::take(&mut self.show_recovered_on_connect) {
                         self.show_query();
                     }
+                    // No table is opened here, so none of its rows are asked for:
+                    // the workspace starts on a SQL editor.
                     self.start_on_editor();
                 }
                 Ok(Payload::Table {
@@ -16914,7 +16922,10 @@ mod session_window_tests {
         let mut restarted = Rustable::with_launcher_preferences(&ctx, live_prefs);
         let mut recovered = restarted.new_window(&ctx, request(42));
         wait(&mut recovered);
-        recovered.open_sql();
+        // The draft kept for the connection is the editor it opens on, and no
+        // table is opened beside it.
+        assert!(recovered.view == View::Query && recovered.tabs[recovered.tab].open);
+        assert!(recovered.table_tabs.is_empty() && recovered.browse.table.is_empty());
         assert_eq!(recovered.tabs.len(), 1);
         assert_eq!(recovered.tabs[0].sql, "SELECT 'unsent'");
         root.archive_window(child);
@@ -16925,12 +16936,16 @@ mod session_window_tests {
         let other = root.new_window(&ctx, request(43));
         assert!(other.window_recovery.is_empty());
         let mut child = root.new_window(&ctx, request(42));
-        wait(&mut child);
+        // Kept aside until the connection opens, then shown and not run.
         assert!(!child.tabs.iter().any(|tab| tab.open));
-        child.open_sql();
+        assert_eq!(child.window_recovery.len(), 1);
+        wait(&mut child);
+        assert!(child.view == View::Query && child.window_recovery.is_empty());
         assert_eq!(child.tabs.len(), 1);
+        assert!(child.tabs[0].open && child.tabs[0].focus_editor);
         assert_eq!(child.tabs[0].sql, "SELECT 'unsent'");
         assert!(child.tabs.iter().all(|tab| tab.results.is_empty()));
+        assert!(child.status == "Connected" && !child.table_loaded);
     }
 
     #[test]
@@ -16976,7 +16991,12 @@ mod session_window_tests {
                 .any(|object| object.name == "customers")
         );
         assert_ne!(root.tabs[0].id, child.tabs[0].id);
-        assert!(child.tabs.iter().all(|tab| !tab.open));
+        // Each opened on an empty SQL editor of its own, and on no table.
+        for app in [&root, &child] {
+            assert!(app.view == View::Query && app.tabs.len() == 1);
+            assert!(app.tabs[0].open && app.tabs[0].sql.is_empty());
+            assert!(app.table_tabs.is_empty() && app.browse.table.is_empty());
+        }
         child.tabs[0].saved("/tmp/window-query.sql".into(), "SELECT 1;".into());
         child.tabs[0].sql = "SELECT 'recover this';".into();
         child.tabs[0].refresh_dirty();

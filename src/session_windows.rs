@@ -3219,6 +3219,11 @@ mod launcher_tests {
         // those would read the others' replies whether or not a worker woke the
         // window, as many of them as the load on the machine left time for.
         harness.settle();
+        // It shows a table, as it did when a connection opened one by itself:
+        // the SQL editor it starts on has a caret, which blinks.
+        let shown = harness.manager.windows[0].app.as_mut().unwrap();
+        shown.open_first_table_for_test();
+        harness.settle();
         for (title, connection) in rejected_requests() {
             harness.open_demo(title);
             harness.manager.windows.last_mut().unwrap().request = Some(WindowRequest {
