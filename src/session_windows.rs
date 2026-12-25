@@ -3802,8 +3802,9 @@ mod launcher_tests {
             play(&mut harness, click(maximize.center())),
             [egui::ViewportCommand::Maximized(true)]
         );
-        // The empty stretch before Safe mode: a drag moves the window.
-        let empty = egui::pos2(bar.left() + 60.0, bar.center().y);
+        // The empty stretch between Refresh and the pill: a drag moves the window.
+        let lead = bar.left() + 8.0 + 2.0 * crate::title_bar::ITEM.x;
+        let empty = egui::pos2(lead + 40.0, bar.center().y);
         let drag = vec![
             egui::Event::PointerMoved(empty),
             press(empty, true),
@@ -3823,7 +3824,8 @@ mod launcher_tests {
             [egui::ViewportCommand::Maximized(true)]
         );
         // A drag that starts on the pill, or on a button, moves nothing.
-        for start in [bar.center(), settings_in(bar)] {
+        let refresh = egui::pos2(lead - crate::title_bar::ITEM.x / 2.0, bar.center().y);
+        for start in [bar.center(), settings_in(bar), refresh] {
             let drag = vec![
                 egui::Event::PointerMoved(start),
                 press(start, true),

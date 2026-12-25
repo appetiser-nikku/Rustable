@@ -1027,11 +1027,12 @@ Right-click to inspect or remove individual changes",
         });
     }
 
-    /// The toolbar as the window's title bar: Safe mode and Refresh before the
-    /// connection bar, a pill at the bar's centre, then the pane toggles and
-    /// Settings before the window buttons. Returns false when the window is
-    /// too narrow for that: the bar then only names the connection, and the
-    /// toolbar row follows under it as it is without a title bar of the app's.
+    /// The toolbar as the window's title bar: Safe mode and Refresh at the
+    /// bar's far left, the connection bar as a pill at its centre, then the
+    /// pane toggles and Settings before the window buttons. Returns false
+    /// when the window is too narrow for that: the bar then only names the
+    /// connection, and the toolbar row follows under it as it is without a
+    /// title bar of the app's.
     pub(super) fn title_bar_toolbar(
         &mut self,
         ctx: &egui::Context,
@@ -1068,11 +1069,11 @@ Right-click to inspect or remove individual changes",
             } else {
                 0.0
             };
+            // Safe mode and Refresh start the bar. The pill never reaches them,
+            // and what lies between them and the pill is empty bar.
+            let lead = row(area.left() + 8.0, 2.0);
             let slot = PillSlot {
-                span: egui::Rangef::new(
-                    area.left() + 8.0 + 2.0 * item.x + 8.0,
-                    trail.left() - 8.0 - cancel,
-                ),
+                span: egui::Rangef::new(lead.right() + 8.0, trail.left() - 8.0 - cancel),
                 center: full.center(),
                 target: (full.width() * 0.38).min(600.0),
             };
@@ -1080,7 +1081,7 @@ Right-click to inspect or remove individual changes",
             bar.take(pill.with_max_x(pill.right() + cancel));
             // Without a connection only Settings and the bar can act.
             let unreachable = self.connection_unreachable();
-            bar.items(ui, row(pill.left() - 8.0 - 2.0 * item.x, 2.0), |ui| {
+            bar.items(ui, lead, |ui| {
                 if unreachable {
                     ui.disable();
                 }
@@ -3355,6 +3356,14 @@ mod tests {
             .0
     }
 
+    /// The bar between Safe mode and Refresh, which start it, and the pill.
+    fn lead_stretch(bar: egui::Rect, pill: egui::Rect) -> egui::Rangef {
+        egui::Rangef::new(
+            bar.left() + 8.0 + 2.0 * crate::title_bar::ITEM.x,
+            pill.left(),
+        )
+    }
+
     /// The window buttons end the bar, each drawn where it answers.
     fn assert_window_buttons(painted: &Painted, bar: egui::Rect, context: &str) {
         let icons = bar_icons(painted, bar);
@@ -3416,19 +3425,32 @@ mod tests {
                 );
                 assert!(pill.contains(painted.center(text)), "width {width}: {text}");
             }
-            // Safe mode and Refresh before the pill; the database button's two
-            // icons in it; the pane toggles and Settings after it; then the
-            // window buttons.
+            // Safe mode and Refresh at the bar's far left, after its padding;
+            // the database button's two icons in the pill; the pane toggles
+            // and Settings after it; then the window buttons.
             let icons = bar_icons(&painted, bar);
             assert_eq!(icons.len(), 10, "width {width}: {icons:?}");
             let item = crate::title_bar::ITEM;
             for (index, icon) in icons[..2].iter().enumerate() {
-                let center = pill.left() - 8.0 - item.x * (1.5 - index as f32);
+                let center = bar.left() + 8.0 + item.x * (0.5 + index as f32);
                 assert!(
                     (icon.center().x - center).abs() < 0.6,
                     "width {width}: {icon:?}"
                 );
             }
+            // Nothing is drawn between Refresh and the pill.
+            let stretch = lead_stretch(bar, pill);
+            assert!(stretch.span() >= 8.0, "width {width}: {stretch:?}");
+            let between = |rect: &egui::Rect| {
+                bar.contains(rect.center()) && stretch.contains(rect.center().x)
+            };
+            assert!(
+                !painted.images.iter().any(between)
+                    && !painted.texts.iter().any(|(_, rect)| between(rect)),
+                "width {width}: {:?} {:?}",
+                painted.images,
+                painted.texts
+            );
             assert!(icons[2..4].iter().all(|icon| pill.contains_rect(*icon)));
             let buttons = crate::title_bar::window_buttons_at(bar);
             for (index, icon) in icons[4..7].iter().enumerate() {
@@ -3488,7 +3510,20 @@ mod tests {
                 icons[1].right() < pill.left() && pill.right() < icons[4].left(),
                 "width {width}"
             );
-            assert!(icons[0].left() >= bar.left(), "width {width}");
+            // Safe mode and Refresh keep their place at the bar's far left, and
+            // the pill stops short of them however far it slides.
+            let item = crate::title_bar::ITEM;
+            for (index, icon) in icons[..2].iter().enumerate() {
+                let center = bar.left() + 8.0 + item.x * (0.5 + index as f32);
+                assert!(
+                    (icon.center().x - center).abs() < 0.6,
+                    "width {width}: {icon:?}"
+                );
+            }
+            assert!(
+                lead_stretch(bar, pill).span() >= 8.0 - 0.1,
+                "width {width}: {pill:?}"
+            );
             assert_window_buttons(&painted, bar, &format!("width {width}"));
             width -= 20.0;
         }
@@ -3503,6 +3538,60 @@ mod tests {
             "{} of {uncut}",
             name_width(&painted)
         );
+    }
+
+    #[test]
+    fn the_bar_between_refresh_and_the_pill_moves_the_window() {
+        let ctx = egui::Context::default();
+        let mut harness = title_bar(acme(&ctx, "Acme local MySQL"), ctx, 1280.0);
+        let painted = harness.frame(vec![]);
+        let bar = bar(&harness);
+        let stretch = lead_stretch(bar, pill(&painted));
+        assert!(stretch.span() > 100.0, "{stretch:?}");
+        // The frames of a press at a point and a move away with the button
+        // held, as the window's host runs them, and the commands they sent.
+        let mut drag = |from: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let moved = |step: f32| egui::Event::PointerMoved(from + egui::vec2(12.0 * step, 4.0));
+            let mut commands = Vec::new();
+            let steps = [moved(0.0), button(true), moved(1.0), moved(2.0), moved(3.0)];
+            for event in steps.into_iter().chain([button(false)]) {
+                harness.time += 0.05;
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, harness.size)),
+                    time: Some(harness.time),
+                    events: vec![event],
+                    ..Default::default()
+                };
+                crate::title_bar::release_pointer(&harness.ctx, &mut raw);
+                let (app, render) = (&mut harness.app, harness.render);
+                let output = harness.ctx.run(raw, |ctx| render(app, ctx));
+                commands.extend(
+                    output.viewport_output[&egui::ViewportId::ROOT]
+                        .commands
+                        .iter()
+                        .cloned(),
+                );
+            }
+            commands
+        };
+        for x in [stretch.min + 4.0, stretch.center(), stretch.max - 4.0] {
+            assert_eq!(
+                drag(egui::pos2(x, bar.center().y)),
+                [egui::ViewportCommand::StartDrag],
+                "at {x} of {stretch:?}"
+            );
+        }
+        // A press on Refresh or on the pill is its own.
+        let refresh = bar.left() + 8.0 + 1.5 * crate::title_bar::ITEM.x;
+        for x in [refresh, stretch.max + 4.0] {
+            assert_eq!(drag(egui::pos2(x, bar.center().y)), [], "at {x}");
+        }
     }
 
     #[test]
@@ -3563,6 +3652,11 @@ mod tests {
         assert!(painted.has("Not connected") && painted.has("Amber local MySQL"));
         let icons = bar_icons(&painted, bar);
         assert_eq!(icons.len(), 8, "{icons:?}");
+        // Safe mode and Refresh are where they are with a connection, switched off.
+        for (index, icon) in icons[..2].iter().enumerate() {
+            let center = bar.left() + 8.0 + crate::title_bar::ITEM.x * (0.5 + index as f32);
+            assert!((icon.center().x - center).abs() < 0.6, "{icon:?}");
+        }
         assert_window_buttons(&painted, bar, "failed");
         let inspector = harness.app.inspector;
         harness.click(icons[3].center(), egui::PointerButton::Primary);
