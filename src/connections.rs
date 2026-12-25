@@ -1435,6 +1435,60 @@ impl Rustable {
         let empty = self.prefs.saved_connections.profiles.is_empty()
             && self.prefs.saved_connections.groups.is_empty()
             && self.connection_manager.draft.is_none();
+        // No connection is on screen: the window's title bar names the app, and
+        // Settings stands in it and not a second time under the list or the tiles.
+        let own_title_bar = crate::title_bar::own(ctx);
+        if own_title_bar {
+            crate::title_bar::show(ctx, |ui, bar| {
+                bar.caption(ui, "Rustable");
+                let area = bar.rect();
+                let item = crate::title_bar::ITEM;
+                let place = egui::Rect::from_min_size(
+                    egui::pos2(area.right() - item.x, area.center().y - item.y / 2.0),
+                    item,
+                );
+                bar.items(ui, place, |ui| {
+                    let settings = crate::icons::button(ui, "sliders-horizontal", item, false)
+                        .on_hover_text("Settings");
+                    // The shared icon button names this icon "Options"; here it is Settings.
+                    settings.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            ui.is_enabled(),
+                            "Settings",
+                        )
+                    });
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(egui::Id::new("connection-settings-button"), settings.rect)
+                    });
+                    egui::Popup::menu(&settings).show(|ui| {
+                        if empty {
+                            // Nothing else on the welcome screen leads to it.
+                            if ui.button("New group").clicked() {
+                                action = Some(Action::AddGroup);
+                                ui.close();
+                            }
+                            ui.separator();
+                        }
+                        #[cfg(unix)]
+                        if self.matrix_connector_available() {
+                            if self.matrix_connection_button(ui) {
+                                ui.close();
+                            }
+                            ui.separator();
+                        }
+                        if ui.button("Settings…").clicked() {
+                            self.settings_open = true;
+                            ui.close();
+                        }
+                        if crate::title_bar::system_item(ui, &mut self.prefs.system_title_bar) {
+                            self.shared_preferences_dirty = true;
+                        }
+                    });
+                });
+            });
+        }
         if !empty {
             // The saved connections: a column the height of the manager at its left
             // edge, which is the strip's right edge when connections are open.
@@ -1681,6 +1735,7 @@ impl Rustable {
                     if ui.add_enabled(self.connection_manager.transfer.is_none(), egui::Button::new("Export…")).on_disabled_hover_text(TRANSFER_BUSY).clicked() { export = Some(None); ui.close(); }
                     }
                     });
+                    if !own_title_bar {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let settings = list_icon_button(ui, "sliders-horizontal", "Settings");
                         #[cfg(test)]
@@ -1692,8 +1747,10 @@ impl Rustable {
                                 ui.separator();
                             }
                             if ui.button("Settings…").clicked() { self.settings_open = true; ui.close(); }
+                            if crate::title_bar::system_item(ui, &mut self.prefs.system_title_bar) { self.shared_preferences_dirty = true; }
                         });
                     });
+                    }
                     });
                 });
             #[cfg(test)]
@@ -1768,7 +1825,7 @@ impl Rustable {
                     let button_width = |ui: &egui::Ui, label: &str| ui.painter().layout_no_wrap(label.to_owned(), egui::TextStyle::Button.resolve(ui.style()), Color32::PLACEHOLDER).size().x + 2.0 * ui.spacing().button_padding.x;
                     // The Settings button ends the row, a square as tall as the text buttons.
                     let button_height = (ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y).max(ui.spacing().interact_size.y);
-                    let buttons = egui::vec2(button_width(ui, &all_types) + 8.0 + if cfg!(target_arch = "wasm32") { 0.0 } else { button_width(ui, "Import…") + 8.0 } + button_height, button_height);
+                    let buttons = egui::vec2(button_width(ui, &all_types) + 8.0 + if cfg!(target_arch = "wasm32") { 0.0 } else { button_width(ui, "Import…") + 8.0 } + button_height - if own_title_bar { 8.0 + button_height } else { 0.0 }, button_height);
                     let heading = egui::FontId::new(WELCOME_HEADING, egui::TextStyle::Heading.resolve(ui.style()).family);
                     let line = egui::FontId::new(WELCOME_LINE, egui::TextStyle::Body.resolve(ui.style()).family);
                     let height = WELCOME_MARK + 20.0 + ui.fonts_mut(|fonts| fonts.row_height(&heading) + 14.0 + fonts.row_height(&line)) + 30.0 + tiles_height + 28.0 + buttons.y;
@@ -1811,6 +1868,7 @@ impl Rustable {
                             // The list footer's Settings button and its menu, for want of a
                             // footer. New group joins the menu here: nothing else on this
                             // screen leads to it while no connection is saved.
+                            if !own_title_bar {
                             let settings = framed_icon_button(ui, "sliders-horizontal", "Settings", button_height);
                             #[cfg(test)]
                             ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("connection-settings-button"), settings.rect));
@@ -1820,7 +1878,9 @@ impl Rustable {
                                 #[cfg(unix)]
                                 if self.matrix_connector_available() && self.matrix_connection_button(ui) { ui.close(); }
                                 if ui.button("Settings…").clicked() { self.settings_open = true; ui.close(); }
+                                if crate::title_bar::system_item(ui, &mut self.prefs.system_title_bar) { self.shared_preferences_dirty = true; }
                             });
+                            }
                         });
                     });
                     #[cfg(test)]
@@ -10107,5 +10167,131 @@ mod tests {
         assert!(app.objects.iter().any(|object| object.name == "customers"));
         assert!(Arc::ptr_eq(&original, &app.tabs[app.tab].grid));
         assert_eq!(app.tabs[app.tab].sql, "DROP TABLE customers;");
+    }
+
+    /// The manager as the window's host draws it where the app draws the
+    /// window's title bar.
+    fn title_bar_frame(
+        ctx: &egui::Context,
+        app: &mut Rustable,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                crate::title_bar::set(ctx, true, true);
+                app.connections_window(ctx)
+            },
+        )
+    }
+
+    #[test]
+    fn settings_stands_in_the_title_bar_and_not_a_second_time_under_it() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.connections = true;
+        let click = |ctx: &egui::Context, app: &mut Rustable, pos: egui::Pos2| {
+            for pressed in [true, false] {
+                title_bar_frame(
+                    ctx,
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            title_bar_frame(ctx, app, vec![])
+        };
+        let settings_icons = |ctx: &egui::Context, output: &egui::FullOutput| {
+            let Ok(egui::load::TexturePoll::Ready { texture }) = ctx.try_load_texture(
+                "bytes://lucide/sliders-horizontal.svg",
+                egui::TextureOptions::LINEAR,
+                egui::load::SizeHint::Width(18),
+            ) else {
+                panic!("the Settings icon is drawn")
+            };
+            output
+                .shapes
+                .iter()
+                .filter(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == texture.id)
+                })
+                .count()
+        };
+        // The welcome screen: the bar spans the window and names the app.
+        for _ in 0..3 {
+            title_bar_frame(&ctx, &mut app, vec![]);
+        }
+        let output = title_bar_frame(&ctx, &mut app, vec![]);
+        assert!(painted_text(&output, "Welcome to Rustable").is_some());
+        let bar = crate::title_bar::bar_rect(&ctx).expect("the title bar");
+        assert_eq!(
+            bar,
+            egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, crate::title_bar::HEIGHT)
+            )
+        );
+        let caption = painted_text(&output, "Rustable").expect("the app's name");
+        assert!((caption.x - 700.0).abs() < 1.0 && bar.contains(caption));
+        // One Settings button, in the bar; Import still ends the row of buttons.
+        let settings = test_rect(&ctx, "connection-settings-button");
+        assert!(bar.contains_rect(settings), "{settings:?}");
+        assert_eq!(settings_icons(&ctx, &output), 1);
+        assert!(painted_text(&output, "Import…").is_some());
+        // Its menu keeps what the welcome screen's own button offered.
+        let output = click(&ctx, &mut app, settings.center());
+        for label in ["New group", "Settings…", "Use the system title bar"] {
+            assert!(painted_text(&output, label).is_some(), "{label}");
+        }
+        let item = painted_text(&output, "Settings…").unwrap();
+        click(&ctx, &mut app, item);
+        assert!(app.settings_open);
+        app.settings_open = false;
+        let output = click(&ctx, &mut app, settings.center());
+        click(&ctx, &mut app, painted_text(&output, "New group").unwrap());
+        assert_eq!(app.prefs.saved_connections.groups.len(), 1);
+
+        // With something to list: the list's foot has New and no Settings.
+        title_bar_frame(&ctx, &mut app, vec![]);
+        let output = title_bar_frame(&ctx, &mut app, vec![]);
+        assert!(painted_text(&output, "Welcome to Rustable").is_none());
+        assert_eq!(settings_icons(&ctx, &output), 1);
+        let settings = test_rect(&ctx, "connection-settings-button");
+        assert!(bar.contains_rect(settings), "{settings:?}");
+        assert!(painted_text(&output, "Rustable").is_some());
+        // Its menu no longer needs New group, which the list's own New offers;
+        // the group just made is the one place the words are drawn.
+        let named = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .filter(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == "New group")
+                })
+                .count()
+        };
+        let groups = named(&output);
+        let output = click(&ctx, &mut app, settings.center());
+        assert!(painted_text(&output, "Settings…").is_some());
+        assert_eq!(named(&output), groups);
+        // The way back to the system's title bar is the user's choice to save.
+        app.shared_preferences_dirty = false;
+        let item = painted_text(&output, "Use the system title bar").unwrap();
+        click(&ctx, &mut app, item);
+        assert!(app.prefs.system_title_bar && app.shared_preferences_dirty);
     }
 }
