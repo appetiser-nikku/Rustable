@@ -10079,6 +10079,9 @@ struct WorkspaceTabMarks {
     selected: bool,
     /// The pointer is over the tab, its close control included.
     hovered: bool,
+    /// Carried along the strip by the pointer: it has the fill of the tab on screen,
+    /// to stand out from the tabs it is carried over.
+    lifted: bool,
     closable: bool,
     /// A table that the next table opened would replace: its title is in italics.
     preview: bool,
@@ -10176,6 +10179,7 @@ fn workspace_tab(
     let WorkspaceTabMarks {
         selected,
         hovered,
+        lifted,
         closable,
         preview,
         unsaved,
@@ -10199,7 +10203,7 @@ fn workspace_tab(
             ui.weak("Not saved");
         }
     };
-    paint_workspace_strip_tab_fill(ui, rect, selected, hovered);
+    paint_workspace_strip_tab_fill(ui, rect, selected || lifted, hovered);
     let dot = if unsaved {
         WORKSPACE_TAB_UNSAVED_SPACE
     } else {

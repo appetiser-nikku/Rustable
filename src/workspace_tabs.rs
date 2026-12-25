@@ -1,5 +1,10 @@
-//! The workspace tab strip: its order, pinned tabs, the tab menu and the all-tabs list.
+//! The workspace tab strip: its order, pinned tabs, the tab menu, the scroll arrows and
+//! the all-tabs list, and carrying a tab along the strip to another place.
 //! "Pinned" here is about tabs. Pinned query results are `result_pins`, a different feature.
+//!
+//! Tables and SQL editors share one order: each tab has a place (`strip_place`), a tab
+//! opened gets the next one, and the strip is the pinned tabs and then the rest, each
+//! by place. Everything that goes by the order of the tabs reads it from `strip_tabs`.
 //!
 //! The strip is drawn every frame and can hold hundreds of tabs, so a frame does only
 //! what the tabs in view need: one pass over the tab lists into a buffer kept between
@@ -80,6 +85,8 @@ pub(super) struct StripOrder {
     clicked: Option<StripTab>,
     /// Where a click on a scroll arrow is taking the strip.
     scroll_to: Option<ArrowGlide>,
+    /// The tab the pointer is carrying along the strip.
+    drag: Option<TabDrag>,
 }
 
 /// What decides where the tab showing stands in the strip. While none of it changes,
@@ -104,6 +111,61 @@ struct StripMenu {
     others: bool,
     right: bool,
     any: bool,
+}
+
+/// A tab carried along the strip by the pointer, to stand somewhere else among the
+/// tabs of its kind: the pinned ones, or the others.
+struct TabDrag {
+    tab: StripTab,
+    /// From the tab's left edge to the pointer where it was pressed.
+    grab: f32,
+    /// Where its left edge is among the tabs of its kind; none before the first frame
+    /// on which it is carried.
+    at: Option<f32>,
+    /// How many of the other tabs of its kind stand before the gap it would land in.
+    gap: usize,
+    /// The window had lost the pointer on the last frame: let go then, the tab goes
+    /// back where it stood.
+    lost: bool,
+}
+
+/// How near an end of the strip's scrolling part a carried tab's pointer takes the
+/// strip along, and how fast, in points a second.
+const WORKSPACE_TAB_DRAG_EDGE: f32 = 24.0;
+const WORKSPACE_TAB_DRAG_SCROLL: f32 = 600.0;
+
+/// Where a carried tab would land among the other tabs of its kind: how many of them
+/// stand before it. `at` is its left edge and `middles` the middles of the others as
+/// they stand closed up without it. A tab moves aside once the carried tab covers
+/// more than half of it, and stays aside until that is undone by more than the gap
+/// between two tabs, so a tab at the brink does not jump back and forth.
+fn workspace_tab_gap(
+    before: usize,
+    at: f32,
+    spacing: f32,
+    middles: impl Iterator<Item = f32>,
+) -> usize {
+    let (mut least, mut most) = (0, 0);
+    for middle in middles {
+        least += usize::from(at > middle + spacing);
+        most += usize::from(at >= middle);
+    }
+    before.clamp(least, most.max(least))
+}
+
+/// `workspace_tab_gap` among `others` tabs of one width, with no pass over them.
+fn workspace_tab_gap_among_equals(
+    before: usize,
+    at: f32,
+    width: f32,
+    spacing: f32,
+    others: usize,
+) -> usize {
+    let step = width + spacing;
+    let count = |tabs: f32| tabs.clamp(0.0, others as f32) as usize;
+    let least = count(((at - width / 2.0 - spacing) / step).ceil());
+    let most = count(((at - width / 2.0) / step).floor() + 1.0);
+    before.clamp(least, most.max(least))
 }
 
 /// A click on a scroll arrow glides the strip's scrolling part from one offset to
@@ -392,6 +454,7 @@ impl Rustable {
                 .enumerate()
                 .filter(|(_, tab)| tab.open && tab.tab_pinned == pinned)
                 .peekable();
+            let (start, mut last, mut in_order) = (slots.len(), 0, true);
             loop {
                 let table_next = match (tables.peek(), editors.peek()) {
                     (Some((_, table)), Some((_, editor))) => table.strip_place < editor.strip_place,
@@ -399,25 +462,61 @@ impl Rustable {
                     (None, Some(_)) => false,
                     (None, None) => break,
                 };
-                slots.push(if table_next {
+                let (slot, place) = if table_next {
                     let (index, table) = tables.next().unwrap();
-                    StripSlot {
-                        tab: StripTab::Table(table.id),
-                        index,
-                    }
+                    let tab = StripTab::Table(table.id);
+                    (StripSlot { tab, index }, table.strip_place)
                 } else {
                     let (index, editor) = editors.next().unwrap();
-                    StripSlot {
-                        tab: StripTab::Query(editor.id),
-                        index,
-                    }
-                });
+                    let tab = StripTab::Query(editor.id);
+                    (StripSlot { tab, index }, editor.strip_place)
+                };
+                in_order &= place >= last;
+                last = place;
+                slots.push(slot);
+            }
+            // Editors keep the order they were opened in, which numbers the untitled
+            // ones. Once one has been carried past another in the strip they are no
+            // longer in the strip's order, and the places decide.
+            if !in_order {
+                slots[start..].sort_unstable_by_key(|slot| self.strip_slot_place(*slot));
             }
             if pinned {
                 pinned_count = slots.len();
             }
         }
         pinned_count
+    }
+
+    fn strip_slot_place(&self, slot: StripSlot) -> u64 {
+        match slot.tab {
+            StripTab::Table(_) => self.table_tabs[slot.index].strip_place,
+            StripTab::Query(_) => self.tabs[slot.index].strip_place,
+        }
+    }
+
+    /// Carry the tab at `from` in the strip to `to`, among tabs of its kind. It trades
+    /// places with each tab it passes, so the tabs outside that stretch, pinned ones
+    /// among them, stand where they stood.
+    fn move_strip_tab(&mut self, slots: &[StripSlot], from: usize, to: usize) {
+        let mut at = from;
+        while at != to {
+            let next = if to > at { at + 1 } else { at - 1 };
+            let (carried, passed) = (
+                self.strip_slot_place(slots[from]),
+                self.strip_slot_place(slots[next]),
+            );
+            for (slot, place) in [(slots[from], passed), (slots[next], carried)] {
+                match slot.tab {
+                    StripTab::Table(_) => self.table_tabs[slot.index].strip_place = place,
+                    StripTab::Query(_) => self.tabs[slot.index].strip_place = place,
+                }
+            }
+            at = next;
+        }
+        // The tables are kept in the strip's order. `slots` no longer says where they
+        // are from here on.
+        self.table_tabs.sort_by_key(|table| table.strip_place);
     }
 
     /// The place of the table tab being made: the place of the preview it replaces,
@@ -746,6 +845,32 @@ impl Rustable {
         // Taken out for the frame, so the tabs can be read while it is filled and used.
         let mut order = std::mem::take(&mut self.tab_strip_order);
         order.pinned = self.fill_strip_slots(&mut order.slots);
+        // A carried tab that the pointer no longer holds has been let go, or Escape
+        // took it out of its hand. Let go over the window it lands in the gap, and
+        // the strip is drawn with it there. Escape, or the button let go after the
+        // window lost the pointer, leaves the strip as it was.
+        if let Some(carry) = &order.drag
+            && ui.ctx().dragged_id() != Some(workspace_tab_id(ui.ctx(), key, carry.tab))
+        {
+            let let_go = ui.input(|input| {
+                input.pointer.primary_released() && input.pointer.latest_pos().is_some()
+            });
+            let from = order.slots.iter().position(|slot| slot.tab == carry.tab);
+            if let (true, false, Some(from)) = (let_go, carry.lost, from) {
+                let kind = if from < order.pinned {
+                    0..order.pinned
+                } else {
+                    order.pinned..order.slots.len()
+                };
+                let to = (kind.start + carry.gap).min(kind.end - 1);
+                self.move_strip_tab(&order.slots, from, to);
+                order.pinned = self.fill_strip_slots(&mut order.slots);
+            } else {
+                // The key that ended the drag ends nothing else.
+                ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            }
+            order.drag = None;
+        }
         let mut action = None;
         let mut new_tab = false;
         egui::Frame::new()
@@ -764,6 +889,7 @@ impl Rustable {
                     showing_out,
                     clicked,
                     scroll_to,
+                    drag,
                     ..
                 } = &mut order;
                 let (count, pinned) = (slots.len(), *pinned);
@@ -778,6 +904,11 @@ impl Rustable {
                 let showing_at = *showing_at;
                 let closable = self.pending.is_none();
                 let spacing = ui.spacing().item_spacing.x;
+                // The tab being carried, where it is in the strip: a pass over the
+                // tabs on the frames of a drag, and nothing on any other.
+                let carried = drag
+                    .as_ref()
+                    .and_then(|drag| slots.iter().position(|slot| slot.tab == drag.tab));
                 ui.horizontal(|ui| {
                     // The new-tab control follows the last tab. While the tabs scroll
                     // it is at the strip's right end, after the all-tabs control, which
@@ -883,32 +1014,60 @@ impl Rustable {
                         },
                         any: unpinned > 0,
                     };
-                    // The tab drawn before this one: where it is in the strip, where it
+                    // A tab is carried among the pinned tabs that stay at the left end,
+                    // or among the tabs that are not pinned. A pinned tab that scrolls
+                    // with the rest, in a strip too crowded to keep it in place, is not.
+                    let carried = carried.filter(|at| *at < fixed || *at >= pinned);
+                    if carried.is_none() {
+                        *drag = None;
+                    }
+                    let carrying = carried.map(|at| slots[at].tab);
+                    let pointer =
+                        carried.and_then(|_| ui.input(|input| input.pointer.latest_pos()));
+                    if carried.is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        // An arrow's glide gives way to the tab being carried.
+                        *scroll_to = None;
+                    }
+                    if let Some(drag) = drag.as_mut() {
+                        // Let go out there, the tab goes back where it stood.
+                        let window = ui.ctx().content_rect();
+                        drag.lost = pointer.is_none_or(|pointer| !window.contains(pointer));
+                    }
+                    // The tab that begins to be carried on this frame.
+                    let mut lifting = None;
+                    // The tab drawn before this one: its seat in the strip, where it
                     // ends, and whether it has no fill.
                     let mut before: Option<(usize, f32, bool)> = None;
-                    let mut draw = |ui: &mut egui::Ui, position: usize, rect: egui::Rect| {
+                    // `seat` is where the tab is drawn, counted along the strip: its
+                    // position, but for the tabs that make room for a carried tab.
+                    let mut draw = |ui: &mut egui::Ui,
+                                    position: usize,
+                                    seat: usize,
+                                    rect: egui::Rect| {
                         let slot = slots[position];
                         let unsaved = self.write_strip_title(slot, title);
                         let tab_pinned = position < pinned;
                         let selected = showing == Some(slot.tab);
-                        let hovered = ui.rect_contains_pointer(rect);
+                        let lifted = carrying == Some(slot.tab);
+                        let hovered = carrying.is_none() && ui.rect_contains_pointer(rect);
                         // Two neighbours with no fill are told apart by a hairline.
                         // The divider does that where the pinned tabs end.
-                        let plain = !selected && !hovered;
-                        if let Some((position_before, ends, true)) = before
+                        let plain = !selected && !hovered && !lifted;
+                        if let Some((seat_before, ends, true)) = before
                             && plain
-                            && position_before + 1 == position
+                            && seat_before + 1 == seat
                             && rect.left() - ends <= spacing + 0.5
                         {
                             workspace_tab_hairline(ui, egui::Rangef::new(ends, rect.left()), rect);
                         }
-                        before = Some((position, rect.right(), plain));
+                        before = Some((seat, rect.right(), plain));
                         // A pinned tab shows its pin where the others show what they are.
                         let icon = (!tab_pinned).then(|| self.strip_tab_icon(slot, tab_objects));
                         let response = ui.interact(
                             rect,
                             workspace_tab_id(ui.ctx(), key, slot.tab),
-                            egui::Sense::click(),
+                            egui::Sense::click_and_drag(),
                         );
                         let (response, closed) = workspace_tab(
                             ui,
@@ -918,11 +1077,39 @@ impl Rustable {
                             WorkspaceTabMarks {
                                 selected,
                                 hovered,
+                                lifted,
                                 closable,
                                 preview: self.strip_slot_preview(slot),
                                 unsaved,
                             },
                         );
+                        if carrying.is_none()
+                            && (position < fixed || position >= pinned)
+                            && response.dragged_by(egui::PointerButton::Primary)
+                            && let Some(press) = ui.input(|input| input.pointer.press_origin())
+                            // A press on the close control closes or does nothing.
+                            && (tab_pinned || !closable || press.x < rect.right() - 29.0)
+                        {
+                            // The pointer has moved with the button down, further than
+                            // a click allows: the tab is carried from the next frame on.
+                            lifting = Some(TabDrag {
+                                tab: slot.tab,
+                                grab: (press.x - rect.left()).clamp(0.0, rect.width()),
+                                at: None,
+                                gap: position - if tab_pinned { 0 } else { pinned },
+                                lost: false,
+                            });
+                        } else if position >= fixed
+                            && response.dragged_by(egui::PointerButton::Middle)
+                        {
+                            // The middle button pans what scrolls, from a tab as from
+                            // the strip between the tabs.
+                            let along = ui.input(|input| input.pointer.delta().x);
+                            ui.scroll_with_delta_animation(
+                                egui::vec2(along, 0.0),
+                                egui::style::ScrollAnimation::none(),
+                            );
+                        }
                         response.context_menu(|ui| {
                             if let Some(chosen) = workspace_tab_menu(ui, menu(position)) {
                                 action = Some((slot.tab, chosen));
@@ -972,9 +1159,59 @@ impl Rustable {
                             )
                         };
                         let mut x = 0.0;
-                        for (position, measured) in fixed_widths.iter().enumerate() {
-                            draw(ui, position, place(x, measured.width));
-                            x += measured.width + spacing;
+                        match carried.filter(|at| *at < fixed).zip(drag.as_mut()) {
+                            Some((from, drag)) => {
+                                // The carried tab follows the pointer between the ends
+                                // of the pinned tabs, and the others close up around
+                                // the gap it would land in.
+                                let width = fixed_widths[from].width;
+                                let at = pointer
+                                    .map(|pointer| pointer.x - zone.min.x - drag.grab)
+                                    .or(drag.at)
+                                    .unwrap_or_else(|| {
+                                        fixed_widths[..from]
+                                            .iter()
+                                            .map(|measured| measured.width + spacing)
+                                            .sum()
+                                    })
+                                    .min(fixed_total - spacing - width)
+                                    .max(0.0);
+                                drag.at = Some(at);
+                                let others = || {
+                                    fixed_widths
+                                        .iter()
+                                        .enumerate()
+                                        .filter(move |(position, _)| *position != from)
+                                };
+                                let mut closed_up = 0.0;
+                                drag.gap = workspace_tab_gap(
+                                    drag.gap,
+                                    at,
+                                    spacing,
+                                    others().map(|(_, measured)| {
+                                        let middle = closed_up + measured.width / 2.0;
+                                        closed_up += measured.width + spacing;
+                                        middle
+                                    }),
+                                );
+                                for (seat, (position, measured)) in others().enumerate() {
+                                    if seat == drag.gap {
+                                        x += width + spacing;
+                                    }
+                                    let seat = seat + usize::from(seat >= drag.gap);
+                                    draw(ui, position, seat, place(x, measured.width));
+                                    x += measured.width + spacing;
+                                }
+                                x = fixed_total;
+                                // Last, and so above the tabs it is carried over.
+                                draw(ui, from, usize::MAX, place(at, width));
+                            }
+                            None => {
+                                for (position, measured) in fixed_widths.iter().enumerate() {
+                                    draw(ui, position, position, place(x, measured.width));
+                                    x += measured.width + spacing;
+                                }
+                            }
                         }
                         if boundary {
                             workspace_tab_divider(ui, place(x, 1.0));
@@ -1037,7 +1274,8 @@ impl Rustable {
                                     showing_x = x;
                                 }
                                 if in_view(x, measured.width) {
-                                    draw(ui, fixed + index, place(x, measured.width));
+                                    let position = fixed + index;
+                                    draw(ui, position, position, place(x, measured.width));
                                 }
                                 x += measured.width + spacing;
                             }
@@ -1046,12 +1284,79 @@ impl Rustable {
                             }
                             let first = ((viewport.min.x - taken) / step).floor().max(0.0) as usize;
                             let end = ((viewport.max.x - taken) / step).ceil().max(0.0) as usize;
-                            for index in first.min(unpinned)..end.min(unpinned) {
-                                draw(
-                                    ui,
-                                    pinned + index,
-                                    place(taken + index as f32 * step, tab_width),
-                                );
+                            let seats = first.min(unpinned)..end.min(unpinned);
+                            match carried.filter(|at| *at >= pinned).zip(drag.as_mut()) {
+                                Some((position, drag)) => {
+                                    // The carried tab follows the pointer between the
+                                    // first and the last place of the tabs that are not
+                                    // pinned, whole in view, and the others close up
+                                    // around the gap it would land in.
+                                    let from = position - pinned;
+                                    let last = taken + (unpinned - 1) as f32 * step;
+                                    let at = pointer
+                                        .map(|pointer| pointer.x - strip.min.x - drag.grab)
+                                        .or(drag.at)
+                                        .unwrap_or(taken + from as f32 * step)
+                                        .min(last.min(viewport.max.x - tab_width))
+                                        .max(taken.max(viewport.min.x));
+                                    drag.at = Some(at);
+                                    drag.gap = workspace_tab_gap_among_equals(
+                                        drag.gap,
+                                        at - taken,
+                                        tab_width,
+                                        spacing,
+                                        unpinned - 1,
+                                    );
+                                    for seat in seats {
+                                        if seat == drag.gap {
+                                            continue;
+                                        }
+                                        let other = seat - usize::from(seat > drag.gap);
+                                        draw(
+                                            ui,
+                                            pinned + other + usize::from(other >= from),
+                                            pinned + seat,
+                                            place(taken + seat as f32 * step, tab_width),
+                                        );
+                                    }
+                                    // Last, and so above the tabs it is carried over.
+                                    draw(ui, position, usize::MAX, place(at, tab_width));
+                                    // Carried to an end of what is in view, it takes
+                                    // the strip along while there is more that way.
+                                    if let Some(pointer) = pointer {
+                                        let clip = ui.clip_rect();
+                                        let by = WORKSPACE_TAB_DRAG_SCROLL
+                                            * ui.input(|input| input.stable_dt).min(0.05);
+                                        let along = if pointer.x
+                                            < clip.left() + WORKSPACE_TAB_DRAG_EDGE
+                                            && viewport.min.x > 0.0
+                                        {
+                                            by
+                                        } else if pointer.x > clip.right() - WORKSPACE_TAB_DRAG_EDGE
+                                            && viewport.max.x < content_width
+                                        {
+                                            -by
+                                        } else {
+                                            0.0
+                                        };
+                                        if along != 0.0 {
+                                            ui.scroll_with_delta_animation(
+                                                egui::vec2(along, 0.0),
+                                                egui::style::ScrollAnimation::none(),
+                                            );
+                                        }
+                                    }
+                                }
+                                None => {
+                                    for index in seats {
+                                        draw(
+                                            ui,
+                                            pinned + index,
+                                            pinned + index,
+                                            place(taken + index as f32 * step, tab_width),
+                                        );
+                                    }
+                                }
                             }
                             // The tab showing may be out of view and so not drawn: its
                             // place in the scrolling part is known all the same. A pinned
@@ -1086,6 +1391,10 @@ impl Rustable {
                                 || showing_out.is_some_and(|before| out < before))
                             .then_some(out);
                         });
+                    if carried.is_none() && lifting.is_some() {
+                        *drag = lifting;
+                        ui.ctx().request_repaint();
+                    }
                     if all_tabs {
                         // Where the strip is, or is going: a tab further on with each
                         // click, as far as there are tabs on that side.
@@ -2750,6 +3059,635 @@ mod tests {
             output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
                 > std::time::Duration::from_secs(1)
         );
+    }
+
+    impl Strip {
+        /// The primary button goes down at `pos`, well after any earlier click.
+        fn press(&mut self, pos: egui::Pos2) -> egui::FullOutput {
+            self.time += 2.0;
+            self.frame(Strip::button(pos, true))
+        }
+
+        /// The pointer moves to `pos` with whatever is held.
+        fn carry(&mut self, pos: egui::Pos2) -> egui::FullOutput {
+            self.frame(vec![egui::Event::PointerMoved(pos)])
+        }
+
+        fn release(&mut self, pos: egui::Pos2) -> egui::FullOutput {
+            self.frame(Strip::button(pos, false))
+        }
+
+        /// The tab being carried along the strip.
+        fn carried(&self) -> Option<StripTab> {
+            self.app.tab_strip_order.drag.as_ref().map(|drag| drag.tab)
+        }
+    }
+
+    /// Where in what the frame painted the tab's shape is: a tab painted later is
+    /// above the ones painted before it.
+    fn painted_at(output: &egui::FullOutput, title: &str) -> usize {
+        let tab = tab_rect(output, title).unwrap_or_else(|| panic!("no tab {title}"));
+        painted(output)
+            .into_iter()
+            .position(|shape| matches!(shape, egui::Shape::Rect(shape) if shape.rect == tab))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_carried_tabs_gap_is_the_same_by_rule_and_by_arithmetic() {
+        let (width, spacing) = (128.0, 8.0);
+        let step = width + spacing;
+        for others in 0..6 {
+            let middles = || (0..others).map(|other| other as f32 * step + width / 2.0);
+            for before in 0..=others {
+                for tenth in -400..9000 {
+                    let at = tenth as f32 / 10.0;
+                    assert_eq!(
+                        workspace_tab_gap_among_equals(before, at, width, spacing, others),
+                        workspace_tab_gap(before, at, spacing, middles()),
+                        "{others} others, from {before}, at {at}"
+                    );
+                }
+            }
+        }
+        // A tab standing in its own place stays there, wherever that is.
+        for place in 0..5 {
+            let at = place as f32 * step;
+            assert_eq!(
+                workspace_tab_gap_among_equals(place, at, width, spacing, 4),
+                place
+            );
+            // It takes the next place once it covers more than half of the tab there,
+            // and gives it back only when it is clear of that half by the gap.
+            if place < 4 {
+                let brink = at + step - width / 2.0;
+                let gap = |from, at| workspace_tab_gap_among_equals(from, at, width, spacing, 4);
+                assert_eq!(gap(place, brink), place);
+                assert_eq!(gap(place, brink + 0.1), place + 1);
+                assert_eq!(gap(place + 1, brink - spacing + 0.1), place + 1);
+                assert_eq!(gap(place + 1, brink - spacing - 0.1), place);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tab_is_carried_along_the_strip_and_the_others_make_room_for_it() {
+        let mut strip = strip();
+        strip.width = 1280.0;
+        let spacing = ui_spacing(&strip);
+        let step = WORKSPACE_TAB_WIDTH + spacing;
+        let names = ["alpha", "beta", "gamma", "delta", "epsilon"];
+        let tabs = names.map(|name| strip.table(name));
+        let output = strip.settled();
+        let start = tab_rect(&output, "alpha").unwrap().left();
+        let home = tab_rect(&output, "beta").unwrap();
+        let on_screen = tab_shape(&output, tab_rect(&output, "epsilon").unwrap());
+        // The seat each tab but the carried one is drawn in, and the seat left empty.
+        let seats = |output: &egui::FullOutput| -> (Vec<(&str, usize)>, usize) {
+            let seated: Vec<_> = names
+                .iter()
+                .filter(|name| **name != "beta")
+                .map(|name| {
+                    let tab = tab_rect(output, name).unwrap();
+                    assert_eq!(tab.width(), WORKSPACE_TAB_WIDTH);
+                    let seat = (tab.left() - start) / step;
+                    assert!((seat - seat.round()).abs() < 0.01, "{name} at {tab:?}");
+                    (*name, seat.round() as usize)
+                })
+                .collect();
+            let gap = (0..5)
+                .find(|seat| seated.iter().all(|(_, taken)| taken != seat))
+                .unwrap();
+            (seated, gap)
+        };
+
+        // Pressed, and moved less than a click allows: nothing is carried.
+        let grab = egui::vec2(60.0, 0.0);
+        let press = home.left_center() + grab;
+        strip.press(press);
+        let output = strip.carry(press + egui::vec2(4.0, 0.0));
+        assert_eq!(strip.carried(), None);
+        assert_eq!(tab_rect(&output, "beta"), Some(home));
+        // It has the light fill of a tab under the pointer, no more.
+        assert_ne!(tab_shape(&output, home), on_screen);
+        assert_eq!(tab_shape(&output, home).1, Stroke::NONE);
+
+        // Moved further, the tab follows the pointer from where it was taken hold
+        // of, with the fill of the tab on screen, painted above the others.
+        let mut gaps = Vec::new();
+        for moved in (10..=440).step_by(10) {
+            let pointer = press + egui::vec2(moved as f32, 0.0);
+            strip.carry(pointer);
+            let output = strip.carry(pointer);
+            assert_eq!(strip.carried(), Some(tabs[1]), "moved {moved}");
+            let carried = tab_rect(&output, "beta").unwrap();
+            assert!(
+                (carried.left() - (pointer.x - grab.x)).abs() < 0.01,
+                "moved {moved}: {carried:?}"
+            );
+            assert_eq!(carried.top(), home.top());
+            assert_eq!(tab_shape(&output, carried), on_screen, "moved {moved}");
+            for name in names.iter().filter(|name| **name != "beta") {
+                assert!(painted_at(&output, "beta") > painted_at(&output, name));
+            }
+            // The others stand in the seats around one gap, in their order, and the
+            // gap is where the carried tab is: it lands under itself.
+            let (seated, gap) = seats(&output);
+            assert!(
+                seated.windows(2).all(|pair| pair[0].1 < pair[1].1),
+                "{seated:?}"
+            );
+            let landing = start + gap as f32 * step;
+            assert!(
+                (carried.left() - landing).abs() <= step - WORKSPACE_TAB_WIDTH / 2.0,
+                "moved {moved}: gap {gap}, carried at {carried:?}"
+            );
+            gaps.push(gap);
+            // Carrying a tab shows none: the tab on screen is the one it was.
+            assert_eq!(strip.app.showing_strip_tab(), Some(tabs[4]));
+            assert_eq!(strip.app.strip_tabs(), tabs);
+        }
+        // The gap went from the tab's own seat to the third after it, a seat at a
+        // time, each once the carried tab covered more than half of the tab there.
+        assert_eq!(gaps.first(), Some(&1));
+        assert_eq!(gaps.last(), Some(&3));
+        assert!(
+            gaps.windows(2)
+                .all(|pair| pair[1] == pair[0] || pair[1] == pair[0] + 1)
+        );
+        let moved_when = |gap: usize| 10 + 10 * gaps.iter().position(|at| *at == gap).unwrap();
+        assert_eq!(moved_when(2), 110);
+        assert_eq!(moved_when(3), 320);
+
+        // Let go, it lands in the gap. Nothing else moved, and nothing was shown.
+        let output = strip.release(press + egui::vec2(440.0, 0.0));
+        assert_eq!(strip.carried(), None);
+        assert_eq!(
+            strip.app.strip_tabs(),
+            [tabs[0], tabs[2], tabs[3], tabs[1], tabs[4]]
+        );
+        assert_eq!(strip.app.showing_strip_tab(), Some(tabs[4]));
+        let order = ["alpha", "gamma", "delta", "beta", "epsilon"];
+        // On the frame it is let go, the strip is drawn with it there.
+        assert_eq!(titles(&output), order);
+        strip.frame(vec![egui::Event::PointerGone]);
+        let output = strip.settled();
+        assert_eq!(titles(&output), order);
+        for (seat, name) in order.iter().enumerate() {
+            let tab = tab_rect(&output, name).unwrap();
+            assert!((tab.left() - (start + seat as f32 * step)).abs() < 0.01);
+        }
+        assert_eq!(
+            tab_shape(&output, tab_rect(&output, "beta").unwrap()).0,
+            Color32::TRANSPARENT
+        );
+
+        // Carried back to the left, past two tabs, to the first place.
+        let home = tab_rect(&output, "beta").unwrap();
+        let press = home.center();
+        strip.press(press);
+        let mut gaps = Vec::new();
+        for moved in (20..=700).step_by(20) {
+            let pointer = press - egui::vec2(moved as f32, 0.0);
+            let output = [strip.carry(pointer), strip.carry(pointer)]
+                .into_iter()
+                .last()
+                .unwrap();
+            // It does not leave the tabs: at the strip's left end it stops.
+            let carried = tab_rect(&output, "beta").unwrap();
+            assert!(carried.left() >= start - 0.01, "moved {moved}: {carried:?}");
+            let others: Vec<_> = order
+                .iter()
+                .filter(|name| **name != "beta")
+                .map(|name| ((tab_rect(&output, name).unwrap().left() - start) / step).round())
+                .collect();
+            gaps.push(
+                (0..5)
+                    .find(|seat| !others.contains(&(*seat as f32)))
+                    .unwrap(),
+            );
+        }
+        assert_eq!((gaps.first(), gaps.last()), (Some(&3), Some(&0)));
+        assert!(
+            gaps.windows(2)
+                .all(|pair| pair[1] == pair[0] || pair[1] + 1 == pair[0])
+        );
+        strip.release(press - egui::vec2(700.0, 0.0));
+        assert_eq!(
+            strip.app.strip_tabs(),
+            [tabs[1], tabs[0], tabs[2], tabs[3], tabs[4]]
+        );
+        assert_eq!(strip.app.showing_strip_tab(), Some(tabs[4]));
+        // The order the strip has is the order of everything that follows it.
+        strip.app.navigate_workspace_tab(true);
+        assert_eq!(strip.app.showing_strip_tab(), Some(tabs[1]));
+        strip.app.navigate_workspace_tab(true);
+        assert_eq!(strip.app.showing_strip_tab(), Some(tabs[0]));
+        let order = ["beta", "alpha", "gamma", "delta", "epsilon"];
+        strip.width = 420.0;
+        assert_eq!(strip.all_tabs_list(&order), order);
+        strip.menu("alpha", "Close tabs to the right");
+        assert_eq!(strip.titles(), ["beta", "alpha"]);
+    }
+
+    #[test]
+    fn a_tab_is_carried_among_the_tabs_of_its_kind_and_not_past_the_divider() {
+        let mut strip = strip();
+        strip.width = 1280.0;
+        let names = ["one", "two_longer", "three", "alpha", "beta", "gamma"];
+        let tabs = names.map(|name| strip.table(name));
+        for tab in &tabs[..3] {
+            strip.app.set_strip_tab_pinned(*tab, true);
+        }
+        strip.app.activate_strip_tab(tabs[5]);
+        let output = strip.settled();
+        let rects = names.map(|name| tab_rect(&output, name).unwrap());
+        let divider = dividers(&output)[0];
+
+        // A pinned tab carried to the right end of the window stops at the end of
+        // the pinned tabs: the others close up before it, each as wide as it was.
+        let press = rects[0].center();
+        strip.press(press);
+        let mut output = strip.carry(press + egui::vec2(20.0, 0.0));
+        for x in (40..=1100).step_by(40) {
+            output = strip.carry(press + egui::vec2(x as f32, 0.0));
+            let carried = tab_rect(&output, "one").unwrap();
+            assert!(carried.right() <= rects[2].right() + 0.01, "{carried:?}");
+            assert_eq!(carried.width(), rects[0].width());
+            assert_eq!(dividers(&output), [divider]);
+        }
+        assert_eq!(strip.carried(), Some(tabs[0]));
+        let carried = tab_rect(&output, "one").unwrap();
+        assert!((carried.right() - rects[2].right()).abs() < 0.01);
+        let (second, third) = (
+            tab_rect(&output, "two_longer").unwrap(),
+            tab_rect(&output, "three").unwrap(),
+        );
+        assert_eq!(second.left(), rects[0].left());
+        assert_eq!(second.width(), rects[1].width());
+        assert_eq!(third.left(), second.right() + ui_spacing(&strip));
+        assert_eq!(third.width(), rects[2].width());
+        // The tabs past the divider did not move.
+        for (name, rect) in names.iter().zip(&rects).skip(3) {
+            assert_eq!(tab_rect(&output, name), Some(*rect));
+        }
+        strip.release(press + egui::vec2(1100.0, 0.0));
+        assert_eq!(
+            strip.app.strip_tabs(),
+            [tabs[1], tabs[2], tabs[0], tabs[3], tabs[4], tabs[5]]
+        );
+        assert!(tabs[..3].iter().all(|tab| strip.app.strip_tab_pinned(*tab)));
+        assert!(
+            tabs[3..]
+                .iter()
+                .all(|tab| !strip.app.strip_tab_pinned(*tab))
+        );
+        // Back one place among the pinned tabs: past the tab before it.
+        let output = strip.settled();
+        let home = tab_rect(&output, "one").unwrap();
+        let before = tab_rect(&output, "three").unwrap();
+        strip.press(home.center());
+        let to = egui::pos2(before.center().x - 10.0, home.center().y);
+        strip.carry(to);
+        strip.carry(to);
+        strip.release(to);
+        assert_eq!(
+            strip.app.strip_tabs(),
+            [tabs[1], tabs[0], tabs[2], tabs[3], tabs[4], tabs[5]]
+        );
+
+        // A tab that is not pinned carried to the left end of the window stops at
+        // the first place after the divider.
+        let output = strip.settled();
+        let pinned: Vec<_> = names[..3]
+            .iter()
+            .map(|name| tab_rect(&output, name).unwrap())
+            .collect();
+        let press = rects[5].center();
+        let end = egui::pos2(5.0, press.y);
+        strip.press(press);
+        let mut output = strip.carry(press - egui::vec2(20.0, 0.0));
+        for step in 1..=30 {
+            output = strip.carry(press.lerp(end, step as f32 / 30.0));
+            let carried = tab_rect(&output, "gamma").unwrap();
+            assert!(carried.left() >= rects[3].left() - 0.01, "{carried:?}");
+        }
+        assert_eq!(tab_rect(&output, "gamma"), Some(rects[3]));
+        assert_eq!(tab_rect(&output, "alpha"), Some(rects[4]));
+        assert_eq!(tab_rect(&output, "beta"), Some(rects[5]));
+        for (name, rect) in names[..3].iter().zip(&pinned) {
+            assert_eq!(tab_rect(&output, name), Some(*rect));
+        }
+        strip.release(end);
+        assert_eq!(
+            strip.app.strip_tabs(),
+            [tabs[1], tabs[0], tabs[2], tabs[5], tabs[3], tabs[4]]
+        );
+        assert!(!strip.app.strip_tab_pinned(tabs[5]));
+        // The tab on screen was carried, and is still the tab on screen.
+        assert_eq!(strip.app.showing_strip_tab(), Some(tabs[5]));
+    }
+
+    #[test]
+    fn a_click_a_double_click_and_the_close_control_carry_nothing() {
+        let mut strip = strip();
+        strip.width = 1280.0;
+        let alpha = strip.table("alpha");
+        let preview = strip.preview("orders");
+        let beta = strip.query();
+        let order = [alpha, preview, beta];
+        let output = strip.settled();
+        let tab = tab_rect(&output, "alpha").unwrap();
+        // A click shows the tab, a few points of movement between press and release
+        // included.
+        strip.press(tab.center());
+        assert_eq!(strip.carried(), None);
+        strip.carry(tab.center() + egui::vec2(3.0, 0.0));
+        strip.release(tab.center() + egui::vec2(3.0, 0.0));
+        assert_eq!(strip.carried(), None);
+        assert_eq!(strip.app.showing_strip_tab(), Some(alpha));
+        assert_eq!(strip.app.strip_tabs(), order);
+        // A double-click keeps a preview.
+        assert_eq!(strip.kept("orders"), Some(false));
+        let orders = tab_rect(&strip.settled(), "orders").unwrap();
+        double_click(&mut strip, orders.center());
+        assert_eq!(strip.kept("orders"), Some(true));
+        assert_eq!(strip.carried(), None);
+        assert_eq!(strip.app.strip_tabs(), order);
+        // A press on the close control that turns into a drag neither carries the
+        // tab nor closes it; let go on the control without moving, it closes it.
+        let output = strip.settled();
+        let tab = tab_rect(&output, "orders").unwrap();
+        let close = egui::pos2(tab.right() - 19.0, tab.center().y);
+        strip.press(close);
+        for moved in [10.0, 40.0, 120.0] {
+            let output = strip.carry(close + egui::vec2(moved, 0.0));
+            assert_eq!(strip.carried(), None);
+            assert_eq!(tab_rect(&output, "orders"), Some(tab));
+        }
+        strip.release(close + egui::vec2(120.0, 0.0));
+        assert_eq!(strip.app.strip_tabs(), order);
+        strip.click(close, egui::PointerButton::Primary);
+        assert_eq!(strip.app.strip_tabs(), [alpha, beta]);
+        // The right button carries nothing either: it opens the menu.
+        let output = strip.settled();
+        let tab = tab_rect(&output, "alpha").unwrap();
+        strip.time += 2.0;
+        let button = |pressed| egui::Event::PointerButton {
+            pos: tab.center(),
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        strip.frame(vec![egui::Event::PointerMoved(tab.center()), button(true)]);
+        strip.carry(tab.center() + egui::vec2(60.0, 0.0));
+        assert_eq!(strip.carried(), None);
+        // And a frame on which nothing is carried keeps nothing for a drag.
+        assert!(strip.app.tab_strip_order.drag.is_none());
+    }
+
+    #[test]
+    fn escape_or_a_pointer_the_window_lost_puts_a_carried_tab_back() {
+        let mut strip = strip();
+        strip.width = 1280.0;
+        let names = ["alpha", "beta", "gamma", "delta"];
+        let tabs = names.map(|name| strip.table(name));
+        let output = strip.settled();
+        let rects = names.map(|name| tab_rect(&output, name).unwrap());
+        let press = rects[0].center();
+        let far = press + egui::vec2(450.0, 0.0);
+        let lift = |strip: &mut Strip| {
+            strip.press(press);
+            strip.carry(press + egui::vec2(30.0, 0.0));
+            strip.carry(far);
+            let output = strip.carry(far);
+            assert_eq!(strip.carried(), Some(tabs[0]));
+            assert_ne!(tab_rect(&output, "beta"), Some(rects[1]));
+        };
+        let back = |strip: &mut Strip, output: &egui::FullOutput| {
+            assert_eq!(strip.carried(), None);
+            assert_eq!(strip.app.strip_tabs(), tabs);
+            for (name, rect) in names.iter().zip(&rects) {
+                assert_eq!(tab_rect(output, name), Some(*rect), "{name}");
+            }
+            assert_eq!(tab_shape(output, rects[0]).0, Color32::TRANSPARENT);
+        };
+
+        // Escape: every tab is back where it stood, and stays there while the
+        // button is still down and when it is let go.
+        lift(&mut strip);
+        let output = strip.frame(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        back(&mut strip, &output);
+        let output = strip.carry(far + egui::vec2(100.0, 0.0));
+        back(&mut strip, &output);
+        let output = strip.release(far + egui::vec2(100.0, 0.0));
+        back(&mut strip, &output);
+        assert_eq!(strip.app.showing_strip_tab(), Some(tabs[3]));
+
+        // The pointer leaves the window with the tab, and the button is let go
+        // out there.
+        lift(&mut strip);
+        strip.frame(vec![egui::Event::PointerGone]);
+        assert_eq!(strip.carried(), Some(tabs[0]));
+        let output = strip.release(far);
+        let output = [output, strip.frame(vec![])].into_iter().last().unwrap();
+        back(&mut strip, &output);
+
+        // Let go past the window's edge, with a pointer that still reports where.
+        lift(&mut strip);
+        let outside = egui::pos2(1400.0, press.y);
+        strip.carry(outside);
+        let output = strip.release(outside);
+        let output = [output, strip.frame(vec![])].into_iter().last().unwrap();
+        back(&mut strip, &output);
+
+        // Back in the window before it is let go, it lands.
+        lift(&mut strip);
+        strip.frame(vec![egui::Event::PointerGone]);
+        strip.carry(far);
+        strip.release(far);
+        assert_eq!(strip.carried(), None);
+        assert_eq!(strip.app.strip_tabs(), [tabs[1], tabs[2], tabs[0], tabs[3]]);
+    }
+
+    #[test]
+    fn a_tab_carried_to_an_end_of_a_strip_that_overflows_takes_the_strip_along() {
+        let mut strip = strip();
+        let names: Vec<_> = (0..30).map(|index| format!("table_{index:02}")).collect();
+        let tabs: Vec<_> = names.iter().map(|name| strip.table(name)).collect();
+        strip.app.activate_strip_tab(tabs[0]);
+        let output = strip.settled();
+        let (home, scrolling) = tab_and_clip(&output, "table_02").unwrap();
+        strip.press(home.center());
+        strip.carry(home.center() + egui::vec2(30.0, 0.0));
+        // Held at the right end of what is in view: the strip moves under it, and the
+        // carried tab stays whole in view.
+        let end = egui::pos2(scrolling.right() - 10.0, home.center().y);
+        let mut first_in_view = Vec::new();
+        for _ in 0..40 {
+            let output = strip.carry(end);
+            let (carried, clip) = tab_and_clip(&output, "table_02").unwrap();
+            assert!(clip.contains_rect(carried), "{carried:?} in {clip:?}");
+            first_in_view.push(
+                titles(&output)
+                    .into_iter()
+                    .find(|title| title != "table_02")
+                    .unwrap(),
+            );
+            // Only the tabs in view are drawn, while a tab is carried as otherwise:
+            // those painted, and at most one of which only the gap after it shows.
+            let in_view = titles(&output).len();
+            assert!((in_view..=in_view + 1).contains(&drawn(&strip, &tabs)));
+            assert!(in_view <= 8, "{in_view} in view");
+        }
+        assert!(first_in_view.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(first_in_view[0], "table_00");
+        assert!(
+            first_in_view[39].as_str() >= "table_06",
+            "{first_in_view:?}"
+        );
+        assert_eq!(strip.carried(), Some(tabs[2]));
+        strip.release(end);
+        // It landed that much further along, and the strip stays where it is: the
+        // tab on screen is not brought back into view.
+        let landed = strip
+            .app
+            .strip_tabs()
+            .iter()
+            .position(|tab| *tab == tabs[2])
+            .unwrap();
+        assert!(landed >= 10, "at {landed}");
+        let output = strip.settled();
+        assert!(tab_rect(&output, "table_02").is_some());
+        assert!(tab_rect(&output, "table_00").is_none());
+        assert_eq!(strip.app.showing_strip_tab(), Some(tabs[0]));
+        // Held at the left end, back the other way, to the very start.
+        let home = tab_rect(&output, "table_02").unwrap();
+        strip.press(home.center());
+        strip.carry(home.center() - egui::vec2(30.0, 0.0));
+        let start = egui::pos2(scrolling.left() + 10.0, home.center().y);
+        for _ in 0..200 {
+            strip.carry(start);
+        }
+        // At the start there is no more that way, and no frame asks for the next:
+        // what is left is the wait of a pointer that rests on a widget.
+        strip.frame(vec![]);
+        let output = strip.frame(vec![]);
+        assert_eq!(strip.carried(), Some(tabs[2]));
+        assert!(tab_rect(&output, "table_00").is_some());
+        let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(delay > std::time::Duration::from_millis(100), "{delay:?}");
+        strip.release(start);
+        assert_eq!(strip.app.strip_tabs()[0], tabs[2]);
+        assert_eq!(strip.app.strip_tabs().len(), 30);
+    }
+
+    #[test]
+    fn the_middle_button_still_pans_a_strip_that_overflows_from_a_tab() {
+        let mut strip = strip();
+        let tabs: Vec<_> = (0..30)
+            .map(|index| strip.table(&format!("table_{index:02}")))
+            .collect();
+        strip.app.activate_strip_tab(tabs[0]);
+        let output = strip.settled();
+        let tab = tab_rect(&output, "table_04").unwrap();
+        let button = |pos: egui::Pos2, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Middle,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        strip.time += 2.0;
+        strip.frame(button(tab.center(), true));
+        for moved in (20..=300).step_by(20) {
+            strip.carry(tab.center() - egui::vec2(moved as f32, 0.0));
+        }
+        let end = tab.center() - egui::vec2(300.0, 0.0);
+        strip.frame(button(end, false));
+        let output = strip.settled();
+        // The strip went with the pointer, about as far; no tab was carried, closed
+        // or shown.
+        let moved = tab.left() - tab_rect(&output, "table_04").unwrap().left();
+        assert!((250.0..=300.0).contains(&moved), "{moved}");
+        assert!(tab_rect(&output, "table_00").is_none());
+        assert_eq!(strip.carried(), None);
+        assert_eq!(strip.app.strip_tabs(), tabs);
+        assert_eq!(strip.app.showing_strip_tab(), Some(tabs[0]));
+        // A middle click that does not move still closes the tab.
+        let tab = tab_rect(&output, "table_04").unwrap();
+        strip.click(tab.center(), egui::PointerButton::Middle);
+        assert_eq!(strip.app.strip_tabs().len(), 29);
+        assert!(!strip.app.strip_tabs().contains(&tabs[4]));
+    }
+
+    #[test]
+    fn editors_carried_past_each_other_keep_their_names_and_the_order_holds() {
+        let mut strip = strip();
+        strip.width = 1280.0;
+        let first = strip.query();
+        let second = strip.query();
+        let alpha = strip.table("alpha");
+        let output = strip.settled();
+        assert_eq!(titles(&output), ["SQL Query 1", "SQL Query 2", "alpha"]);
+        // The first editor is carried past the second.
+        let home = tab_rect(&output, "SQL Query 1").unwrap();
+        let to = tab_rect(&output, "SQL Query 2").unwrap().center();
+        strip.press(home.center());
+        strip.carry(home.center() + egui::vec2(20.0, 0.0));
+        strip.carry(to);
+        strip.carry(to);
+        strip.release(to);
+        assert_eq!(strip.app.strip_tabs(), [second, first, alpha]);
+        // Each is still the editor it was, under the name it had.
+        assert_eq!(strip.titles(), ["SQL Query 2", "SQL Query 1", "alpha"]);
+        assert_eq!(strip.app.showing_strip_tab(), Some(alpha));
+        // The order holds over frames and what is opened later, at the right end.
+        let third = strip.query();
+        let beta = strip.table("beta");
+        strip.settled();
+        assert_eq!(strip.app.strip_tabs(), [second, first, alpha, third, beta]);
+        // A table carried past an editor and a table.
+        let output = strip.settled();
+        let home = tab_rect(&output, "beta").unwrap();
+        let to = tab_rect(&output, "alpha").unwrap().center();
+        strip.press(home.center());
+        strip.carry(home.center() - egui::vec2(20.0, 0.0));
+        strip.carry(to);
+        strip.carry(to);
+        strip.release(to);
+        assert_eq!(strip.app.strip_tabs(), [second, first, beta, alpha, third]);
+        // The tables are still kept in the strip's order: a preview's place holds.
+        strip.preview("orders");
+        strip.query();
+        strip.preview("customers");
+        assert_eq!(
+            strip.titles(),
+            [
+                "SQL Query 2",
+                "SQL Query 1",
+                "beta",
+                "alpha",
+                "SQL Query 3",
+                "customers",
+                "SQL Query 4"
+            ]
+        );
+        // Pinned and unpinned again, a tab is back where it was carried to.
+        strip.app.set_strip_tab_pinned(first, true);
+        assert_eq!(strip.app.strip_tabs()[0], first);
+        strip.app.set_strip_tab_pinned(first, false);
+        assert_eq!(strip.app.strip_tabs()[..3], [second, first, beta]);
     }
 
     /// The new-tab control's place: its plus is the last image painted in the strip.
