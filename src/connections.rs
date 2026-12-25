@@ -59,6 +59,8 @@ const NEW_MENU: &str = "New";
 /// The widest the form is drawn: what it had beside the list in a wide window
 /// before the list became a column of its own.
 const FORM_MAX_WIDTH: f32 = 658.0;
+/// The narrowest form that holds its five actions, or four and the saved note, on one row.
+const FORM_ACTIONS_ONE_ROW: f32 = 400.0;
 
 /// Width of the saved-connection column in a manager this wide: a third of it,
 /// between 240 and 320 points. The form's fields need 290 points with their
@@ -2190,12 +2192,37 @@ impl Rustable {
                     if !ports_valid { ui.colored_label(ui.visuals().error_fg_color, "Port must be between 1 and 65535."); }
                     let password_loading = self.connection_manager.credential_pending.iter().any(|pending| pending.generation == self.connection_manager.generation && matches!(pending.kind, CredentialKind::Read(revision) if revision == match pending.purpose { CredentialPurpose::Database => self.connection_manager.password_revision, CredentialPurpose::RedisSentinel => self.connection_manager.sentinel_password_revision }));
                     if password_loading { ui.weak("Reading saved password…"); }
-                    ui.horizontal(|ui| {
-                        if ui.button("Discard").clicked() { action = Some(Action::Discard); }
-                        if self.connection_manager.saved_feedback.as_ref().is_some_and(|(saved, revision)| saved == draft && *revision == self.connection_manager.password_revision && self.connection_manager.sentinel_saved_feedback_revision == Some(self.connection_manager.sentinel_password_revision)) {
-                            let credentials_pending = self.connection_manager.credential_pending.iter().any(|pending| pending.id == draft.id && !matches!(pending.kind, CredentialKind::Read(_)));
-                            ui.label(RichText::new(if credentials_pending { "Connection saved · updating password…" } else { "Connection saved" }).color(ui.visuals().hyperlink_color));
+                    // A saved connection is deleted from here, behind the same confirmation as the
+                    // list's menu. Its edits are discarded beside Save, while there are any. A new
+                    // connection has nothing saved to delete: discarding it gives the form up.
+                    let saved = self.prefs.saved_connections.profile(draft.id).is_some();
+                    let discard_changes = saved && has_changes;
+                    let saved_note = (self.connection_manager.saved_feedback.as_ref().is_some_and(|(saved, revision)| saved == draft && *revision == self.connection_manager.password_revision && self.connection_manager.sentinel_saved_feedback_revision == Some(self.connection_manager.sentinel_password_revision))).then(|| {
+                        let credentials_pending = self.connection_manager.credential_pending.iter().any(|pending| pending.id == draft.id && !matches!(pending.kind, CredentialKind::Read(_)));
+                        if credentials_pending { "Connection saved · updating password…" } else { "Connection saved" }
+                    });
+                    let (id, note_color) = (draft.id, ui.visuals().hyperlink_color);
+                    let left = |ui: &mut egui::Ui, action: &mut Option<Action>| {
+                        if saved {
+                            if ui.button("Delete").on_hover_text("Delete this saved connection…").clicked() { *action = Some(Action::RequestDelete(id)); }
+                        } else if ui.button("Discard").clicked() { *action = Some(Action::Discard); }
+                        if let Some(note) = saved_note {
+                            ui.add(egui::Label::new(RichText::new(note).color(note_color)).truncate()).on_hover_text(note);
                         }
+                    };
+                    // A form too narrow for all of it on one row gives Delete, with the note or
+                    // Discard changes, a row of their own above Save, Test and Connect.
+                    let two_rows = ui.available_width() < FORM_ACTIONS_ONE_ROW && (discard_changes || saved_note.is_some());
+                    if two_rows {
+                        ui.horizontal(|ui| {
+                            left(ui, &mut action);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if discard_changes && ui.button("Discard changes").clicked() { action = Some(Action::Discard); }
+                            });
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        if !two_rows { left(ui, &mut action); }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let can_connect = valid && !password_loading && self.pending.is_none();
                         // A double-click or Enter can come before the saved password has been read.
@@ -2215,6 +2242,7 @@ impl Rustable {
                             if ui.button("Cancel test").clicked() { cancel_test = true; }
                         } else if ui.add_enabled(valid && !password_loading, egui::Button::new("Test")).clicked() { test = true; }
                         if ui.add_enabled(valid && !password_loading && has_changes, egui::Button::new("Save")).clicked() { action = Some(Action::Save(false)); }
+                        if discard_changes && !two_rows && ui.button("Discard changes").clicked() { action = Some(Action::Discard); }
                         });
                     });
                     });
@@ -5229,13 +5257,163 @@ mod tests {
             app.prefs.saved_connections.profile(edited).unwrap().name,
             "Edited"
         );
-        // Discard gives the form up, and the same double-click then opens.
-        let discard = painted_text(&output, "Discard").unwrap();
+        // Discarding the changes gives the edit up, and the same double-click then opens.
+        let discard = painted_text(&output, "Discard changes").unwrap();
         manager_click(&ctx, &mut app, discard, egui::PointerButton::Primary);
         let output = manager_frame(&ctx, &mut app, vec![]);
         let row = painted_text(&output, DOUBLE_CLICK_TARGET).unwrap();
         manager_double_click(&ctx, &mut app, row);
         assert_eq!(opened(&app), [target]);
+    }
+
+    #[test]
+    fn form_deletes_a_saved_connection_and_discards_only_what_differs_from_it() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let backend = std::sync::Arc::new(crate::credential_store::MemoryBackend::default());
+        app.connection_manager.credentials = Some(CredentialWorker::with_backend(backend));
+        app.connections = true;
+        let shown = |output: &egui::FullOutput, label: &str| painted_text(output, label).is_some();
+
+        // A new connection has nothing saved to delete: its left button gives the form up.
+        app.connection_action(Action::New(false)).unwrap();
+        manager_frame(&ctx, &mut app, vec![]);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(!shown(&output, "Delete") && !shown(&output, "Discard changes"));
+        app.connection_manager.draft.as_mut().unwrap().name = "Cobalt ledger".into();
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(!shown(&output, "Delete") && !shown(&output, "Discard changes"));
+        let discard = button_rect(&output, "Discard");
+        assert!(discard.right() < button_rect(&output, "Save").left());
+        manager_click(
+            &ctx,
+            &mut app,
+            discard.center(),
+            egui::PointerButton::Primary,
+        );
+        assert!(app.connection_manager.draft.is_none());
+
+        // Saved and as saved: Delete in that place, and nothing to discard.
+        let id = save_from_the_form(&mut app, Action::New(false), "Cobalt ledger", memory_sqlite);
+        manager_frame(&ctx, &mut app, vec![]);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(!shown(&output, "Discard") && !shown(&output, "Discard changes"));
+        let delete = button_rect(&output, "Delete");
+        // The pointer still rests there, and a hovered button is drawn a point larger.
+        assert!(
+            (delete.left() - discard.left()).abs() < 1.5,
+            "{delete:?} {discard:?}"
+        );
+        // The note that it was saved keeps its place between Delete and Save.
+        let note = text_rect(&output, "Connection saved");
+        assert!(note.left() > delete.right() && note.right() < button_rect(&output, "Save").left());
+
+        // Edited: Discard changes comes up beside Save and puts the saved values back.
+        app.connection_manager.draft.as_mut().unwrap().name = "Cobalt ledger, edited".into();
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(shown(&output, "Delete") && !shown(&output, "Discard"));
+        let (discard, save) = (
+            button_rect(&output, "Discard changes"),
+            button_rect(&output, "Save"),
+        );
+        assert!(discard.right() <= save.left() && save.left() - discard.right() < 12.0);
+        assert!(discard.left() > delete.right() && discard.top() == save.top());
+        manager_click(
+            &ctx,
+            &mut app,
+            discard.center(),
+            egui::PointerButton::Primary,
+        );
+        let draft = app.connection_manager.draft.as_ref().unwrap();
+        assert_eq!((draft.id, draft.name.as_str()), (id, "Cobalt ledger"));
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(!shown(&output, "Discard changes"));
+
+        // Delete asks first, with the confirmation the list's menu opens.
+        manager_click(
+            &ctx,
+            &mut app,
+            delete.center(),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(app.connection_manager.pending_delete, Some(id));
+        assert!(app.prefs.saved_connections.profile(id).is_some());
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(shown(&output, "Delete saved connection?"));
+        app.resolve_connection_delete(false);
+        assert!(app.prefs.saved_connections.profile(id).is_some());
+        assert!(app.connection_manager.draft.is_some());
+        app.connection_action(Action::RequestDelete(id)).unwrap();
+        app.resolve_connection_delete(true);
+        assert!(app.prefs.saved_connections.profile(id).is_none());
+        assert!(app.connection_manager.draft.is_none());
+    }
+
+    #[test]
+    fn form_actions_of_an_edited_saved_connection_fit_the_narrowest_form() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.connection_action(Action::New(true)).unwrap();
+        app.connection_manager.draft.as_mut().unwrap().name = "Borealis archive".into();
+        app.connection_action(Action::Save(false)).unwrap();
+        app.connections = true;
+        let labels = ["Delete", "Discard changes", "Save", "Test", "Connect"];
+        // 500 points is the narrowest window whose form is kept whole beside the list.
+        // At 660 the form is four points wider than one row of the actions needs.
+        for width in [1400.0, 960.0, 760.0, 660.0, 560.0, 500.0] {
+            let frame = |app: &mut Rustable| {
+                for _ in 0..3 {
+                    sized_frame(&ctx, app, [width, 650.0], 0.0, 0.0, vec![]);
+                }
+                sized_frame(&ctx, app, [width, 650.0], 0.0, 0.0, vec![])
+            };
+            // Edited: all five, in one row where they fit and in two where they do not.
+            app.connection_manager.draft.as_mut().unwrap().name = format!("Borealis {width}");
+            let output = frame(&mut app);
+            let (_, inner) = form_geometry(&ctx);
+            let inside = |rect: egui::Rect| {
+                rect.left() >= inner.left() - 1.0 && rect.right() <= inner.right() + 1.0
+            };
+            let two_rows = inner.width() < FORM_ACTIONS_ONE_ROW;
+            assert_eq!(two_rows, width <= 560.0, "{width}: {inner:?}");
+            assert!(painted_text(&output, "Connection saved").is_none());
+            let row = labels.map(|label| button_rect(&output, label));
+            assert!(
+                row.iter().all(|button| inside(*button)),
+                "{width}: {row:?} {inner:?}"
+            );
+            let [delete, discard, save, test, connect] = row;
+            assert!(delete.right() < discard.left(), "{width}: {row:?}");
+            assert!(save.right() < test.left() && test.right() < connect.left());
+            assert_eq!(delete.top(), discard.top(), "{width}");
+            assert_eq!(save.top(), connect.top(), "{width}");
+            if two_rows {
+                assert!(discard.bottom() < save.top(), "{width}: {row:?}");
+                assert!((discard.right() - connect.right()).abs() < 0.5, "{width}");
+            } else {
+                assert_eq!(discard.top(), save.top(), "{width}");
+                assert!(discard.right() < save.left(), "{width}: {row:?}");
+            }
+
+            // Saved: the note in place of Discard changes, between Delete and Save or
+            // beside Delete in the row above them.
+            app.connection_action(Action::Save(false)).unwrap();
+            let output = frame(&mut app);
+            assert!(painted_text(&output, "Discard changes").is_none());
+            let (delete, save) = (button_rect(&output, "Delete"), button_rect(&output, "Save"));
+            let note = text_rect(&output, "Connection saved");
+            assert!(
+                inside(note) && note.left() > delete.right(),
+                "{width}: {note:?}"
+            );
+            assert_eq!(delete.bottom() < save.top(), two_rows, "{width}");
+            assert!(two_rows || note.right() < save.left(), "{width}: {note:?}");
+            let connect = button_rect(&output, "Connect");
+            assert!(
+                connect.bottom() < 650.0,
+                "{width}: the actions are in the window"
+            );
+        }
     }
 
     /// A store whose reads wait until the test lets them through.
@@ -8226,7 +8404,7 @@ mod tests {
                 content.x <= inner.width() + 1.0,
                 "{width}: the form's fields overflow sideways: {content:?} {inner:?}"
             );
-            for label in ["Discard", "Save", "Connect"] {
+            for label in ["Delete", "Save", "Connect"] {
                 let action = painted_text(&output, label).expect("form action");
                 assert!(
                     action.x > list.right() && action.x < width && action.y < 650.0,
@@ -9714,7 +9892,7 @@ mod tests {
             // Its actions follow its fields instead of dropping to the window's bottom.
             let heading = painted_text(&output, "PostgreSQL Connection").unwrap();
             assert!(heading.y < 60.0 && heading.x > inner.left() && heading.x < inner.right());
-            for label in ["Discard", "Save", "Connect"] {
+            for label in ["Delete", "Save", "Connect"] {
                 let action = painted_text(&output, label).unwrap();
                 assert!(
                     action.x > inner.left() && action.x < inner.right() && action.y < 640.0,
