@@ -243,7 +243,11 @@ pub(super) struct Manager {
     /// The list's order and search matches, kept until something they depend on changes.
     list_view: crate::connection_profiles::ListView,
     error: Option<String>,
+    /// What the form's "Connection saved" note is for: the profile as a save in
+    /// this visit to the manager left it, and the password revision it had then.
     saved_feedback: Option<(Profile, u64)>,
+    /// The frame the manager was last drawn in, to tell a return from a stay.
+    drawn_frame: Option<u64>,
     probe: Option<Probe>,
     probe_snapshot: Option<(Profile, String, String)>,
     probe_status: Vec<(ProbeField, FieldStatus)>,
@@ -484,6 +488,7 @@ impl Manager {
         self.sentinel_saved_password_revision = Some(self.sentinel_password_revision);
         self.password_revision = self.password_revision.wrapping_add(1);
         self.saved_password_revision = Some(self.password_revision);
+        self.saved_feedback = None;
         let load = profile.remember_password && profile.id.0 != 0;
         let load_sentinel =
             remembers(&profile, CredentialPurpose::RedisSentinel) && profile.id.0 != 0;
@@ -1334,6 +1339,17 @@ impl Rustable {
             self.manager_requested = true;
             return;
         }
+        // The saved note is for the visit it was earned in. A manager that comes
+        // back after frames away, as from a workspace, comes back without it.
+        let frame = ctx.cumulative_frame_nr();
+        if self
+            .connection_manager
+            .drawn_frame
+            .is_some_and(|drawn| drawn.saturating_add(1) < frame)
+        {
+            self.connection_manager.saved_feedback = None;
+        }
+        self.connection_manager.drawn_frame = Some(frame);
         // Browser workspaces share their canvas with the manager. Returning must
         // preserve the live database, tabs, and any connection form draft.
         let can_return = cfg!(target_arch = "wasm32") && self.has_connection();
@@ -2925,6 +2941,9 @@ impl Rustable {
                     .draft
                     .clone()
                     .ok_or("Choose a connection first.")?;
+                // Connect and a double-click come through here too. On a form that is
+                // as it is saved they save nothing of the user's, and get no saved note.
+                let changed = self.connection_manager.dirty(&self.prefs.saved_connections);
                 // This persisted flag tracks secure-store lookup, not a user preference.
                 let had_sentinel = self
                     .prefs
@@ -2952,13 +2971,15 @@ impl Rustable {
                     Some(self.connection_manager.password_revision);
                 self.connection_manager.sentinel_saved_password_revision =
                     Some(self.connection_manager.sentinel_password_revision);
-                self.connection_manager.sentinel_saved_feedback_revision =
-                    Some(self.connection_manager.sentinel_password_revision);
-                self.connection_manager.saved_feedback = self
-                    .connection_manager
-                    .draft
-                    .clone()
-                    .map(|saved| (saved, self.connection_manager.password_revision));
+                if changed {
+                    self.connection_manager.sentinel_saved_feedback_revision =
+                        Some(self.connection_manager.sentinel_password_revision);
+                    self.connection_manager.saved_feedback = self
+                        .connection_manager
+                        .draft
+                        .clone()
+                        .map(|saved| (saved, self.connection_manager.password_revision));
+                }
                 if !matches!(
                     profile.connection,
                     ConnectionKind::SQLite { .. } | ConnectionKind::DuckDb(_)
@@ -5407,6 +5428,72 @@ mod tests {
         app.resolve_connection_delete(true);
         assert!(app.prefs.saved_connections.profile(id).is_none());
         assert!(app.connection_manager.draft.is_none());
+    }
+
+    #[test]
+    fn saved_note_follows_a_save_in_this_visit_and_not_a_connect_or_a_return() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let backend = std::sync::Arc::new(crate::credential_store::MemoryBackend::default());
+        app.connection_manager.credentials = Some(CredentialWorker::with_backend(backend.clone()));
+        let id = save_from_the_form(&mut app, Action::New(false), "Cobalt ledger", memory_sqlite);
+        let other = save_from_the_form(
+            &mut app,
+            Action::New(false),
+            "Borealis archive",
+            memory_sqlite,
+        );
+        start_the_manager(&mut app, backend);
+        let note = |ctx: &egui::Context, app: &mut Rustable| {
+            let output = manager_frame(ctx, app, vec![]);
+            assert!(painted_text(&output, "Delete").is_some(), "the form is up");
+            painted_text(&output, "Connection saved").is_some()
+        };
+
+        // Opening a connection as it is saved, by Connect or a double-click, saves
+        // nothing of the user's: the form says nothing was saved.
+        manager_frame(&ctx, &mut app, vec![]);
+        app.connection_action(Action::SelectAndOpen(id)).unwrap();
+        assert_eq!(opened(&app), [id]);
+        assert!(!note(&ctx, &mut app));
+        app.connection_action(Action::Save(true)).unwrap();
+        assert_eq!(opened(&app), [id, id]);
+        assert!(!note(&ctx, &mut app));
+
+        // Connect on an edited form saves the edit on the user's behalf, and says so.
+        app.connection_manager.draft.as_mut().unwrap().name = "Cobalt ledger, edited".into();
+        app.connection_action(Action::Save(true)).unwrap();
+        assert_eq!(
+            app.prefs.saved_connections.profile(id).unwrap().name,
+            "Cobalt ledger, edited"
+        );
+        assert!(note(&ctx, &mut app));
+
+        // Another connection in the form ends it, and coming back does not restore it.
+        app.connection_action(Action::Select(other)).unwrap();
+        assert!(!note(&ctx, &mut app));
+        app.connection_action(Action::Select(id)).unwrap();
+        assert!(!note(&ctx, &mut app));
+
+        // The Save button earns it, for as long as the manager stays up.
+        app.connection_manager.draft.as_mut().unwrap().name = "Cobalt ledger".into();
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        let save = button_rect(&output, "Save").center();
+        manager_click(&ctx, &mut app, save, egui::PointerButton::Primary);
+        assert_eq!(
+            app.prefs.saved_connections.profile(id).unwrap().name,
+            "Cobalt ledger"
+        );
+        for _ in 0..3 {
+            assert!(note(&ctx, &mut app));
+        }
+        // Frames without the manager, as while a workspace is shown, and it is gone
+        // when the manager returns to the same connection.
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+        }
+        assert!(!note(&ctx, &mut app));
+        assert_eq!(app.connection_manager.draft.as_ref().unwrap().id, id);
     }
 
     #[test]
