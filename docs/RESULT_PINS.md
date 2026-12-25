@@ -7,6 +7,11 @@ export its original values and execution duration. The Message view describes
 that result, not a later run's error. Rerunning SQL selects the new result while
 retaining the pins.
 
+A result tab is named after its table when the server reports that every column
+comes from one table, and "Result" otherwise. A pinned tab shows the pin icon
+before its name. A tab with neighbours of its kind is numbered: a result with
+its statement's place in the run, a pinned result in the order it was pinned.
+
 Click the pin button again to unpin, or right-click a pinned result tab and choose
 Close pinned result. Closing the SQL editor, replacing its connection, or closing
 the window releases pins. They are session-only and are never serialized into
