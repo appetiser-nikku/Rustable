@@ -10,6 +10,10 @@ const TEXT_WIDTH: f32 = 68.0;
 const ICON_WIDTH: f32 = 48.0;
 const ADD_HEIGHT: f32 = 44.0;
 const UNSAVED_HINT: &str = "This connection is not saved in the manager.";
+/// How near the list's top or bottom edge a carried tile's pointer scrolls it.
+const SCROLL_EDGE: f32 = 28.0;
+/// The most a carried tile scrolls the list, in points a second.
+const SCROLL_SPEED: f32 = 600.0;
 
 pub(super) struct Tile {
     pub(super) id: egui::ViewportId,
@@ -86,9 +90,29 @@ fn neighbour(tiles: &[Tile], position: usize, down: bool) -> Option<&Tile> {
     })
 }
 
-fn starts_group(tiles: &[Tile], position: usize) -> bool {
-    position > 0
-        && (tiles[position].group.is_none() || tiles[position].group != tiles[position - 1].group)
+/// Whether `tile` stands a little apart from the one before it: two tiles of one
+/// group share their space, every other tile stands alone.
+fn apart(previous: &Tile, tile: &Tile) -> bool {
+    tile.group.is_none() || tile.group != previous.group
+}
+
+/// A tile on its way to another place on the strip. It lives from the frame the
+/// drag starts to the frame the button is let go.
+#[derive(Clone, Copy)]
+struct Carry {
+    id: egui::ViewportId,
+    /// The place it has among the tiles as they are drawn now, and takes if it is
+    /// let go.
+    to: usize,
+    /// How far below the tile's top it was picked up.
+    grab: f32,
+    height: f32,
+    /// Escape put everything back; nothing more happens until the button is let go.
+    cancelled: bool,
+}
+
+fn carry_id() -> egui::Id {
+    egui::Id::new("connection-strip-carry")
 }
 
 /// One line, cut short with an ellipsis where the name does not fit.
@@ -110,29 +134,15 @@ fn label_galley(
     ui.fonts_mut(|fonts| fonts.layout_job(job))
 }
 
-fn tile(ui: &mut egui::Ui, tile: &Tile, showing: bool, icons_only: bool) -> egui::Response {
-    let width = ui.available_width();
-    let color = if showing {
-        ui.visuals().strong_text_color()
-    } else {
-        ui.visuals().text_color()
-    };
-    let label = (!icons_only).then(|| label_galley(ui, &tile.label, width - 8.0, color));
-    let height = label.as_ref().map_or(40.0, |label| 44.0 + label.size().y);
-    // A click shows the connection; a drag moves its tile along the strip.
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
-    if showing || response.hovered() || response.has_focus() || response.dragged() {
-        ui.painter().rect_filled(
-            rect.shrink2(egui::vec2(3.0, 0.0)),
-            8.0,
-            if showing {
-                ui.visuals().widgets.inactive.weak_bg_fill
-            } else {
-                ui.visuals().faint_bg_color
-            },
-        );
-    }
+/// A tile's icon, its mark and its label, in `rect`. True when the label was cut
+/// short.
+fn paint_tile(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    tile: &Tile,
+    color: egui::Color32,
+    label: Option<std::sync::Arc<egui::Galley>>,
+) -> bool {
     let center = egui::pos2(rect.center().x, rect.top() + 20.0);
     if tile.failed {
         let warning = ui.visuals().error_fg_color;
@@ -158,14 +168,62 @@ fn tile(ui: &mut egui::Ui, tile: &Tile, showing: bool, icons_only: bool) -> egui
             ui.visuals().extreme_bg_color.gamma_multiply(0.6),
         );
     }
-    // The hover names the connection. A group's name that was cut short here is
-    // given under it.
-    let mut group = None;
-    if let Some(label) = label {
-        group = (label.elided && tile.label != tile.name).then_some(tile.label.as_str());
-        ui.painter()
-            .galley(egui::pos2(rect.center().x, rect.top() + 37.0), label, color);
-    }
+    let Some(label) = label else {
+        return false;
+    };
+    let cut = label.elided;
+    ui.painter()
+        .galley(egui::pos2(rect.center().x, rect.top() + 37.0), label, color);
+    cut
+}
+
+/// The tile that is carried, drawn above the others in `rect`: lifted off the
+/// strip, with the fill of the connection on screen.
+fn paint_carried(ui: &egui::Ui, rect: egui::Rect, tile: &Tile, icons_only: bool) {
+    let lifted = rect.shrink2(egui::vec2(3.0, 0.0));
+    let visuals = ui.visuals();
+    ui.painter().add(visuals.popup_shadow.as_shape(lifted, 8.0));
+    // The strip's own colour first: the fill may let what is under it through.
+    ui.painter()
+        .rect_filled(lifted, 8.0, visuals.extreme_bg_color);
+    ui.painter().rect(
+        lifted,
+        8.0,
+        visuals.widgets.inactive.weak_bg_fill,
+        visuals.selection.stroke,
+        egui::StrokeKind::Inside,
+    );
+    let color = visuals.strong_text_color();
+    let label = (!icons_only).then(|| label_galley(ui, &tile.label, rect.width() - 8.0, color));
+    paint_tile(ui, rect, tile, color, label);
+}
+
+/// One tile in its place on the strip. A click shows the connection; a drag
+/// carries the tile along the strip. `carried` leaves its place empty: the tile
+/// itself is drawn where the pointer has it.
+fn tile(
+    ui: &mut egui::Ui,
+    tile: &Tile,
+    showing: bool,
+    icons_only: bool,
+    carried: bool,
+) -> egui::Response {
+    let width = ui.available_width();
+    let color = if showing {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().text_color()
+    };
+    let label = (!icons_only).then(|| label_galley(ui, &tile.label, width - 8.0, color));
+    let height = label.as_ref().map_or(40.0, |label| 44.0 + label.size().y);
+    let (_, rect) = ui.allocate_space(egui::vec2(width, height));
+    // Known by its connection, not by its place: the drag stays with the tile
+    // while the others move aside.
+    let response = ui.interact(
+        rect,
+        ui.id().with(("connection-tile", tile.id)),
+        egui::Sense::click_and_drag(),
+    );
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -174,6 +232,30 @@ fn tile(ui: &mut egui::Ui, tile: &Tile, showing: bool, icons_only: bool) -> egui
             &tile.name,
         )
     });
+    if carried {
+        // Where it lands if it is let go now.
+        ui.painter().rect_filled(
+            rect.shrink2(egui::vec2(3.0, 0.0)),
+            8.0,
+            ui.visuals().faint_bg_color,
+        );
+        return response;
+    }
+    if showing || response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(
+            rect.shrink2(egui::vec2(3.0, 0.0)),
+            8.0,
+            if showing {
+                ui.visuals().widgets.inactive.weak_bg_fill
+            } else {
+                ui.visuals().faint_bg_color
+            },
+        );
+    }
+    // The hover names the connection. A group's name that was cut short here is
+    // given under it.
+    let cut = paint_tile(ui, rect, tile, color, label);
+    let group = (cut && tile.label != tile.name).then_some(tile.label.as_str());
     response.on_hover_ui(|ui| {
         // Built only while the pointer rests on the tile.
         ui.label(if tile.failed {
@@ -262,6 +344,174 @@ fn menu(
     }
 }
 
+/// The tile that is carried, if one is, with its place among `tiles`. Nothing is
+/// looked up while no button is held.
+fn carried(ui: &egui::Ui, tiles: &[Tile]) -> Option<(Carry, usize)> {
+    if !ui.input(|input| input.pointer.any_down() || input.pointer.any_released()) {
+        return None;
+    }
+    let mut carry = ui.data(|data| data.get_temp::<Carry>(carry_id()))?;
+    let Some(from) = tiles.iter().position(|tile| tile.id == carry.id) else {
+        // Its connection closed under it.
+        ui.data_mut(|data| data.remove::<Carry>(carry_id()));
+        return None;
+    };
+    carry.to = carry.to.min(tiles.len() - 1);
+    if !carry.cancelled
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        carry.cancelled = true;
+        ui.data_mut(|data| data.insert_temp(carry_id(), carry));
+    }
+    Some((carry, from))
+}
+
+/// The tiles, top to bottom, inside the list's scroll area. `list` is the part of
+/// the strip they show in.
+fn tiles_column(
+    ui: &mut egui::Ui,
+    list: egui::Rect,
+    tiles: &[Tile],
+    showing: Option<egui::ViewportId>,
+    icons_only: bool,
+    reveal: bool,
+    action: &mut Option<Action>,
+) {
+    let carry = carried(ui, tiles);
+    // While a tile is carried the others are drawn in the order they would have
+    // if it were let go, around the place it would take.
+    let moving = carry
+        .filter(|(carry, _)| !carry.cancelled)
+        .map(|(carry, from)| (from, carry.to));
+    // The carried tile follows the pointer, inside the list.
+    let lifted = carry.zip(moving).map(|((carry, _), _)| {
+        let pointer = ui.ctx().pointer_interact_pos();
+        let top = pointer.map_or(list.top(), |pointer| pointer.y - carry.grab);
+        top.clamp(list.top(), (list.bottom() - carry.height).max(list.top()))
+    });
+    let middle = carry
+        .zip(lifted)
+        .map(|((carry, _), top)| top + carry.height * 0.5);
+    // How many places its middle has gone past this frame, upward or downward.
+    let (mut up, mut down) = (0, 0);
+    // What the carried tile's own response said, and the place it holds.
+    let (mut held, mut released, mut place) = (false, false, None);
+    let mut started = None;
+    let mut previous: Option<&Tile> = None;
+    for slot in 0..tiles.len() {
+        let position = match moving {
+            Some((from, to)) if slot == to => from,
+            Some((from, to)) => {
+                let rank = slot - usize::from(slot > to);
+                rank + usize::from(rank >= from)
+            }
+            None => slot,
+        };
+        let tile_data = &tiles[position];
+        if previous.is_some_and(|previous| apart(previous, tile_data)) {
+            ui.add_space(8.0);
+        }
+        previous = Some(tile_data);
+        let mine = carry.is_some_and(|(carry, _)| carry.id == tile_data.id);
+        let response = tile(
+            ui,
+            tile_data,
+            showing == Some(tile_data.id),
+            icons_only,
+            mine && moving.is_some(),
+        );
+        if mine {
+            held = response.dragged_by(egui::PointerButton::Primary);
+            released = response.drag_stopped_by(egui::PointerButton::Primary);
+            place = Some(response.rect);
+        } else if let (Some((_, to)), Some(middle)) = (moving, middle) {
+            if slot < to && middle < response.rect.center().y {
+                up += 1;
+            } else if slot > to && middle > response.rect.center().y {
+                down += 1;
+            }
+        }
+        if carry.is_none() && response.drag_started_by(egui::PointerButton::Primary) {
+            started = Some((position, response.rect));
+        }
+        if reveal && showing == Some(tile_data.id) {
+            response.scroll_to_me(None);
+        }
+        if response.clicked() {
+            *action = Some(Action::Activate(tile_data.id));
+        }
+        response.context_menu(|ui| {
+            menu(ui, tiles, position, icons_only, action);
+        });
+    }
+    if let Some((position, rect)) = started {
+        // Carried from the next frame on.
+        let grab = ui
+            .input(|input| input.pointer.press_origin())
+            .map_or(rect.height() * 0.5, |origin| origin.y - rect.top());
+        let carry = Carry {
+            id: tiles[position].id,
+            to: position,
+            grab: grab.clamp(0.0, rect.height()),
+            height: rect.height(),
+            cancelled: false,
+        };
+        ui.data_mut(|data| data.insert_temp(carry_id(), carry));
+        ui.ctx().request_repaint();
+    }
+    let Some((mut carry, from)) = carry else {
+        return;
+    };
+    let to = moving.map(|(_, to)| to + down - up);
+    if released || !held {
+        // Let go, or the drag was taken from it.
+        ui.data_mut(|data| data.remove::<Carry>(carry_id()));
+        if released && let Some(to) = to.filter(|to| *to != from) {
+            *action = Some(Action::Move(tiles[from].index, tiles[to].index));
+        }
+        ui.ctx().request_repaint();
+        return;
+    }
+    let (Some(to), Some(top), Some(place)) = (to, lifted, place) else {
+        return;
+    };
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    if to != carry.to {
+        // The others move aside on the next frame.
+        carry.to = to;
+        ui.data_mut(|data| data.insert_temp(carry_id(), carry));
+        ui.ctx().request_repaint();
+    }
+    let rect = egui::Rect::from_min_size(egui::pos2(place.left(), top), place.size());
+    paint_carried(ui, rect, &tiles[from], icons_only);
+    // Near an edge of a list that has more tiles than fit, the list scrolls under
+    // the carried tile for as long as there is more to show.
+    let Some(pointer) = ui.ctx().pointer_interact_pos() else {
+        return;
+    };
+    let above = list.top() - ui.max_rect().top();
+    let below = ui.min_rect().bottom() + 4.0 - list.bottom();
+    let step = |depth: f32| {
+        (depth / SCROLL_EDGE).clamp(0.0, 1.0)
+            * SCROLL_SPEED
+            * ui.input(|input| input.stable_dt).min(0.05)
+    };
+    let delta = if above > 0.5 && pointer.y < list.top() + SCROLL_EDGE {
+        step(list.top() + SCROLL_EDGE - pointer.y).min(above)
+    } else if below > 0.5 && pointer.y > list.bottom() - SCROLL_EDGE {
+        -step(pointer.y - (list.bottom() - SCROLL_EDGE)).min(below)
+    } else {
+        0.0
+    };
+    if delta != 0.0 {
+        ui.scroll_with_delta_animation(
+            egui::vec2(0.0, delta),
+            egui::style::ScrollAnimation::none(),
+        );
+        ui.ctx().request_repaint();
+    }
+}
+
 /// Draw the strip. Call before any other panel so it takes the window's full height.
 pub(super) fn show(
     ctx: &egui::Context,
@@ -310,56 +560,7 @@ pub(super) fn show(
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.add_space(4.0);
-                        let pointer = ui.ctx().pointer_interact_pos();
-                        // The tile being dragged, and whether it was let go this frame.
-                        let mut dragged = None;
-                        // The first tile whose middle is below the pointer, and the
-                        // middle of the gap above it. None is past the last tile.
-                        let mut gap = None;
-                        let mut end = ui.cursor().top();
-                        for (position, tile_data) in tiles.iter().enumerate() {
-                            if starts_group(tiles, position) {
-                                ui.add_space(8.0);
-                            }
-                            let response =
-                                tile(ui, tile_data, showing == Some(tile_data.id), icons_only);
-                            if gap.is_none()
-                                && pointer
-                                    .is_some_and(|pointer| pointer.y < response.rect.center().y)
-                            {
-                                gap = Some((position, (end + response.rect.top()) * 0.5));
-                            }
-                            end = response.rect.bottom();
-                            let released = response.drag_stopped_by(egui::PointerButton::Primary);
-                            if released || response.dragged_by(egui::PointerButton::Primary) {
-                                dragged = Some((position, released));
-                            }
-                            if reveal && showing == Some(tile_data.id) {
-                                response.scroll_to_me(None);
-                            }
-                            if response.clicked() {
-                                action = Some(Action::Activate(tile_data.id));
-                            }
-                            response.context_menu(|ui| {
-                                menu(ui, tiles, position, icons_only, &mut action);
-                            });
-                        }
-                        if let Some((from, released)) = dragged {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                            let (gap, y) = gap.unwrap_or((tiles.len(), end + 1.0));
-                            // Taking the tile out moves the ones after it up a place.
-                            let to = gap - usize::from(gap > from);
-                            if to != from && released {
-                                action = Some(Action::Move(tiles[from].index, tiles[to].index));
-                            } else if to != from {
-                                // Where the tile lands if it is let go now.
-                                ui.painter().hline(
-                                    ui.max_rect().x_range().shrink(6.0),
-                                    y,
-                                    egui::Stroke::new(2.0_f32, ui.visuals().selection.stroke.color),
-                                );
-                            }
-                        }
+                        tiles_column(ui, list, tiles, showing, icons_only, reveal, &mut action);
                         ui.add_space(4.0);
                     });
                 let offset = scroll.state.offset.y;
@@ -497,7 +698,7 @@ mod tests {
         let labels: Vec<_> = tiles.iter().map(|tile| tile.label.as_str()).collect();
         assert_eq!(labels, ["Amber", "notes.sqlite", "Meteor", "Meteor"]);
         let gaps: Vec<_> = (0..tiles.len())
-            .map(|position| starts_group(&tiles, position))
+            .map(|position| position > 0 && apart(&tiles[position - 1], &tiles[position]))
             .collect();
         assert_eq!(gaps, [false, true, true, false]);
     }
@@ -1128,6 +1329,9 @@ mod tests {
         from: egui::Pos2,
         to: egui::Pos2,
     ) -> (Option<Action>, Option<Action>, egui::FullOutput) {
+        // These tests leave the tiles as they were whatever was asked for: a frame
+        // at rest has them back in their places before the next press.
+        tall_frame(ctx, tiles, vec![]);
         let press = click(from, egui::PointerButton::Primary, true);
         let mut carried = tall_frame(ctx, tiles, press).0;
         let mut output = None;
@@ -1142,18 +1346,76 @@ mod tests {
         (carried, released, output.unwrap())
     }
 
-    /// Where the mark of the place a dragged tile would land is drawn.
-    fn landing_marks(output: &egui::FullOutput) -> Vec<f32> {
+    /// The tile that is carried, by its lifted frame.
+    fn lifted(ctx: &egui::Context, output: &egui::FullOutput) -> Option<egui::Rect> {
+        let visuals = &ctx.style().visuals;
         clipped_shapes(output)
             .into_iter()
-            .filter_map(|(_, shape)| match shape {
-                egui::Shape::LineSegment { points, stroke }
-                    if points[0].y == points[1].y && stroke.width == 2.0 =>
+            .find_map(|(_, shape)| match shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == visuals.widgets.inactive.weak_bg_fill
+                        && rect.stroke == visuals.selection.stroke =>
                 {
-                    Some(points[0].y)
+                    Some(rect.rect)
                 }
                 _ => None,
             })
+    }
+
+    /// Where a name is drawn: the top of its line, the same for every name in one
+    /// place whatever its letters.
+    fn lines(output: &egui::FullOutput, name: &str) -> Vec<f32> {
+        clipped_shapes(output)
+            .into_iter()
+            .filter_map(|(_, shape)| match shape {
+                egui::Shape::Text(text) if text.galley.text() == name => Some(text.pos.y),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The line of each place's name with the strip at rest, top to bottom.
+    fn places(ctx: &egui::Context, tiles: &[Tile]) -> Vec<f32> {
+        tall_frame(ctx, tiles, vec![]);
+        let (_, output) = tall_frame(ctx, tiles, vec![]);
+        tiles
+            .iter()
+            .map(|tile| lines(&output, &tile.name)[0])
+            .collect()
+    }
+
+    /// What stands in each of `places`: the name drawn there now, or nothing where
+    /// the gap is. The tile that is carried is drawn somewhere else and is left out.
+    fn standing(
+        output: &egui::FullOutput,
+        tiles: &[Tile],
+        carried: &str,
+        places: &[f32],
+    ) -> Vec<Option<String>> {
+        places
+            .iter()
+            .map(|place| {
+                tiles
+                    .iter()
+                    .filter(|tile| tile.name != carried)
+                    .find(|tile| {
+                        lines(output, &tile.name)
+                            .iter()
+                            .any(|line| (line - place).abs() < 0.5)
+                    })
+                    .map(|tile| tile.name.clone())
+            })
+            .collect()
+    }
+
+    fn held(ctx: &egui::Context) -> bool {
+        ctx.data(|data| data.get_temp::<Carry>(carry_id()).is_some())
+    }
+
+    fn some(names: [&str; 4]) -> Vec<Option<String>> {
+        names
+            .iter()
+            .map(|name| (!name.is_empty()).then(|| (*name).to_owned()))
             .collect()
     }
 
@@ -1165,66 +1427,342 @@ mod tests {
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx);
         let names = names(&ctx, &tiles);
+        let places = places(&ctx, &tiles);
         let icon = egui::vec2(0.0, -24.0);
-        // The first tile, let go between the third and the fourth: nothing moves
-        // until then, and a mark between those two shows where it will land.
+        // The first tile, let go where the third stood: it is drawn at the pointer,
+        // the second and third have moved up, and the gap they left is its place.
         let (carried, released, output) = drag(&ctx, &tiles, names[0] + icon, names[2]);
         assert_eq!(carried, None);
         assert_eq!(released, Some(Action::Move(0, 2)));
-        let marks = landing_marks(&output);
-        assert_eq!(marks.len(), 1, "{marks:?}");
-        assert!(names[2].y < marks[0] && marks[0] < names[3].y + icon.y);
+        assert_eq!(
+            standing(&output, &tiles, "Acme", &places),
+            some(["Apex", "Atlas", "", "Cobalt"])
+        );
+        let tile = lifted(&ctx, &output).expect("the carried tile");
+        assert!(tile.contains(names[2]), "{tile:?}");
         // The last tile, let go above the middle of the second.
         let (carried, released, output) = drag(&ctx, &tiles, names[3], names[1] + icon);
         assert_eq!((carried, released), (None, Some(Action::Move(3, 1))));
-        let marks = landing_marks(&output);
-        assert_eq!(marks.len(), 1, "{marks:?}");
-        assert!(names[0].y < marks[0] && marks[0] < names[1].y + icon.y);
-        // Past the last tile is the last place, and above the first the first.
+        assert_eq!(
+            standing(&output, &tiles, "Cobalt", &places),
+            some(["Acme", "", "Apex", "Atlas"])
+        );
+        // Past the last tile is the last place, and above the first the first. The
+        // carried tile stays inside the list.
         let below = egui::pos2(names[3].x, 590.0);
-        assert_eq!(
-            drag(&ctx, &tiles, names[1], below).1,
-            Some(Action::Move(1, 3))
-        );
+        let (_, released, output) = drag(&ctx, &tiles, names[1], below);
+        assert_eq!(released, Some(Action::Move(1, 3)));
+        let tile = lifted(&ctx, &output).unwrap();
+        assert_eq!(tile.bottom(), 600.0 - ADD_HEIGHT);
         let above = egui::pos2(names[0].x, 1.0);
+        let (_, released, output) = drag(&ctx, &tiles, names[2], above);
+        assert_eq!(released, Some(Action::Move(2, 0)));
+        assert_eq!(lifted(&ctx, &output).unwrap().top(), 0.0);
         assert_eq!(
-            drag(&ctx, &tiles, names[2], above).1,
-            Some(Action::Move(2, 0))
+            standing(&output, &tiles, "Atlas", &places),
+            some(["", "Acme", "Apex", "Cobalt"])
         );
-        // Let go on either side of its own place, the tile stays: no mark, no move.
+        // Let go on either side of its own place, the tile stays: nothing moved
+        // aside, and nothing is asked for.
         for to in [names[1] + icon * 2.0, names[1] + egui::vec2(0.0, 20.0)] {
             let (carried, released, output) = drag(&ctx, &tiles, names[1] + icon, to);
             assert_eq!((carried, released), (None, None));
-            assert!(landing_marks(&output).is_empty());
+            assert_eq!(
+                standing(&output, &tiles, "Apex", &places),
+                some(["Acme", "", "Atlas", "Cobalt"])
+            );
         }
-        // A press and release in one place is still a click, with no mark.
-        let mut action = None;
-        for pressed in [true, false] {
-            let events = click(names[2], egui::PointerButton::Primary, pressed);
-            let (clicked, output) = tall_frame(&ctx, &tiles, events);
-            assert!(landing_marks(&output).is_empty());
-            action = clicked;
-        }
-        assert_eq!(action, Some(Action::Activate(tiles[2].id)));
-        // The other mouse button carries nothing.
-        let mut carried = None;
-        for events in [
-            click(names[0], egui::PointerButton::Secondary, true),
-            vec![egui::Event::PointerMoved(names[2])],
-            click(names[2], egui::PointerButton::Secondary, false),
-        ] {
-            let (action, output) = tall_frame(&ctx, &tiles, events);
-            assert!(landing_marks(&output).is_empty());
-            carried = carried.or(action);
-        }
-        assert_eq!(carried, None);
-        // With nothing held the strip comes to rest.
+        assert!(!held(&ctx));
+        // With nothing held the strip comes to rest, every tile in its place.
         let rests = (0..120).any(|_| {
             let (_, output) = tall_frame(&ctx, &tiles, vec![]);
+            assert!(lifted(&ctx, &output).is_none());
+            assert_eq!(
+                standing(&output, &tiles, "", &places),
+                some(["Acme", "Apex", "Atlas", "Cobalt"])
+            );
             output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
                 == std::time::Duration::MAX
         });
         assert!(rests, "the strip keeps asking for frames");
+    }
+
+    #[test]
+    fn a_carried_tile_follows_the_pointer_and_the_others_make_room_frame_by_frame() {
+        let (saved, _) = saved();
+        let windows = four();
+        let tiles = tiles(&windows, &saved);
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let names = names(&ctx, &tiles);
+        let places = places(&ctx, &tiles);
+        let pitch = places[1] - places[0];
+        let fold = 600.0 - ADD_HEIGHT;
+        // Down from the first place to past the last, then back up, a few points a
+        // frame. The pointer holds the tile where it was pressed: on its name.
+        for (carried, start, end) in [("Acme", 0, 3), ("Cobalt", 3, 0)] {
+            let from = names[start];
+            let to = egui::pos2(from.x, if end > start { 560.0 } else { 8.0 });
+            tall_frame(&ctx, &tiles, vec![]);
+            let press = click(from, egui::PointerButton::Primary, true);
+            assert_eq!(tall_frame(&ctx, &tiles, press).0, None);
+            let (_, output) = tall_frame(&ctx, &tiles, vec![]);
+            // Until it has moved a little, nothing is carried.
+            assert!(lifted(&ctx, &output).is_none() && !held(&ctx), "{carried}");
+            let (mut gaps, mut frames) = (Vec::new(), 0);
+            let steps = ((to.y - from.y).abs() / 5.0) as usize;
+            for step in 0..=steps + 2 {
+                let pos = from + (to - from) * (step.min(steps) as f32 / steps as f32);
+                let (action, output) =
+                    tall_frame(&ctx, &tiles, vec![egui::Event::PointerMoved(pos)]);
+                assert_eq!(action, None, "{carried}, step {step}");
+                let Some(tile) = lifted(&ctx, &output) else {
+                    // The frames before the drag is taken for one.
+                    assert!(gaps.is_empty() && step < 4, "{carried}, step {step}");
+                    continue;
+                };
+                frames += 1;
+                // The tile is drawn where the pointer has it: its name stays under
+                // the pointer, until the list's edge stops the tile.
+                let held_at = egui::pos2(pos.x, pos.y - (from.y - names[start].y));
+                let free = tile.top() > 0.0 && tile.bottom() < fold;
+                let name = clipped_shapes(&output)
+                    .into_iter()
+                    .filter_map(|(_, shape)| match shape {
+                        egui::Shape::Text(text) if text.galley.text() == carried => {
+                            Some(text.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .next_back()
+                    .expect("the carried tile's name");
+                assert!(tile.contains(name), "{carried}, step {step}");
+                if free {
+                    assert!((name.y - held_at.y).abs() < 1.0, "{carried}, step {step}");
+                }
+                assert!(tile.top() >= 0.0 && tile.bottom() <= fold, "{tile:?}");
+                // The others stand in their order around one gap, and the gap is
+                // never more than a place from the tile's middle.
+                let standing = standing(&output, &tiles, carried, &places);
+                let others: Vec<_> = standing.iter().flatten().cloned().collect();
+                let expected: Vec<_> = tiles
+                    .iter()
+                    .filter(|tile| tile.name != carried)
+                    .map(|tile| tile.name.clone())
+                    .collect();
+                assert_eq!(others, expected, "{carried}, step {step}");
+                let gap = standing.iter().position(Option::is_none).unwrap();
+                // A name's line is 37 points below its tile's top. Past the last
+                // tile the gap has nowhere further to go.
+                let top = tile.top().min(places[3] - 37.0);
+                assert!(
+                    (top - (places[gap] - 37.0)).abs() < pitch + 6.0,
+                    "{carried}, step {step}: gap {gap}, tile {tile:?}"
+                );
+                gaps.push(gap);
+            }
+            assert!(frames > 20, "{carried}: {frames} frames");
+            // The gap starts at the tile's own place and goes one place at a time
+            // to the far end, never back.
+            assert_eq!((gaps[0], *gaps.last().unwrap()), (start, end), "{gaps:?}");
+            assert!(
+                gaps.windows(2).all(|pair| {
+                    let step = pair[1] as isize - pair[0] as isize;
+                    step == 0 || step == if end > start { 1 } else { -1 }
+                }),
+                "{carried}: {gaps:?}"
+            );
+            let release = click(to, egui::PointerButton::Primary, false);
+            assert_eq!(
+                tall_frame(&ctx, &tiles, release).0,
+                Some(Action::Move(start, end)),
+                "{carried}"
+            );
+            assert!(!held(&ctx));
+        }
+    }
+
+    #[test]
+    fn escape_puts_a_carried_tile_back_and_a_click_carries_nothing() {
+        let (saved, _) = saved();
+        let windows = four();
+        let tiles = tiles(&windows, &saved);
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let names = names(&ctx, &tiles);
+        let places = places(&ctx, &tiles);
+        let rest = some(["Acme", "Apex", "Atlas", "Cobalt"]);
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let moved = |pos| vec![egui::Event::PointerMoved(pos)];
+        // Carried from the first place to a little past the middle of the third.
+        tall_frame(
+            &ctx,
+            &tiles,
+            click(names[0], egui::PointerButton::Primary, true),
+        );
+        let third = names[2] + egui::vec2(0.0, 10.0);
+        for step in 1..=6 {
+            let pos = names[0] + (third - names[0]) * (step.min(4) as f32 / 4.0);
+            tall_frame(&ctx, &tiles, moved(pos));
+        }
+        let (_, output) = tall_frame(&ctx, &tiles, vec![]);
+        assert!(lifted(&ctx, &output).is_some());
+        assert_eq!(
+            standing(&output, &tiles, "Acme", &places),
+            some(["Apex", "Atlas", "", "Cobalt"])
+        );
+        // Escape: every tile is back in its place on that frame, and stays there
+        // however the pointer moves while the button is still down.
+        let (action, output) = tall_frame(&ctx, &tiles, vec![escape.clone()]);
+        assert_eq!(action, None);
+        assert!(lifted(&ctx, &output).is_none());
+        assert_eq!(standing(&output, &tiles, "", &places), rest);
+        for pos in [names[3], names[1], names[3]] {
+            let (action, output) = tall_frame(&ctx, &tiles, moved(pos));
+            assert_eq!(action, None);
+            assert!(lifted(&ctx, &output).is_none());
+            assert_eq!(standing(&output, &tiles, "", &places), rest);
+        }
+        // Letting go there moves nothing, and the next drag is a drag again.
+        let release = click(names[3], egui::PointerButton::Primary, false);
+        assert_eq!(tall_frame(&ctx, &tiles, release).0, None);
+        assert!(!held(&ctx));
+        assert_eq!(
+            drag(&ctx, &tiles, names[0], third).1,
+            Some(Action::Move(0, 2))
+        );
+        // Escape with nothing carried is left for whoever wants it.
+        let mut unused = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 600.0),
+                )),
+                events: vec![escape],
+                ..Default::default()
+            },
+            |ctx| {
+                show(ctx, &tiles, None, false, false);
+                unused = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+            },
+        );
+        assert!(unused);
+        // A press and release in one place is still a click: nothing is carried
+        // and no tile leaves its place.
+        let mut action = None;
+        for pressed in [true, false] {
+            let events = click(names[2], egui::PointerButton::Primary, pressed);
+            let (clicked, output) = tall_frame(&ctx, &tiles, events);
+            assert!(lifted(&ctx, &output).is_none() && !held(&ctx));
+            assert_eq!(standing(&output, &tiles, "", &places), rest);
+            action = clicked;
+        }
+        assert_eq!(action, Some(Action::Activate(tiles[2].id)));
+        // The other mouse button opens the menu, and carries nothing even when it
+        // is dragged.
+        let mut carried = None;
+        for events in [
+            click(names[0], egui::PointerButton::Secondary, true),
+            moved(names[1]),
+            moved(names[2]),
+            click(names[2], egui::PointerButton::Secondary, false),
+        ] {
+            let (action, output) = tall_frame(&ctx, &tiles, events);
+            assert!(lifted(&ctx, &output).is_none() && !held(&ctx));
+            assert_eq!(standing(&output, &tiles, "", &places), rest);
+            carried = carried.or(action);
+        }
+        assert_eq!(carried, None);
+        for pressed in [true, false] {
+            tall_frame(
+                &ctx,
+                &tiles,
+                click(names[1], egui::PointerButton::Secondary, pressed),
+            );
+        }
+        let (_, output) = tall_frame(&ctx, &tiles, vec![]);
+        assert!(painted(&output, "Move up").is_some() && !held(&ctx));
+    }
+
+    #[test]
+    fn carrying_a_tile_to_an_edge_scrolls_a_strip_that_has_more_tiles_than_fit() {
+        let (saved, _) = saved();
+        // More tiles than a 300 point window can show.
+        let windows: Vec<_> = (0..12)
+            .map(|id| open(None, &format!("Tile {id:02}"), id))
+            .collect();
+        let tiles = tiles(&windows, &saved);
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let fold = 300.0 - ADD_HEIGHT;
+        strip_frame(&ctx, &tiles, false, vec![]);
+        let (_, output) = strip_frame(&ctx, &tiles, false, vec![]);
+        assert_eq!(hairlines(&output), [fold - 0.5]);
+        let from = painted(&output, "Tile 01").unwrap().center();
+        let moved = |pos| vec![egui::Event::PointerMoved(pos)];
+        // Frames for as long as the strip asks for them at once, the button held.
+        let scrolled = |events: Vec<egui::Event>| {
+            let (mut action, mut output) = strip_frame(&ctx, &tiles, false, events);
+            let mut frames = 0;
+            while output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                == std::time::Duration::ZERO
+            {
+                frames += 1;
+                assert!(frames < 600, "the strip keeps scrolling");
+                let frame = strip_frame(&ctx, &tiles, false, vec![]);
+                action = action.or(frame.0);
+                output = frame.1;
+            }
+            assert_eq!(action, None);
+            (frames, output)
+        };
+        strip_frame(
+            &ctx,
+            &tiles,
+            false,
+            click(from, egui::PointerButton::Primary, true),
+        );
+        // Carried in the middle of the list, nothing scrolls.
+        let middle = egui::pos2(from.x, 130.0);
+        strip_frame(&ctx, &tiles, false, moved(from.lerp(middle, 0.5)));
+        let (frames, output) = scrolled(moved(middle));
+        assert!(frames < 4 && held(&ctx), "{frames} frames");
+        assert_eq!(hairlines(&output), [fold - 0.5]);
+        // At the bottom edge the list scrolls under the tile to its end, and then
+        // comes to rest: the tile has the last place.
+        let (frames, output) = scrolled(moved(egui::pos2(from.x, fold - 4.0)));
+        assert!(frames > 10, "{frames} frames");
+        assert_eq!(hairlines(&output), [0.5]);
+        let tile = lifted(&ctx, &output).expect("the carried tile");
+        assert_eq!(tile.bottom(), fold);
+        let last = painted(&output, "Tile 11").unwrap();
+        assert!(last.bottom() < tile.top(), "{last:?} above {tile:?}");
+        // Back at the top edge it scrolls all the way up again.
+        let (frames, output) = scrolled(moved(egui::pos2(from.x, 4.0)));
+        assert!(frames > 10, "{frames} frames");
+        assert_eq!(hairlines(&output), [fold - 0.5]);
+        assert_eq!(lifted(&ctx, &output).unwrap().top(), 0.0);
+        let first = painted(&output, "Tile 00").unwrap();
+        assert!(first.top() > lifted(&ctx, &output).unwrap().bottom());
+        // Down again and let go: from the second place to the last.
+        scrolled(moved(egui::pos2(from.x, fold - 4.0)));
+        let release = click(
+            egui::pos2(from.x, fold - 4.0),
+            egui::PointerButton::Primary,
+            false,
+        );
+        assert_eq!(
+            strip_frame(&ctx, &tiles, false, release).0,
+            Some(Action::Move(1, 11))
+        );
+        assert!(!held(&ctx));
     }
 
     #[test]
@@ -1276,7 +1814,8 @@ mod tests {
     }
 
     /// CPU cost of the strip while a tile is carried along it: the pointer moves on
-    /// every frame, so every frame works out and marks the place it would land.
+    /// every frame, so every frame draws the tile at the pointer and the others
+    /// around the place it would take.
     #[test]
     #[ignore = "manual connection strip drag CPU benchmark"]
     fn connection_strip_drag_frame_benchmark() {

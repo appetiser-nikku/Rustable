@@ -2817,6 +2817,22 @@ mod launcher_tests {
         assert_eq!(strip(&harness), moved);
         assert_eq!(harness.manager.showing(), showing);
         assert_eq!(open_rows(&mut harness), moved);
+        // Carried again and put back with Escape: letting go then moves nothing.
+        let output = harness.frame(vec![]);
+        let from = tile(&output, "Scratch");
+        let to = tile(&output, "Meteor") + egui::vec2(0.0, 30.0);
+        harness.frame(vec![
+            egui::Event::PointerMoved(from),
+            button(from, primary, true),
+        ]);
+        for step in [0.3, 0.6, 1.0] {
+            harness.frame(vec![egui::Event::PointerMoved(from + (to - from) * step)]);
+        }
+        harness.key(egui::Key::Escape, egui::Modifiers::NONE);
+        harness.frame(vec![button(to, primary, false)]);
+        harness.frame(vec![]);
+        assert_eq!(strip(&harness), moved);
+        assert_eq!(harness.manager.showing(), showing);
         // One more opens last, and the moved tile keeps the place it was given.
         let later = harness.open_demo("Later");
         harness.settle();
