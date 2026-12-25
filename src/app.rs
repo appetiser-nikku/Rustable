@@ -2534,7 +2534,7 @@ impl Rustable {
                         self.triggers = triggers;
                         self.details_loaded = true;
                         self.status = "Table details loaded".into();
-                        self.cache_table_result();
+                        self.cache_table_details();
                     }
                 }
                 Ok(Payload::Definition { name, sql }) => {

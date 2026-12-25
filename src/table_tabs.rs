@@ -277,6 +277,16 @@ impl Rustable {
         self.recount_parked_edits();
     }
     pub(super) fn cache_table_result(&mut self) {
+        self.cache_table(true);
+    }
+
+    /// The reply with a table's indexes and triggers changes no rows. Under a SQL
+    /// editor the selection on screen is the editor's, and the tab keeps its own.
+    pub(super) fn cache_table_details(&mut self) {
+        self.cache_table(self.view != View::Query);
+    }
+
+    fn cache_table(&mut self, selection: bool) {
         if let Some(tab) = self
             .table_tabs
             .iter_mut()
@@ -290,8 +300,10 @@ impl Rustable {
                 triggers: self.triggers.clone(),
                 foreign_keys: self.foreign_keys.clone(),
             }));
-            tab.selected = self.selected;
-            tab.selection = self.row_selection.clone();
+            if selection {
+                tab.selected = self.selected;
+                tab.selection = self.row_selection.clone();
+            }
         }
     }
     pub(super) fn keep_table_tab(&mut self, name: &str) {
@@ -1966,7 +1978,6 @@ mod tests {
     /// same before the fix for a tab with nothing staged: the fix lets it happen to
     /// a tab that has changes.
     #[test]
-    #[ignore = "selection only; not new in kind"]
     fn recheck_table_details_that_arrive_under_an_editor_do_not_give_the_tab_the_editors_selection()
     {
         let (_ctx, _file, _observer, mut app) = store();
