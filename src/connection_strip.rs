@@ -91,19 +91,21 @@ fn starts_group(tiles: &[Tile], position: usize) -> bool {
         && (tiles[position].group.is_none() || tiles[position].group != tiles[position - 1].group)
 }
 
+/// One line, cut short with an ellipsis where the name does not fit.
 fn label_galley(
     ui: &egui::Ui,
     label: &str,
     width: f32,
     color: egui::Color32,
 ) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple(
+    let mut job = egui::text::LayoutJob::simple_singleline(
         label.to_owned(),
         egui::FontId::proportional(11.0),
         color,
-        width,
     );
-    job.wrap.max_rows = 2;
+    job.wrap.max_width = width;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
     job.halign = egui::Align::Center;
     ui.fonts_mut(|fonts| fonts.layout_job(job))
 }
@@ -115,7 +117,7 @@ fn tile(ui: &mut egui::Ui, tile: &Tile, showing: bool, icons_only: bool) -> egui
     } else {
         ui.visuals().text_color()
     };
-    let label = (!icons_only).then(|| label_galley(ui, &tile.label, width - 10.0, color));
+    let label = (!icons_only).then(|| label_galley(ui, &tile.label, width - 8.0, color));
     let height = label.as_ref().map_or(40.0, |label| 44.0 + label.size().y);
     // A click shows the connection; a drag moves its tile along the strip.
     let (rect, response) =
@@ -156,7 +158,11 @@ fn tile(ui: &mut egui::Ui, tile: &Tile, showing: bool, icons_only: bool) -> egui
             ui.visuals().extreme_bg_color.gamma_multiply(0.6),
         );
     }
+    // The hover names the connection. A group's name that was cut short here is
+    // given under it.
+    let mut group = None;
     if let Some(label) = label {
+        group = (label.elided && tile.label != tile.name).then_some(tile.label.as_str());
         ui.painter()
             .galley(egui::pos2(rect.center().x, rect.top() + 37.0), label, color);
     }
@@ -177,6 +183,9 @@ fn tile(ui: &mut egui::Ui, tile: &Tile, showing: bool, icons_only: bool) -> egui
         } else {
             tile.name.clone()
         });
+        if let Some(group) = group {
+            ui.weak(group);
+        }
     })
 }
 
@@ -559,25 +568,40 @@ mod tests {
     }
 
     #[test]
-    fn long_labels_take_two_lines_and_then_an_ellipsis() {
+    fn a_label_stays_on_one_line_and_ends_in_an_ellipsis_when_it_does_not_fit() {
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx);
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let short = label_galley(ui, "Meteor", 58.0, egui::Color32::WHITE);
-                assert_eq!(short.rows.len(), 1);
-                assert!(!short.elided);
-                let two = label_galley(ui, "Apex Data Ledger", 58.0, egui::Color32::WHITE);
-                assert_eq!(two.rows.len(), 2);
-                assert!(!two.elided);
-                let long = label_galley(
-                    ui,
+                // The width a tile with names has for its own.
+                let width = TEXT_WIDTH - 8.0;
+                let label = |text: &str| label_galley(ui, text, width, egui::Color32::WHITE);
+                let line = label("Meteor").size().y;
+                for whole in ["Meteor", "Borealises", "Production", "Atlas west"] {
+                    let galley = label(whole);
+                    assert_eq!(galley.rows.len(), 1, "{whole}");
+                    assert!(!galley.elided, "{whole}");
+                    assert_eq!(galley.rows[0].text(), whole);
+                }
+                // One word too long for the tile is cut, never carried over to a
+                // second line; so are several words.
+                for long in [
+                    "Warehouses",
+                    "Counterweights",
+                    "Apex Data Ledger",
                     "Borealis internal reporting warehouse",
-                    58.0,
-                    egui::Color32::WHITE,
-                );
-                assert_eq!(long.rows.len(), 2);
-                assert!(long.elided);
+                ] {
+                    let galley = label(long);
+                    assert_eq!(galley.rows.len(), 1, "{long}");
+                    assert!(galley.elided, "{long}");
+                    assert!(galley.size().x <= width, "{long}: {}", galley.size().x);
+                    assert_eq!(galley.size().y, line, "{long}");
+                    let row = galley.rows[0].text();
+                    assert!(row.ends_with('…'), "{long}: {row}");
+                    // As much of the name as fits, not only its first word.
+                    let kept = row.trim_end_matches('…');
+                    assert!(long.starts_with(kept) && kept.chars().count() >= 7, "{row}");
+                }
             });
         });
     }
@@ -983,6 +1007,69 @@ mod tests {
         assert!(painted(&output, "Amber").is_none());
     }
 
+    #[test]
+    fn the_hover_gives_the_whole_name_of_a_label_that_was_cut() {
+        let (mut saved, _) = saved();
+        let long = "Borealis reporting warehouses";
+        let group = saved.add_group(long.into()).unwrap();
+        let mut profile = Profile::draft(
+            "Cobalt replica".into(),
+            ConnectionKind::SQLite {
+                path: "fixture.sqlite".into(),
+            },
+        );
+        profile.group = Some(group);
+        saved.add_profile(profile).unwrap();
+        let profiles = saved.profiles.clone();
+        let windows = vec![
+            open(profiles.last(), "Cobalt replica", 1),
+            open(Some(&profiles[1]), "Meteor MySQL", 2),
+            open(None, "Atlas scratch database", 3),
+        ];
+        let tiles = tiles(&windows, &saved);
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        ctx.style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let names = names_of(&ctx, &tiles, |tile| &tile.label);
+        // How often each text is painted while the pointer rests on a tile.
+        let hovered = |position: usize, texts: [&str; 3]| {
+            let mut output = None;
+            for _ in 0..4 {
+                let events = vec![egui::Event::PointerMoved(names[position])];
+                output = Some(tall_frame(&ctx, &tiles, events).1);
+            }
+            let shapes = output.unwrap();
+            texts.map(|value| {
+                clipped_shapes(&shapes)
+                    .into_iter()
+                    .filter(|(_, shape)| {
+                        matches!(shape, egui::Shape::Text(text) if text.galley.text() == value)
+                    })
+                    .count()
+            })
+        };
+        // A group's name that did not fit: the connection's name and state, then
+        // the group's name in full, beside the tile's own cut label.
+        assert_eq!(
+            hovered(0, ["Cobalt replica · connecting…", long, "Meteor"]),
+            [1, 2, 1]
+        );
+        // One that fits is not repeated.
+        assert_eq!(
+            hovered(1, ["Meteor MySQL · connecting…", "Meteor", long]),
+            [1, 1, 1]
+        );
+        // A connection with no group shows its own name, which the hover has whole.
+        let name = "Atlas scratch database";
+        assert_eq!(
+            hovered(2, ["Atlas scratch database · connecting…", name, long]),
+            [1, 1, 1]
+        );
+    }
+
     /// Four connections with no group, in the order they opened.
     fn four() -> Vec<SessionWindow> {
         ["Acme", "Apex", "Atlas", "Cobalt"]
@@ -1016,11 +1103,20 @@ mod tests {
     /// Where each tile's name is painted, by position: a little below the tile's
     /// middle. Its icon is 24 points higher, above the middle.
     fn names(ctx: &egui::Context, tiles: &[Tile]) -> Vec<egui::Pos2> {
+        names_of(ctx, tiles, |tile| &tile.name)
+    }
+
+    /// The same for tiles that show a group's name: `label` is what each shows.
+    fn names_of(
+        ctx: &egui::Context,
+        tiles: &[Tile],
+        label: impl Fn(&Tile) -> &String,
+    ) -> Vec<egui::Pos2> {
         tall_frame(ctx, tiles, vec![]);
         let (_, output) = tall_frame(ctx, tiles, vec![]);
         tiles
             .iter()
-            .map(|tile| painted(&output, &tile.name).unwrap().center())
+            .map(|tile| painted(&output, label(tile)).unwrap().center())
             .collect()
     }
 
