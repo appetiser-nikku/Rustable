@@ -2354,12 +2354,18 @@ impl Rustable {
                         // No database was chosen in the profile: ask first.
                         self.navigator.temporary = true;
                         self.open_navigator(true);
+                    } else if !self.has_query_tabs()
+                        && let Some(object) = self.objects.first()
+                    {
+                        // No SQL editor to start on: the browser's Redis demo,
+                        // which has this session under it. Its first table, as before.
+                        self.open_table(object.name.clone());
                     }
                     if std::mem::take(&mut self.show_recovered_on_connect) {
                         self.show_query();
                     }
-                    // No table is opened here, so none of its rows are asked for:
-                    // the workspace starts on a SQL editor.
+                    // A SQL workspace opens no table, so none of its rows are
+                    // asked for: it starts on a SQL editor.
                     self.start_on_editor();
                 }
                 Ok(Payload::Table {

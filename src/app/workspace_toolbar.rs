@@ -2950,6 +2950,22 @@ mod tests {
     }
 
     #[test]
+    fn a_session_under_a_workspace_without_sql_editors_opens_its_first_table_as_before() {
+        // The browser's Redis demo is the one workspace that has a SQL session
+        // and no SQL editor to start on. Another without editors stands in.
+        let ctx = egui::Context::default();
+        let mut app = Rustable::specialized_preview(
+            &ctx,
+            "influx",
+            crate::document_connection::Engine::MongoDb,
+        );
+        connected(&mut app, "SQLite", &["listings", "owners"]);
+        assert!(app.view == View::Data && app.browse.table == "listings");
+        assert!(matches!(app.pending, Some(Pending::Table)));
+        assert_eq!(open_editors(&app), 0);
+    }
+
+    #[test]
     fn a_connection_that_asks_for_its_database_shows_no_table_under_the_picker() {
         let ctx = egui::Context::default();
         let mut app = workspace_app(&ctx);
