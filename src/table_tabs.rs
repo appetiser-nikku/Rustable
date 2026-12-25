@@ -236,8 +236,11 @@ impl Rustable {
         matches!(self.pending, Some(Pending::Plan(_) | Pending::Apply))
     }
 
-    /// Give the table tab on screen its parked changes back. They wait with the tab
-    /// while other changes are staged: two sets are never merged into one save.
+    /// The table tab that comes on screen takes its parked changes back, with their
+    /// undo history. The history left on screen goes: it is that of the tab or SQL
+    /// editor shown before, and undo here must never bring their changes back. While
+    /// other changes are staged the tab's own wait with it: two sets are never merged
+    /// into one save.
     pub(super) fn resume_tab_edits(&mut self) {
         let Some(id) = self.table_tab_on_screen() else {
             return;
@@ -245,15 +248,18 @@ impl Rustable {
         let Some(tab) = self.table_tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
-        if tab.edits.is_empty() || !self.changes.is_empty() {
+        if !self.changes.is_empty() {
             return;
         }
         let edits = std::mem::take(&mut tab.edits);
+        let resumed = !edits.changes.is_empty();
         self.changes = edits.changes;
         self.change_history = edits.history;
-        self.review = None;
-        self.review_sql.clear();
-        self.recount_parked_edits();
+        if resumed {
+            self.review = None;
+            self.review_sql.clear();
+            self.recount_parked_edits();
+        }
     }
 
     /// Drop the changes parked with one tab, or with every tab.
@@ -449,6 +455,7 @@ impl Rustable {
             self.close_table_confirmation = Some(id);
             return;
         }
+        let on_screen = self.table_tab_on_screen() == Some(id);
         if !self.finish_cell_edit() {
             return;
         }
@@ -458,6 +465,11 @@ impl Rustable {
             return;
         }
         self.table_tabs.retain(|tab| tab.id != id);
+        if on_screen {
+            // Its undo history ends with it: undo in the tab shown next brings back
+            // that tab's own changes and no others.
+            self.clear_change_history();
+        }
         if self.active_table_tab != Some(id) {
             return;
         }
@@ -1383,6 +1395,42 @@ mod tests {
     }
 
     #[test]
+    fn undo_in_a_table_tab_never_brings_back_what_an_editor_discarded() {
+        let mut app = app();
+        app.pending = None;
+        let first = loaded(&mut app, "first");
+        app.show_query();
+        app.changes.push(Change::InsertRow {
+            id: 101,
+            table: "second".into(),
+            fields: vec![],
+        });
+        app.record_changes();
+        app.discard_changes();
+        // In the editor the discard can be undone and discarded again.
+        undo(&mut app);
+        assert_eq!(app.changes.len(), 1);
+        app.discard_changes();
+        app.activate_table_tab_id(first);
+        assert!(app.navigation_confirmation.is_none() && app.view != View::Query);
+        undo(&mut app);
+        assert!(app.changes.is_empty(), "{:?}", app.changes);
+        // The same when the table comes back because the last editor closed.
+        app.show_query();
+        app.changes.push(Change::InsertRow {
+            id: 102,
+            table: "second".into(),
+            fields: vec![],
+        });
+        app.record_changes();
+        app.discard_changes();
+        app.close_tab(app.tab);
+        assert!(app.view != View::Query);
+        undo(&mut app);
+        assert!(app.changes.is_empty(), "{:?}", app.changes);
+    }
+
+    #[test]
     fn an_editor_shown_while_rows_load_takes_neither_changes_nor_their_undo() {
         let mut app = app();
         app.pending = None;
@@ -1667,12 +1715,10 @@ mod tests {
         );
     }
 
-    /// Finding 3. Closing the tab on screen leaves its undo history on screen, so
-    /// undo in the tab shown next brings the closed tab's change back there. The end
-    /// result is what it was before the change (one history for the window); it is
-    /// kept here because the history is now meant to belong to a tab.
+    /// Finding 3. Closing the tab on screen left its undo history on screen, so undo
+    /// in the tab shown next brought the closed tab's change back there. Closing a
+    /// tab now ends its history.
     #[test]
-    #[ignore = "same result as before the change; see the review report"]
     fn review_undo_does_not_bring_back_the_changes_of_a_tab_that_was_closed() {
         let (ctx, _file, observer, mut app) = store();
         app.keep_table_tab("customers");
@@ -2340,9 +2386,10 @@ mod tests {
             }
         }
 
-        /// Fails at seed 98 on finding 3: a closed tab's history is undone elsewhere.
+        /// Failed at seed 98 on finding 3 (a closed tab's history undone elsewhere)
+        /// until closing a tab ended its undo history.
         #[test]
-        #[ignore = "exploration; fails on finding 3"]
+        #[ignore = "exploration"]
         fn random_navigation_strict() {
             run(1..200, false);
         }

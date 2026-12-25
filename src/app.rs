@@ -2744,6 +2744,8 @@ impl Rustable {
         self.filter.clear();
         self.view = View::Data;
         self.remember_table_tab();
+        // The undo history of whatever was on screen does not follow to this tab.
+        self.resume_tab_edits();
     }
 
     fn follow_foreign_key(
