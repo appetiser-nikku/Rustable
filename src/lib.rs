@@ -171,6 +171,7 @@ mod sqlite_language_server;
 mod ssh_prompt;
 mod ssh_tunnel;
 pub use ssh_prompt::helper as ssh_askpass_helper;
+mod title_bar;
 mod updates;
 mod vim;
 
