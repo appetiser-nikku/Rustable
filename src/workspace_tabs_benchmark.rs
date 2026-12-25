@@ -85,6 +85,48 @@ fn workspace_tab_strip_frame_benchmark() {
     }
 }
 
+/// Switching among 300 tabs that each hold 200 unsaved rows, every fourth frame: the
+/// tab left keeps its changes and the tab shown gets its own back. The switch is
+/// timed with the frame after it. Candidate-only: a revision that asks before
+/// leaving unsaved changes never switches, and this never runs there.
+#[test]
+#[ignore = "manual unsaved tab switch CPU benchmark"]
+fn workspace_tab_unsaved_switch_frame_benchmark() {
+    let (count, staged) = (300, 200);
+    let ctx = egui::Context::default();
+    let mut app = workspace_tabs_benchmark_app(&ctx, count);
+    let ids: Vec<u64> = app.table_tabs.iter().map(|tab| tab.id).collect();
+    for id in &ids {
+        app.activate_table_tab_id(*id);
+        let table = app.browse.table.clone();
+        app.changes
+            .extend((0..staged as u64).map(|row| Change::InsertRow {
+                id: row + 1,
+                table: table.clone(),
+                fields: vec![],
+            }));
+        app.record_changes();
+    }
+    let mut samples = Vec::new();
+    for frame in 0..180_usize {
+        // Frame 100 is the first after a 30-second idle period.
+        let time = frame as f64 / 60.0 + if frame >= 100 { 30.0 } else { 0.0 };
+        let start = std::time::Instant::now();
+        if frame % 4 == 0 {
+            app.activate_table_tab_id(ids[frame * 37 % ids.len()]);
+            assert!(app.pending.is_none(), "a loaded tab was requested again");
+            assert_eq!(app.changes.len(), staged, "the tab shown has its own changes");
+        }
+        let switch = start.elapsed().as_secs_f64() * 1000.0;
+        let (ms, _) = workspace_tabs_benchmark_frame(&ctx, &mut app, time, vec![], None);
+        if frame >= 20 {
+            samples.push(switch + ms);
+        }
+    }
+    samples.sort_by(f64::total_cmp);
+    crate::ui_benchmark::report(&format!("tabs/unsaved/{count}/switch"), &samples);
+}
+
 fn workspace_tabs_benchmark_text(output: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
     fn find(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
         match shape {

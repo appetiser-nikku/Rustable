@@ -187,7 +187,7 @@ def main():
     parser.add_argument('--postgres-connections', action='store_true', help='Compare only the PostgreSQL connection form at two sizes')
     parser.add_argument('--connection-activity', action='store_true', help='Compare only idle and busy connection toolbar CPU rendering')
     parser.add_argument('--matrix-connector', action='store_true', help='Compare the MCP setup dialog including copy feedback and idle resume')
-    parser.add_argument('--workspace-tabs', action='store_true', help='Compare only the workspace with 8 and 300 open tabs, idle and switching; also records the candidate-only all-tabs list; combines with --connection-list')
+    parser.add_argument('--workspace-tabs', action='store_true', help='Compare only the workspace with 8 and 300 open tabs, idle and switching; also records the candidate-only all-tabs list and switching among tabs with unsaved changes; combines with --connection-list')
     parser.add_argument('--redis-tls', action='store_true', help='Compare existing standalone, Cluster, Sentinel and expanded Redis security forms')
     parser.add_argument('--connection-shell', action='store_true', help='Also record the one-window strip, switcher and connection-switching workloads on the candidate')
     parser.add_argument('--base', required=True, help='Git revision to compare against')
@@ -572,6 +572,18 @@ def main():
                         raise ValueError('missing all-tabs list workload')
                     absolute.append(parsed)
                 (logs / 'tab-list-new-workload.json').write_text(json.dumps(dict(scope='Candidate-only all-tabs list with 300 tabs: opening, wheel scrolling and the first frame after idle; no pre-existing feature comparison', runs=absolute), indent=2))
+                # A base that asks before leaving unsaved changes never switches
+                # away from them. Record absolute release costs, not a comparison.
+                absolute = []
+                for index in range(args.runs):
+                    result = run([str(head_binary), 'workspace_tab_unsaved_switch_frame_benchmark', '--ignored', '--nocapture', '--test-threads=1'], root, capture_output=True)
+                    output = result.stdout + result.stderr
+                    (logs / f'head-tab-unsaved-{index}.log').write_text(output)
+                    parsed = parse_output(output)
+                    if set(parsed) != {'tabs/unsaved/300/switch'}:
+                        raise ValueError('missing unsaved tab switch workload')
+                    absolute.append(parsed)
+                (logs / 'tab-unsaved-new-workload.json').write_text(json.dumps(dict(scope='Candidate-only switching among 300 tabs that each hold 200 unsaved rows, every fourth frame, the switch timed with the frame after it; no pre-existing feature comparison', runs=absolute), indent=2))
             if args.redis_editing:
                 # This interaction did not exist in the base. Record absolute
                 # release costs, not a misleading comparison with one old row.

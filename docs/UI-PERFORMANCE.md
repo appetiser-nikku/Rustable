@@ -2819,6 +2819,14 @@ The all-tabs list has no baseline equivalent. `workspace_tab_list_frame_benchmar
 including the first frame after idle) runs on the candidate only and is written to
 `tab-list-new-workload.json` as absolute timings, not as a comparison.
 
+Unsaved changes stay with their tab (2026-12-25), so a switch now moves them. A base
+that asks before leaving them never switches, so this has no baseline equivalent
+either. `workspace_tab_unsaved_switch_frame_benchmark` (`tabs/unsaved/300/switch`:
+300 tabs that each hold 200 unsaved rows, another tab shown every fourth frame, the
+switch timed together with the frame after it) runs on the candidate only and is
+written to `tab-unsaved-new-workload.json` as absolute timings. It has not been run
+yet: it is owed with the next `--workspace-tabs` run.
+
 The measured results are in "Measured results" under "One-window layout: the three
 workloads in one run" below: the strip with 300 tabs is clearly faster, and the
 8-tab cases are inconclusive. The machine was in use during the runs, so a run on an
