@@ -63,6 +63,11 @@ impl Rustable {
             .is_some_and(|id| !self.table_tabs.iter().any(|tab| tab.id == id))
         {
             self.active_table_tab = None;
+            // The tab on screen went with its table, and its undo history with it.
+            // Under a SQL editor the history is the editor's and stays.
+            if self.view != View::Query && self.changes.is_empty() {
+                self.clear_change_history();
+            }
         }
         self.table_loaded = false;
         self.details_loaded = false;
@@ -1523,6 +1528,24 @@ mod tests {
         app.discard_changes();
         app.close_tab(app.tab);
         assert!(app.view != View::Query);
+        undo(&mut app);
+        assert!(app.changes.is_empty(), "{:?}", app.changes);
+    }
+
+    #[test]
+    fn undo_does_not_bring_back_the_changes_of_a_tab_that_went_with_its_table() {
+        let (_ctx, _file, observer, mut app) = store();
+        stage(&mut app, 0, "name", "Acme Ltd");
+        app.discard_changes();
+        observer.execute_batch("DROP TABLE customers").unwrap();
+        app.refresh_schema();
+        assert!(app.navigation_confirmation.is_none(), "nothing is staged");
+        settle(&mut app);
+        assert!(app.browse.table.is_empty() && app.active_table_tab.is_none());
+        undo(&mut app);
+        assert!(app.changes.is_empty(), "{:?}", app.changes);
+        // Nor in the table opened next.
+        show(&mut app, "orders");
         undo(&mut app);
         assert!(app.changes.is_empty(), "{:?}", app.changes);
     }
