@@ -1395,6 +1395,53 @@ mod tests {
     }
 
     #[test]
+    fn a_relationship_followed_from_an_editor_asks_about_its_staged_changes_first() {
+        let mut app = app();
+        app.engine = "SQLite".into();
+        app.capabilities = crate::db::ConnectorCapabilities::SQLITE;
+        app.pending = None;
+        let people = loaded(&mut app, "people");
+        app.show_query();
+        app.changes.push(Change::InsertRow {
+            id: 101,
+            table: "teams".into(),
+            fields: vec![],
+        });
+        app.record_changes();
+        let key = db::foreign_keys::ForeignKey {
+            name: "manager".into(),
+            schema: None,
+            table: "people".into(),
+            columns: vec!["manager_id".into()],
+            referenced_columns: vec!["id".into()],
+        };
+        app.follow_foreign_key(&key, &["manager_id".into()], &[Value::Integer(9)]);
+        assert!(
+            app.navigation_confirmation.is_some(),
+            "as opening a table asks"
+        );
+        assert!(app.view == View::Query && app.pending.is_none());
+        assert_eq!(app.table_tabs.len(), 1);
+        app.resolve_navigation(false);
+        assert!(matches!(
+            app.changes.as_slice(),
+            [Change::InsertRow { id: 101, .. }]
+        ));
+
+        app.follow_foreign_key(&key, &["manager_id".into()], &[Value::Integer(9)]);
+        app.resolve_navigation(true);
+        app.pending = None;
+        let relationship = app.active_table_tab.unwrap();
+        assert_ne!(relationship, people);
+        assert!(app.view != View::Query);
+        assert!(app.changes.is_empty() && !parked(&app, relationship));
+        assert!(!app.has_pending_edits());
+        // Nor does undo there bring back what the editor gave up.
+        undo(&mut app);
+        assert!(app.changes.is_empty());
+    }
+
+    #[test]
     fn undo_in_a_table_tab_never_brings_back_what_an_editor_discarded() {
         let mut app = app();
         app.pending = None;
@@ -1458,6 +1505,51 @@ mod tests {
         app.pending = None;
         assert!(app.view == View::Query);
         assert!(app.changes.is_empty() && parked(&app, first));
+    }
+
+    #[test]
+    fn the_add_column_command_from_an_editor_asks_before_the_table_is_shown() {
+        let (_ctx, _file, _observer, mut app) = store();
+        stage(&mut app, 0, "name", "Acme Ltd");
+        let staged = app.changes.clone();
+        let customers = app.active_table_tab.unwrap();
+        app.new_tab();
+        assert!(app.view == View::Query && parked(&app, customers));
+        app.changes.push(Change::InsertRow {
+            id: 101,
+            table: "orders".into(),
+            fields: vec![],
+        });
+        app.record_changes();
+
+        assert!(!app.start_column_draft());
+        assert!(app.navigation_confirmation.is_some());
+        assert!(app.view == View::Query && app.add_column.is_none());
+        assert!(
+            parked(&app, customers),
+            "the table's own changes stay parked"
+        );
+        app.resolve_navigation(false);
+        assert!(matches!(
+            app.changes.as_slice(),
+            [Change::InsertRow { id: 101, .. }]
+        ));
+
+        // Discarded: the table is shown with its own changes and nothing else.
+        assert!(!app.start_column_draft());
+        app.resolve_navigation(true);
+        settle(&mut app);
+        assert!(app.view != View::Query);
+        assert_eq!(app.changes, staged);
+        assert!(app.add_column.is_none());
+
+        // With nothing staged in the editor the command goes straight through.
+        app.show_query();
+        assert!(app.changes.is_empty() && parked(&app, customers));
+        assert!(app.start_column_draft());
+        assert!(app.view == View::Structure);
+        assert_eq!(app.add_column.as_ref().unwrap().table, "customers");
+        assert_eq!(app.changes, staged);
     }
 
     // ---- Second review of the unsaved-changes-per-tab change: findings ----

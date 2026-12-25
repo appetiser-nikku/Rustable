@@ -546,6 +546,19 @@ struct ColumnDraft {
     error: Option<String>,
 }
 impl ColumnDraft {
+    /// The new column row as it opens.
+    fn new(table: String) -> Self {
+        Self {
+            table,
+            name: String::new(),
+            data_type: "TEXT".into(),
+            not_null: false,
+            default_kind: 0,
+            default_text: String::new(),
+            error: None,
+        }
+    }
+
     fn definition(&self) -> Result<db::ColumnDefinition, String> {
         let default = match self.default_kind {
             0 => None,
@@ -2748,6 +2761,29 @@ impl Rustable {
         self.resume_tab_edits();
     }
 
+    /// The Add Column command: the structure of the loaded table with a new column
+    /// row. From a SQL editor the table comes on screen the way its tab does, so what
+    /// is staged in the editor is asked about first and never becomes the table's.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn start_column_draft(&mut self) -> bool {
+        if self.view == View::Query {
+            let Some(id) = self.active_table_tab else {
+                return false;
+            };
+            self.activate_table_tab_id(id);
+            if self.view == View::Query {
+                return false;
+            }
+        }
+        if !self.finish_cell_edit() || self.add_column.is_some() || !self.supports_schema_changes()
+        {
+            return false;
+        }
+        self.view = View::Structure;
+        self.add_column = Some(ColumnDraft::new(self.browse.table.clone()));
+        true
+    }
+
     fn follow_foreign_key(
         &mut self,
         key: &db::foreign_keys::ForeignKey,
@@ -2764,7 +2800,18 @@ impl Rustable {
         key: &db::foreign_keys::ForeignKey,
         filters: Vec<db::filters::Filter>,
     ) {
-        if self.pending.is_some() || !self.finish_cell_edit() {
+        if self.pending.is_some() {
+            return;
+        }
+        // From a SQL editor this asks about what is staged there, as opening a table
+        // does: it never follows to the tab the relationship opens.
+        if self.defer_navigation(NavigationAction::Relationship(
+            Box::new(key.clone()),
+            filters.clone(),
+        )) {
+            return;
+        }
+        if !self.finish_cell_edit() {
             return;
         }
         let dialect = crate::sql::Dialect::for_engine(&self.engine);
@@ -5049,15 +5096,7 @@ impl Rustable {
                                     )
                                     .clicked()
                             {
-                                self.add_column = Some(ColumnDraft {
-                                    table: self.browse.table.clone(),
-                                    name: String::new(),
-                                    data_type: "TEXT".into(),
-                                    not_null: false,
-                                    default_kind: 0,
-                                    default_text: String::new(),
-                                    error: None,
-                                });
+                                self.add_column = Some(ColumnDraft::new(self.browse.table.clone()));
                                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("reveal-inline-column"), true));
                                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("focus-inline-column"), true));
                             }

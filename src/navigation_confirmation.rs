@@ -11,6 +11,8 @@ pub(super) enum NavigationAction {
     ShowQuery,
     /// Close the last SQL editor, by tab id: a table tab takes the screen.
     CloseQuery(u64),
+    /// Follow a relationship to its table, in a tab of its own.
+    Relationship(Box<db::foreign_keys::ForeignKey>, Vec<db::filters::Filter>),
     Connection(Box<Command>, Pending),
 }
 
@@ -75,6 +77,7 @@ impl Rustable {
                 | NavigationAction::Query(_)
                 | NavigationAction::NewQuery
                 | NavigationAction::ShowQuery
+                | NavigationAction::Relationship(..)
         );
         // A table tab keeps its unsaved changes while another tab is shown, so there
         // is nothing to ask. The caller stages the open editor before it switches,
@@ -100,6 +103,7 @@ impl Rustable {
                 NavigationAction::Table(_)
                     | NavigationAction::TableTab(_)
                     | NavigationAction::CloseQuery(_)
+                    | NavigationAction::Relationship(..)
             );
         let table = table.filter(|table| {
             !(to_table_tab && self.changes.iter().any(|change| change.table() != table))
@@ -219,6 +223,7 @@ impl Rustable {
                     self.close_tab(index);
                 }
             }
+            NavigationAction::Relationship(key, filters) => self.open_relationship(&key, filters),
             NavigationAction::Connection(command, pending) => self.dispatch(*command, pending),
         }
     }

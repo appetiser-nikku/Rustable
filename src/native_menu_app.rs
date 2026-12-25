@@ -214,20 +214,7 @@ impl Rustable {
                     ))
                 }
                 AddColumn => {
-                    if self.finish_cell_edit()
-                        && self.add_column.is_none()
-                        && self.supports_schema_changes()
-                    {
-                        self.view = View::Structure;
-                        self.add_column = Some(ColumnDraft {
-                            table: self.browse.table.clone(),
-                            name: String::new(),
-                            data_type: "TEXT".into(),
-                            not_null: false,
-                            default_kind: 0,
-                            default_text: String::new(),
-                            error: None,
-                        });
+                    if self.start_column_draft() {
                         ctx.data_mut(|data| {
                             data.insert_temp(egui::Id::new("reveal-inline-column"), true);
                             data.insert_temp(egui::Id::new("focus-inline-column"), true);
