@@ -5765,7 +5765,11 @@ impl Rustable {
             self.tabs[0].open = false;
             self.tabs[0].tab_pinned = false;
             self.view = View::Data;
-            self.resume_tab_edits();
+            // Only when the editor was on screen does a table tab take its place. One
+            // closed from the strip leaves the tab on screen and its undo as they are.
+            if closes_active {
+                self.resume_tab_edits();
+            }
         } else {
             let mut tab = self.tabs.remove(index);
             tab.open = false;
