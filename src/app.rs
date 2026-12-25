@@ -63,6 +63,9 @@ mod table_export;
 mod table_tabs;
 #[path = "transaction_indicator.rs"]
 mod transaction_indicator;
+#[path = "workspace_tabs.rs"]
+mod workspace_tabs;
+mod workspace_toolbar;
 use navigation_confirmation::{NavigationAction, NavigationConfirmation};
 #[cfg(target_arch = "wasm32")]
 #[path = "browser_files.rs"]
@@ -180,6 +183,7 @@ impl From<&crate::connection_profiles::Profile> for ProfileIdentity {
 struct Preferences {
     recent: Vec<PathBuf>,
     saved_connections: crate::connection_profiles::ConnectionProfiles,
+    connection_list: crate::connection_profiles::ListOptions,
     connections_migrated: bool,
     history: Vec<String>,
     query_history: Vec<query_history::Entry>,
@@ -215,6 +219,9 @@ pub(crate) struct QueryDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     saved_sql: Option<String>,
     closed: bool,
+    /// The editor's tab was pinned in the workspace tab strip.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    tab_pinned: bool,
 }
 impl QueryDocument {
     fn recoverable(&self) -> bool {
@@ -231,6 +238,7 @@ impl QueryDocument {
                 .filter(|saved| ***saved != tab.sql)
                 .map(|saved| (**saved).clone()),
             closed: !tab.open,
+            tab_pinned: tab.tab_pinned,
         }
     }
     fn restore(self) -> QueryTab {
@@ -241,6 +249,7 @@ impl QueryDocument {
             tab.saved(path, baseline);
         }
         tab.open = !self.closed;
+        tab.tab_pinned = self.tab_pinned;
         tab
     }
 }
@@ -306,6 +315,8 @@ struct QueryTab {
     draft_scope: Option<String>,
     completion: crate::completion::Completion,
     open: bool,
+    /// Pinned in the workspace tab strip. Not related to `pins`, the kept results.
+    tab_pinned: bool,
     id: u64,
     sql: String,
     source_name: Option<String>,
@@ -383,6 +394,7 @@ impl QueryTab {
             draft_scope: None,
             completion: Default::default(),
             open: true,
+            tab_pinned: false,
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             sql,
             source_name: None,
@@ -615,6 +627,9 @@ pub struct Rustable {
     table_tabs: Vec<table_tabs::TableTab>,
     active_table_tab: Option<u64>,
     next_table_tab_id: u64,
+    /// Tells this workspace's tab strip apart from the others in the window.
+    tab_strip_key: u64,
+    tab_strip_order: workspace_tabs::StripOrder,
     selected_index: Option<usize>,
     table: Arc<Grid>,
     table_loaded: bool,
@@ -643,6 +658,10 @@ pub struct Rustable {
     skip_destructive_confirm: bool,
     status: String,
     error: Option<String>,
+    /// A copy of the connect now with the worker, kept so a failure can be retried.
+    connect_attempt: Option<Command>,
+    connect_failure: Option<workspace_toolbar::ConnectFailure>,
+    connection_edit_requested: bool,
     selected: Option<usize>,
     row_selection: row_selection::RowSelection,
     transposed: Option<transpose::Transposed>,
@@ -708,6 +727,10 @@ impl Rustable {
         if let Some(Pending::ConnectProfile { identity, .. }) = &mut self.pending {
             Self::refresh_profile_identity_from(&self.prefs.saved_connections, identity);
         }
+        workspace_toolbar::refresh_failed_profile(
+            &mut self.connect_failure,
+            &self.prefs.saved_connections,
+        );
     }
     pub(crate) fn sync_window_profile(&self, child: &mut Self) -> bool {
         if child.profiles_revision == self.profiles_revision {
@@ -719,6 +742,10 @@ impl Rustable {
         if let Some(Pending::ConnectProfile { identity, .. }) = &mut child.pending {
             Self::refresh_profile_identity_from(&self.prefs.saved_connections, identity);
         }
+        workspace_toolbar::refresh_failed_profile(
+            &mut child.connect_failure,
+            &self.prefs.saved_connections,
+        );
         child.profiles_revision = self.profiles_revision;
         true
     }
@@ -808,9 +835,50 @@ impl Rustable {
                 .reveal_profile(id, &self.prefs.saved_connections);
         }
     }
-
-    pub(crate) fn window_error(&mut self, message: &str) {
-        self.error = Some(message.into());
+    pub(crate) fn saved_connections(&self) -> &crate::connection_profiles::ConnectionProfiles {
+        &self.prefs.saved_connections
+    }
+    #[cfg(test)]
+    pub(crate) fn saved_connections_mut(
+        &mut self,
+    ) -> &mut crate::connection_profiles::ConnectionProfiles {
+        &mut self.prefs.saved_connections
+    }
+    /// The saved-connection list's sort and grouping choices.
+    #[cfg(test)]
+    pub(crate) fn connection_list(&self) -> &crate::connection_profiles::ListOptions {
+        &self.prefs.connection_list
+    }
+    #[cfg(test)]
+    pub(crate) fn connection_list_mut(&mut self) -> &mut crate::connection_profiles::ListOptions {
+        &mut self.prefs.connection_list
+    }
+    #[cfg(test)]
+    pub(crate) fn stage_change_for_test(&mut self) {
+        self.changes.push(Change::Cell {
+            original_columns: None,
+            table: "customers".into(),
+            column: "name".into(),
+            original: vec![],
+            value: Value::Text("pending".into()),
+        });
+    }
+    /// Query tabs exist only in the SQL workspace, not in the specialized browsers.
+    pub(crate) fn has_query_tabs(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.document_workspace.is_some()
+            || self.cassandra_workspace.is_some()
+            || self.influx_workspace.is_some()
+            || self.dynamodb_workspace.is_some()
+        {
+            return false;
+        }
+        self.redis_workspace.is_none()
+    }
+    pub(crate) fn open_new_query(&mut self) {
+        if self.has_query_tabs() && self.has_connection() {
+            self.new_tab();
+        }
     }
     pub(crate) fn workspace_color(&self) -> Color32 {
         let color = self.active_connection_style().color;
@@ -841,6 +909,28 @@ impl Rustable {
             return workspace.connected;
         }
         !self.engine.is_empty()
+    }
+    /// Read worker replies for a specialized browser that is not on screen, where
+    /// its own `show()` cannot. The SQL workspace has `poll` for this.
+    pub(crate) fn poll_specialized(&mut self) {
+        if let Some(workspace) = &mut self.redis_workspace {
+            workspace.poll();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(workspace) = &mut self.document_workspace {
+                workspace.poll();
+            }
+            if let Some(workspace) = &mut self.cassandra_workspace {
+                workspace.poll();
+            }
+            if let Some(workspace) = &mut self.influx_workspace {
+                workspace.poll();
+            }
+            if let Some(workspace) = &mut self.dynamodb_workspace {
+                workspace.poll();
+            }
+        }
     }
     #[cfg(all(feature = "qa", not(target_arch = "wasm32")))]
     pub(crate) fn document_workspace_mut(
@@ -1732,6 +1822,8 @@ impl Rustable {
             table_tabs: vec![],
             active_table_tab: None,
             next_table_tab_id: 0,
+            tab_strip_key: workspace_tabs::next_strip_key(),
+            tab_strip_order: Default::default(),
             selected_index: None,
             table: Arc::default(),
             table_loaded: false,
@@ -1759,6 +1851,9 @@ impl Rustable {
             skip_destructive_confirm: false,
             status: "Ready".into(),
             error: None,
+            connect_attempt: None,
+            connect_failure: None,
+            connection_edit_requested: false,
             selected: None,
             row_selection: Default::default(),
             transposed: None,
@@ -1878,8 +1973,14 @@ impl Rustable {
             &self.engine,
         );
         self.protection.connecting(&command);
+        let replaces_connection = command.replaces_connection();
+        let attempt = Self::connect_retry_copy(&command);
         match self.worker.send(command) {
             Ok(()) => {
+                if replaces_connection {
+                    self.connect_attempt = attempt;
+                    self.connect_failure = None;
+                }
                 if let Some(sql) = description {
                     self.log_activity(sql);
                 }
@@ -2040,7 +2141,14 @@ impl Rustable {
                     if self.table.fetching {
                         self.table = Arc::default();
                     }
-                    self.status = "Operation failed".into();
+                    // A connect that never produced a session has its own
+                    // message in the workspace; everything else is an error.
+                    self.status = if self.record_connect_failure(pending, &e) {
+                        "Not connected"
+                    } else {
+                        "Operation failed"
+                    }
+                    .into();
                     self.error = Some(e);
                 }
                 Ok(Payload::Planned(plan)) => {
@@ -2114,6 +2222,8 @@ impl Rustable {
                     schemas,
                 }) => {
                     self.clear_change_history();
+                    self.connect_attempt = None;
+                    self.connect_failure = None;
                     self.csv_preview = None;
                     self.csv_review = None;
                     self.csv_mapping = csv_mapping::Mapping::default();
@@ -3282,7 +3392,8 @@ impl Rustable {
             return;
         }
         let renaming_query = self.sidebar_section == 1
-            && ((ctx.content_rect().width() >= 720.0 && !self.prefs.sidebar_hidden)
+            && ((crate::session_windows::workspace_width(ctx) >= 720.0
+                && !self.prefs.sidebar_hidden)
                 || self.compact_panel == 1)
             && self.query_library.renaming_inline();
         if self.dialog_owns_workspace_shortcuts() || renaming_query {
@@ -3832,6 +3943,9 @@ impl Rustable {
                 1,
             );
         }
+        // Bottom panels stack upward: this row sits above the activity log
+        // and directly under the grid's own footer controls.
+        self.unsaved_changes_bar(ui);
     }
 
     fn activity_log(&mut self, ui: &mut egui::Ui) {
@@ -3871,7 +3985,8 @@ impl Rustable {
     }
 
     fn query_action_visible(&self, ctx: &egui::Context) -> bool {
-        self.view == View::Query && (ctx.content_rect().width() >= 720.0 || self.compact_panel == 0)
+        self.view == View::Query
+            && (crate::session_windows::workspace_width(ctx) >= 720.0 || self.compact_panel == 0)
     }
 
     #[cfg(test)]
@@ -3884,24 +3999,27 @@ impl Rustable {
         ui: &mut egui::Ui,
         transaction: db::TransactionState,
     ) {
-        let style = self.active_connection_style();
-        let fill = Color32::from_rgb(style.color[0], style.color[1], style.color[2]);
-        let ink = if fill.intensity() > 0.6 {
+        let style = self.connection_bar_style();
+        // A connection that was never established has no identity colour to show.
+        let unreachable = self.connection_unreachable() && self.pending.is_none();
+        let fill = if unreachable {
+            ui.visuals().widgets.inactive.weak_bg_fill
+        } else {
+            Color32::from_rgb(style.color[0], style.color[1], style.color[2])
+        };
+        let ink = if unreachable {
+            ui.visuals().text_color()
+        } else if fill.intensity() > 0.6 {
             Color32::BLACK
         } else {
             Color32::WHITE
         };
-        let right_controls =
-            crate::icons::toolbar_group_width(2) + crate::icons::toolbar_group_width(2) + 6.0;
-        // The AI menu is a third item in the right-aligned control strip.
-        // Reserve its width and inter-item gap before giving the pill the rest.
-        #[cfg(unix)]
-        let right_controls = right_controls
-            + if self.matrix.is_some() {
-                matrix::TOOLBAR_BUTTON_WIDTH + 6.0
-            } else {
-                0.0
-            };
+        // Safe mode and Refresh, New query, the pane toggles and Settings
+        // follow the bar; reserve them and their gaps before it takes the rest.
+        let right_controls = crate::icons::toolbar_group_width(2) * 2.0
+            + workspace_toolbar::NEW_QUERY_WIDTH
+            + crate::icons::toolbar_group_width(1)
+            + 6.0 * 3.0;
         let width = (ui.available_width() - right_controls - ui.spacing().item_spacing.x).max(1.0);
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(width, crate::icons::TOOLBAR_GROUP_HEIGHT),
@@ -3954,7 +4072,7 @@ impl Rustable {
                 .map(|ms| format!("{ms:.1} ms"))
                 .unwrap_or_else(|| "Ready".into())
         };
-        let name = self.active_connection_name();
+        let name = self.connection_bar_name().to_owned();
         let location = if self.view == View::Query {
             format!("Query {}", self.tab + 1)
         } else {
@@ -4000,37 +4118,79 @@ impl Rustable {
                 context.summary()
             )
         });
-        let text_rect = egui::Rect::from_min_max(
-            rect.min + egui::vec2(10.0, 0.0),
-            egui::pos2(
-                (rect.right() - 100.0).max(rect.left() + 10.0),
-                rect.bottom(),
-            ),
-        );
-        if transaction.blocks_replacement() {
+        // The name and the database button take their own clicks; the rest of
+        // the bar keeps the context menu (or the warehouse context popup).
+        let parts = if transaction.blocks_replacement() {
             transaction_indicator::paint(ui, rect, transaction, &label, &timing);
+            workspace_toolbar::ConnectionBarParts {
+                name: None,
+                database: None,
+            }
         } else {
-            let mut job =
-                egui::text::LayoutJob::simple_singleline(label, egui::FontId::monospace(11.0), ink);
-            job.wrap.max_width = text_rect.width().max(1.0);
-            job.wrap.max_rows = 1;
-            job.wrap.break_anywhere = true;
-            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-            painter.with_clip_rect(text_rect).galley(
-                egui::pos2(
-                    text_rect.left(),
-                    text_rect.center().y - galley.size().y / 2.0,
-                ),
-                galley,
-                ink,
+            let environment = format!(
+                "{}{}{}",
+                style.environment.to_uppercase(),
+                if self.safe_mode_active() {
+                    " · SAFE MODE"
+                } else {
+                    ""
+                },
+                if transaction == db::TransactionState::Disconnected {
+                    db::TransactionState::Disconnected.label()
+                } else {
+                    ""
+                },
             );
-            painter.text(
-                rect.right_center() - egui::vec2(10.0, 0.0),
-                egui::Align2::RIGHT_CENTER,
-                timing,
-                egui::FontId::monospace(11.0),
+            let context = self
+                .warehouse_context
+                .as_ref()
+                .map(|context| format!("{} · {}", self.engine, context.summary()));
+            let error = ui.visuals().error_fg_color;
+            workspace_toolbar::connection_bar_parts(
+                ui,
+                rect,
                 ink,
-            );
+                &workspace_toolbar::ConnectionBarText {
+                    environment: &environment,
+                    name: &name,
+                    database: (!unreachable)
+                        .then(|| self.connected_database.as_deref().unwrap_or("Databases")),
+                    note: if unreachable {
+                        Some(("Not connected", error))
+                    } else {
+                        context.as_deref().map(|context| (context, ink))
+                    },
+                    timing: if unreachable { "" } else { &timing },
+                },
+            )
+        };
+        if let Some(name) = parts.name
+            && name
+                .on_hover_text(format!(
+                    "Connections · {}",
+                    crate::icons::shortcut(ui.ctx(), false, "N")
+                ))
+                .clicked()
+        {
+            self.request_connection_manager();
+        }
+        if let Some(database) = parts.database
+            && database
+                .on_hover_text(format!(
+                    "Browse databases · {} · Find anything: {}",
+                    crate::icons::shortcut(ui.ctx(), false, "K"),
+                    crate::icons::shortcut(ui.ctx(), false, "P")
+                ))
+                .clicked()
+        {
+            self.open_navigator(true);
+        }
+        if transaction.blocks_replacement()
+            && self.warehouse_context.is_none()
+            && response.clicked()
+        {
+            // The transaction banner hides the name; the whole bar stands in for it.
+            self.request_connection_manager();
         }
         if let Some(context) = &self.warehouse_context {
             let response = response.on_hover_text("Active connection context · click for database, execution settings and cost policy");
@@ -4056,14 +4216,18 @@ impl Rustable {
                 if ui.button("Connection settings…").clicked() { open_settings = true; ui.close(); }
             });
             if open_settings {
-                if !self.child_window {
-                    self.select_manager_profile(self.active_profile_id());
-                }
-                self.connections = true;
+                self.request_connection_edit();
             }
-        } else if response
-            .on_hover_text(format!(
-                "{}\n{}{}{}\nClick to edit connection appearance",
+        } else {
+            let mut edit = false;
+            response.context_menu(|ui| {
+                if ui.button("Edit connection appearance…").clicked() {
+                    edit = true;
+                    ui.close();
+                }
+            });
+            response.on_hover_text(format!(
+                "{}\n{}{}{}\nRight-click to edit connection appearance",
                 self.label,
                 self.status,
                 transaction_indicator::guidance(transaction),
@@ -4076,13 +4240,10 @@ impl Rustable {
                 } else {
                     String::new()
                 }
-            ))
-            .clicked()
-        {
-            if !self.child_window {
-                self.select_manager_profile(self.active_profile_id());
+            ));
+            if edit {
+                self.request_connection_edit();
             }
-            self.connections = true;
         }
         if self.pending.is_some()
             && !self.query_action_visible(ui.ctx())
@@ -4102,62 +4263,28 @@ impl Rustable {
         self.protection_menu(ui, width);
     }
 
-    fn edit_toolbar(&mut self, ui: &mut egui::Ui) {
-        let editable = self.pending.is_none() && (!self.changes.is_empty() || self.edit.is_some());
-        crate::icons::toolbar_group(ui, 3, |ui| {
-            let discard = ui
-                .add_enabled_ui(editable, |ui| {
-                    crate::icons::button(ui, "circle-x", crate::icons::TOOLBAR_BUTTON, false)
-                })
-                .inner;
-            if discard
-                .on_hover_text(format!(
-                    "Discard all changes · {}",
-                    crate::icons::shortcut(ui.ctx(), true, "Backspace")
-                ))
-                .clicked()
-            {
-                self.discard_changes();
-            }
-            let preview = ui
-                .add_enabled_ui(editable, |ui| {
-                    crate::icons::button(ui, "eye", crate::icons::TOOLBAR_BUTTON, false)
-                })
-                .inner;
-            if preview.clicked() {
-                self.preview_changes();
-            }
-            preview.context_menu(|ui| self.staged_changes_list(ui));
-            preview.on_hover_text(format!(
-                "Preview changes as SQL ({}) · {}
-Right-click to inspect or remove individual changes",
-                self.changes.len(),
-                crate::icons::shortcut(ui.ctx(), true, "P")
-            ));
-            let save = ui
-                .add_enabled_ui(editable && !self.safe, |ui| {
-                    crate::icons::button(ui, "list-upload", crate::icons::TOOLBAR_BUTTON, false)
-                })
-                .inner;
-            if save
-                .on_hover_text(format!(
-                    "Save changes · {}",
-                    crate::icons::shortcut(ui.ctx(), false, "S")
-                ))
-                .clicked()
-            {
-                self.save_changes(false);
-            }
-        });
-    }
-
     fn staged_changes_list(&mut self, ui: &mut egui::Ui) {
-        ui.label(format!("{} pending changes", self.changes.len()));
+        let count = self.changes.len();
+        ui.label(format!(
+            "{count} pending {}",
+            if count == 1 { "change" } else { "changes" }
+        ));
         let mut remove = None;
+        // One width for every row, so the list does not resize as it scrolls;
+        // a description that does not fit is cut, with all of it on hover.
+        ui.set_width(360.0);
+        // A paste can stage thousands of changes: only the rows in view are
+        // described and laid out. The remove button sets the row height.
+        // The list opens from the bottom of the window too, where little room
+        // is left below the pointer: it asks for its height so that it is
+        // placed above instead of being squeezed to a few rows.
+        let height = 300.0_f32.min(ui.ctx().content_rect().height() * 0.5);
         egui::ScrollArea::vertical()
-            .max_height(300.0)
-            .show(ui, |ui| {
-                for (index, change) in self.changes.iter().enumerate() {
+            .max_height(height)
+            .min_scrolled_height(height)
+            .show_rows(ui, 24.0, count, |ui, rows| {
+                for index in rows {
+                    let change = &self.changes[index];
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(self.pending.is_none(), crate::icons::widget("x"))
@@ -4202,7 +4329,7 @@ Right-click to inspect or remove individual changes",
                                 )
                             }
                         };
-                        ui.label(description);
+                        ui.add(egui::Label::new(description).truncate());
                     });
                 }
             });
@@ -4233,13 +4360,13 @@ Right-click to inspect or remove individual changes",
                     self.matrix_working_bar(ctx, rect, transaction);
                     return;
                 }
-                if ctx.content_rect().width() < 720.0 {
+                if crate::session_windows::workspace_width(ctx) < 720.0 {
                     ui.horizontal(|ui| {
                         if ui.selectable_label(self.compact_panel == 1, "Items").clicked() { self.compact_panel = if self.compact_panel == 1 { 0 } else { 1 }; }
                         if ui.button("SQL").on_hover_text("Open SQL editor").clicked() { self.compact_panel = 0; self.open_sql(); }
                         if ui.selectable_label(self.compact_panel == 2, "Inspector").clicked() { self.compact_panel = if self.compact_panel == 2 { 0 } else { 2 }; }
                         #[cfg(unix)]
-                        self.matrix_toolbar(ui);
+                        self.ai_control_marker(ui);
                         if let Some(context) = &self.warehouse_context {
                             ui.menu_button("Context", |ui| {
                                 ui.set_max_width(360.0);
@@ -4250,10 +4377,21 @@ Right-click to inspect or remove individual changes",
                             });
                         }
                         ui.menu_button("More", |ui| {
-                            if ui.button("Find anything").clicked() { self.open_navigator(false); ui.close(); }
+                            // A fixed width: a shortcut is pushed to the right edge of whatever
+                            // width is on offer, and a menu offers most of the window.
+                            ui.set_width(320.0);
+                            #[cfg(unix)]
+                            if self.matrix_menu_section(ui) { ui.separator(); }
+                            if ui.add(crate::icons::shortcut_menu_item("Find anything", false, "P")).clicked() { self.open_navigator(false); ui.close(); }
                             if ui.button(if cfg!(target_arch = "wasm32") { "Open SQLite copy…" } else { "Open SQLite…" }).clicked() { self.file_dialog(ctx, false); ui.close(); }
                             if ui.button("SQL activity").clicked() { self.prefs.activity_visible = !self.prefs.activity_visible; self.shared_preferences_dirty = true; ui.close(); }
-                            self.edit_toolbar(ui);
+                            if self.compact_panel != 0 {
+                                // Items or Inspector is drawn in place of the grid, and with
+                                // it the unsaved-changes row: offer its actions here instead.
+                                ui.separator();
+                                self.unsaved_changes_menu_section(ui);
+                                ui.separator();
+                            }
                             self.safe_mode_toggle(ui, None);
                             if ui.button("Settings…").clicked() { self.settings_open = true; ui.close(); }
                         });
@@ -4269,34 +4407,14 @@ Right-click to inspect or remove individual changes",
                 ui.horizontal(|ui| {
                     // Equal breathing room between the status pill and each button side.
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    crate::icons::toolbar_group(ui, 2, |ui| {
-                        if crate::icons::button(ui, "panel-left", crate::icons::TOOLBAR_BUTTON, !self.prefs.sidebar_hidden)
-                            .on_hover_text(if self.prefs.sidebar_hidden { "Show sidebar" } else { "Hide sidebar" }).clicked() {
-                            self.prefs.sidebar_hidden = !self.prefs.sidebar_hidden;
-                            self.shared_preferences_dirty = true;
-                        }
-                        if toolbar_action(ui, 0, self.connections).on_hover_text("Connections").clicked() {
-                            self.connections = true;
-                        }
-                    });
-                    self.edit_toolbar(ui);
-                    toolbar_group(ui, |ui| {
-                    self.safe_mode_toggle(ui, Some(crate::icons::TOOLBAR_BUTTON.x));
-                    if toolbar_action(ui, 1, self.navigator.open)
-                        .on_hover_text(format!("Browse databases · {} · Find anything: {}", crate::icons::shortcut(ui.ctx(), false, "K"), crate::icons::shortcut(ui.ctx(), false, "P")))
-                        .clicked() { self.open_navigator(true); }
-                    if toolbar_action(ui, 2, self.view == View::Query)
-                        .on_hover_text("Open SQL editor")
-                        .clicked()
-                    {
-                        self.open_sql();
-                    }
-                    });
                     self.connection_status_with_transaction(ui, transaction);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        #[cfg(unix)]
-                        self.matrix_toolbar(ui);
+                        self.settings_menu(ui);
+                        if self.connection_unreachable() {
+                            // Without a connection only Settings and the bar can act.
+                            ui.disable();
+                        }
                         let activity_before = self.prefs.activity_visible;
                         pane_toggles::show(
                             ui,
@@ -4304,19 +4422,17 @@ Right-click to inspect or remove individual changes",
                             &mut self.inspector,
                         );
                         self.shared_preferences_dirty |= activity_before != self.prefs.activity_visible;
+                        if workspace_toolbar::new_query_button(ui, self.view == View::Query)
+                            .on_hover_text("Open SQL editor")
+                            .clicked()
+                        {
+                            self.open_sql();
+                        }
                         crate::icons::toolbar_group(ui, 2, |ui| {
-                            if toolbar_action(ui, 4, false)
-                                .on_hover_text(format!(
-                                    "Find anything · {}",
-                                    crate::icons::shortcut(ui.ctx(), false, "P")
-                                ))
-                                .clicked()
-                            {
-                                self.open_navigator(false);
-                            }
+                            self.safe_mode_toggle(ui, Some(crate::icons::TOOLBAR_BUTTON.x));
                             if ui
                                 .add_enabled_ui(self.pending.is_none(), |ui| {
-                                    toolbar_action(ui, 3, false)
+                                    crate::icons::button(ui, "refresh-cw", crate::icons::TOOLBAR_BUTTON, false)
                                 })
                                 .inner
                                 .on_hover_text(format!(
@@ -4334,7 +4450,7 @@ Right-click to inspect or remove individual changes",
     }
 
     fn sidebar(&mut self, ctx: &egui::Context) {
-        let compact = ctx.content_rect().width() < 720.0;
+        let compact = crate::session_windows::workspace_width(ctx) < 720.0;
         let id = egui::Id::new((
             ctx.viewport_id(),
             if compact {
@@ -4365,12 +4481,22 @@ Right-click to inspect or remove individual changes",
                     ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
                     ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::NONE;
                     ui.visuals_mut().widgets.active.bg_stroke = egui::Stroke::NONE;
+                    // The wide layout ends the row with the hide control; share
+                    // what is left so no section is squeezed out by it.
+                    let hide = if compact { 0.0 } else { 20.0 + ui.spacing().item_spacing.x };
+                    let section = ((ui.available_width() - hide - 2.0 * ui.spacing().item_spacing.x) / 3.0).clamp(1.0, 64.0);
+                    if section < 64.0 {
+                        ui.spacing_mut().button_padding.x = 4.0;
+                    }
                     for (index, label) in ["Items", "Queries", "History"].iter().enumerate() {
                         let selected = self.sidebar_section == index;
-                        if sidebar_section_button(ui, label, selected).clicked()
+                        if ui.allocate_ui(egui::vec2(section, 23.0), |ui| sidebar_section_button(ui, label, selected)).inner.clicked()
                         {
                             self.sidebar_section = index;
                         }
+                    }
+                    if !compact {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.sidebar_hide_button(ui));
                     }
                 });
                 // Object rows remain quiet on hover; only the section tabs react.
@@ -4600,7 +4726,7 @@ Right-click to inspect or remove individual changes",
         let mut open_json = None;
         let mut open_date = None;
         let mut stage_constant = false;
-        let compact = ctx.content_rect().width() < 720.0;
+        let compact = crate::session_windows::workspace_width(ctx) < 720.0;
         let id = egui::Id::new((
             ctx.viewport_id(),
             if compact {
@@ -4830,72 +4956,9 @@ Right-click to inspect or remove individual changes",
                 ui.disable();
             }
             self.activity_panel(ui);
-            let mut close = None;
-            let active = (self.view == View::Query, if self.view == View::Query { self.tabs[self.tab].id } else { self.active_table_tab.unwrap_or(0) });
-            let visible_tab_id = egui::Id::new((ctx.viewport_id(), "visible-workspace-tab"));
-            let reveal_active = ui.ctx().data_mut(|data| {
-                let id = visible_tab_id;
-                let previous = data.get_temp::<(bool, u64)>(id);
-                data.insert_temp(id, active);
-                previous != Some(active)
-            });
-            let tab_fill = if crate::solarized::is_active(ui.visuals()) { ui.visuals().faint_bg_color } else if ui.visuals().dark_mode { Color32::from_rgb(48, 48, 48) } else { Color32::from_rgb(226, 228, 231) };
-            egui::Frame::new().fill(tab_fill).inner_margin(egui::Margin::symmetric(4, 4)).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            let tab_count = self.tabs.iter().filter(|tab| tab.open).count() + self.table_tabs.len();
-            let tab_width = workspace_tab_width(ui.available_width(), tab_count, ui.spacing().item_spacing.x);
-            egui::ScrollArea::horizontal()
-                .id_salt("workspace-tabs")
-                // Never animate a scrollbar into the strip: its height moves
-                // the entire workspace below it when tabs barely overflow.
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let table_tabs = self.table_tabs.clone();
-                        for table in table_tabs {
-                            let active = self.view != View::Query && self.active_table_tab == Some(table.id);
-                            let (response, closed) = workspace_tab(ui, tab_width, &table.title, active, self.pending.is_none(), !table.kept);
-                            if reveal_active && active { ui.scroll_to_rect(response.rect, None); }
-                            if closed || response.clicked_by(egui::PointerButton::Middle) {
-                                self.close_table_tab_id(table.id);
-                            } else if same_target_double_click(&response, egui::Id::new(("table-tab", table.id))) {
-                                if let Some(tab) = self.table_tabs.iter_mut().find(|tab| tab.id == table.id) { tab.kept = true; }
-                            } else if response.clicked() {
-                                self.activate_table_tab_id(table.id);
-                            }
-                        }
-                        for index in 0..self.tabs.len() {
-                            if !self.tabs[index].open {
-                                continue;
-                            }
-                            let (response, closed) = workspace_tab(
-                                ui,
-                                tab_width,
-                                &format!("{}{}", if self.tabs[index].dirty { "• " } else { "" }, self.tabs[index].source_name.clone().unwrap_or_else(|| format!("SQL Query {}", index + 1))),
-                                self.view == View::Query && self.tab == index,
-                                self.pending.is_none(),
-                                false,
-                            );
-                            if reveal_active && self.view == View::Query && self.tab == index {
-                                ui.scroll_to_rect(response.rect, None);
-                            }
-                            if closed || response.clicked_by(egui::PointerButton::Middle) {
-                                close = Some(index);
-                            } else if response.clicked() {
-                                self.activate_query(index);
-                            }
-                        }
-                        if ui.add(crate::icons::widget("plus")).on_hover_text("New query tab").clicked() {
-                            self.new_tab();
-                        }
-                    });
-                });
-            });
+            self.workspace_tab_strip(ui);
             // The grid header starts directly at the tab strip's bottom edge.
             ui.add_space(-ui.spacing().item_spacing.y);
-            if let Some(index) = close {
-                self.close_tab(index);
-            }
             if self.view == View::Query {
                 let has_results = !self.tabs[self.tab].results.is_empty()
                     || self.tabs[self.tab].result_error.is_some()
@@ -5482,39 +5545,19 @@ Right-click to inspect or remove individual changes",
 
     fn navigate_workspace_tab(&mut self, next: bool) {
         self.remember_table_tab();
-        // Table workspaces precede SQL editors, matching the visible strip.
-        let mut visible: Vec<(bool, usize)> =
-            (0..self.table_tabs.len()).map(|i| (false, i)).collect();
-        visible.extend(
-            self.tabs
-                .iter()
-                .enumerate()
-                .filter(|(_, tab)| tab.open)
-                .map(|(i, _)| (true, i)),
-        );
+        // Pinned tabs first, then table workspaces before SQL editors, matching the visible strip.
+        let visible = self.strip_tabs();
         if visible.len() < 2 {
             return;
         }
-        let active = if self.view == View::Query {
-            Some((true, self.tab))
-        } else {
-            self.table_tabs
-                .iter()
-                .position(|tab| Some(tab.id) == self.active_table_tab)
-                .map(|i| (false, i))
-        };
+        let active = self.showing_strip_tab();
         let target = match active.and_then(|active| visible.iter().position(|tab| *tab == active)) {
             Some(i) if next => (i + 1) % visible.len(),
             Some(i) => (i + visible.len() - 1) % visible.len(),
             None if next => 0,
             None => visible.len() - 1,
         };
-        let (query, index) = visible[target];
-        if query {
-            self.activate_query(index);
-        } else {
-            self.activate_table_tab_id(self.table_tabs[index].id);
-        }
+        self.activate_strip_tab(visible[target]);
     }
 
     fn activate_query(&mut self, index: usize) {
@@ -5633,10 +5676,12 @@ Right-click to inspect or remove individual changes",
             self.tabs[0].result_search.cancel();
             self.tabs[0].formatter = Default::default();
             self.tabs[0].open = false;
+            self.tabs[0].tab_pinned = false;
             self.view = View::Data;
         } else {
             let mut tab = self.tabs.remove(index);
             tab.open = false;
+            tab.tab_pinned = false;
             tab.grid = Arc::default();
             tab.result_pages = Default::default();
             tab.results.clear();
@@ -9000,7 +9045,12 @@ impl Rustable {
             && self.tabs[self.tab].selected_pin.is_none()
             && self.error.is_some()
             && self.error == self.tabs[self.tab].result_error;
-        if duplicate || self.review.is_some() || self.csv_review.is_some() || self.connections {
+        if duplicate
+            || self.review.is_some()
+            || self.csv_review.is_some()
+            || self.connections
+            || self.connect_failure_owns_error()
+        {
             return;
         }
         if let Some(error) = self.error.clone() {
@@ -9143,7 +9193,10 @@ impl Rustable {
         if cfg!(feature = "qa") {
             self.footer(ctx);
         }
-        if ctx.content_rect().width() < 720.0 {
+        if self.connection_unreachable() {
+            // No session: one message replaces the sidebar, inspector and grid.
+            self.connect_failure_panel(ctx);
+        } else if crate::session_windows::workspace_width(ctx) < 720.0 {
             match self.compact_panel {
                 1 => self.sidebar(ctx),
                 2 => {
@@ -9155,7 +9208,9 @@ impl Rustable {
                 _ => self.workspace(ctx),
             }
         } else {
-            if !self.prefs.sidebar_hidden {
+            if self.prefs.sidebar_hidden {
+                self.sidebar_strip(ctx);
+            } else {
                 self.sidebar(ctx);
             }
             self.inspector(ctx);
@@ -9284,45 +9339,6 @@ fn apply_theme(ctx: &egui::Context, appearance: Appearance) {
         ctx.set_style_of(theme, style);
     }
     ctx.set_theme(appearance.preference());
-}
-
-fn toolbar_group<R>(
-    ui: &mut egui::Ui,
-    contents: impl FnOnce(&mut egui::Ui) -> R,
-) -> egui::InnerResponse<R> {
-    crate::icons::toolbar_group(ui, 3, contents)
-}
-
-fn toolbar_action(ui: &mut egui::Ui, kind: u8, selected: bool) -> egui::Response {
-    if kind == 2 {
-        let (rect, response) =
-            ui.allocate_exact_size(crate::icons::TOOLBAR_BUTTON, egui::Sense::click());
-        let visuals = ui.style().interact_selectable(&response, selected);
-        if selected || response.hovered() {
-            ui.painter().rect_filled(rect, 12.0, visuals.weak_bg_fill);
-        }
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "SQL",
-            egui::FontId::proportional(12.0),
-            visuals.fg_stroke.color,
-        );
-        response
-    } else {
-        crate::icons::button(
-            ui,
-            match kind {
-                0 => "plug",
-                1 => "database",
-                3 => "refresh-cw",
-                4 => "command",
-                _ => "sliders-horizontal",
-            },
-            crate::icons::TOOLBAR_BUTTON,
-            selected,
-        )
-    }
 }
 
 fn apply_formatted_sql(
@@ -9763,10 +9779,31 @@ fn navigation_button(next: bool) -> impl egui::Widget {
     }
 }
 
+/// Narrowest an ordinary tab gets; with more tabs than fit, the strip scrolls instead.
+const WORKSPACE_TAB_MIN_WIDTH: f32 = 128.0;
+/// A pinned tab is as wide as its title needs, up to this.
+const WORKSPACE_TAB_PINNED_MAX_WIDTH: f32 = 180.0;
+/// Pinned tabs: the pin icon sits left of the title and there is no close control.
+const WORKSPACE_TAB_PINNED_INSETS: (f32, f32) = (28.0, 12.0);
+/// An ordinary tab's title runs from the tab's padding to its close control.
+const WORKSPACE_TAB_INSETS: (f32, f32) = (12.0, 30.0);
+
 fn workspace_tab_width(available: f32, count: usize, spacing: f32) -> f32 {
-    // Reserve the new-tab control. Overflow only once titles/close controls would
-    // otherwise become unusably narrow; the strip remains horizontally scrollable.
-    ((available - 24.0 - spacing * count as f32) / count.max(1) as f32).max(72.0)
+    // Tabs share the space left of the all-tabs and new-tab controls, but never
+    // shrink below a readable title; past that the strip scrolls horizontally.
+    ((available - spacing * count as f32) / count.max(1) as f32).max(WORKSPACE_TAB_MIN_WIDTH)
+}
+
+/// Measured in the selected weight, so selecting a pinned tab does not resize it.
+fn workspace_tab_pinned_width(ui: &egui::Ui, title: &str) -> f32 {
+    let font = egui::FontId::new(12.0, egui::TextStyle::Button.resolve(ui.style()).family);
+    let text = ui
+        .painter()
+        .layout_no_wrap(title.to_owned(), font, Color32::PLACEHOLDER)
+        .size()
+        .x;
+    let (left, right) = WORKSPACE_TAB_PINNED_INSETS;
+    (left + text.ceil() + right).min(WORKSPACE_TAB_PINNED_MAX_WIDTH)
 }
 
 /// Preserve semantic identity when a recycled widget displays a different cell/tab.
@@ -9784,16 +9821,59 @@ fn same_target_double_click(response: &egui::Response, target: egui::Id) -> bool
     same_target && response.double_clicked()
 }
 
+/// One tab of the workspace strip, on the response the strip made for its place.
+/// Only tabs in view are drawn. Hover text is built when it is shown, not every frame.
 fn workspace_tab(
     ui: &mut egui::Ui,
-    width: f32,
+    response: egui::Response,
     title: &str,
     selected: bool,
     closable: bool,
     preview: bool,
+    pinned: bool,
 ) -> (egui::Response, bool) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
-    paint_workspace_tab(ui, rect, &response, title, selected, preview, 38.0);
+    let rect = response.rect;
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            title,
+        )
+    });
+    let title_on_hover = |ui: &mut egui::Ui| {
+        ui.label(title);
+    };
+    paint_workspace_tab_fill(ui, rect, &response, selected);
+    if pinned {
+        let (left, right) = WORKSPACE_TAB_PINNED_INSETS;
+        paint_workspace_tab_title(
+            ui,
+            rect,
+            title,
+            selected,
+            preview,
+            (left, right),
+            Some(rect.center().x + (left - right) * 0.5),
+        );
+        crate::icons::paint(
+            ui.painter(),
+            egui::pos2(rect.left() + 16.0, rect.center().y),
+            "pin",
+            12.0,
+            ui.visuals().weak_text_color(),
+        );
+        return (response.on_hover_ui(title_on_hover), false);
+    }
+    paint_workspace_tab_title(
+        ui,
+        rect,
+        title,
+        selected,
+        preview,
+        WORKSPACE_TAB_INSETS,
+        Some(rect.center().x),
+    );
     let mut closed = false;
     if closable {
         let close_rect = egui::Rect::from_center_size(
@@ -9801,6 +9881,9 @@ fn workspace_tab(
             egui::vec2(20.0, 22.0),
         );
         let close = ui.interact(close_rect, response.id.with("close"), egui::Sense::click());
+        close.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Close tab")
+        });
         crate::icons::paint(
             ui.painter(),
             close_rect.center(),
@@ -9810,14 +9893,16 @@ fn workspace_tab(
         );
         closed = close.clicked_by(egui::PointerButton::Middle)
             || close
-                .on_hover_text(format!(
-                    "Close tab · {} · Reopen {}",
-                    crate::icons::shortcut(ui.ctx(), false, "W"),
-                    crate::icons::shortcut(ui.ctx(), true, "T")
-                ))
+                .on_hover_ui(|ui| {
+                    ui.label(format!(
+                        "Close tab · {} · Reopen {}",
+                        crate::icons::shortcut(ui.ctx(), false, "W"),
+                        crate::icons::shortcut(ui.ctx(), true, "T")
+                    ));
+                })
                 .clicked();
     }
-    (response.on_hover_text(title), closed)
+    (response.on_hover_ui(title_on_hover), closed)
 }
 
 fn paint_workspace_tab(
@@ -9828,6 +9913,36 @@ fn paint_workspace_tab(
     selected: bool,
     preview: bool,
     text_inset: f32,
+) {
+    paint_workspace_tab_insets(
+        ui,
+        rect,
+        response,
+        title,
+        selected,
+        preview,
+        (text_inset, text_inset),
+    );
+}
+
+fn paint_workspace_tab_insets(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    response: &egui::Response,
+    title: &str,
+    selected: bool,
+    preview: bool,
+    insets: (f32, f32),
+) {
+    paint_workspace_tab_fill(ui, rect, response, selected);
+    paint_workspace_tab_title(ui, rect, title, selected, preview, insets, None);
+}
+
+fn paint_workspace_tab_fill(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    response: &egui::Response,
+    selected: bool,
 ) {
     let dark = ui.visuals().dark_mode;
     let (fill, outline) = match (dark, selected, response.hovered()) {
@@ -9861,9 +9976,24 @@ fn paint_workspace_tab(
         },
         egui::StrokeKind::Inside,
     );
+}
+
+/// The title between the tab's insets, cut short with an ellipsis when it is too long.
+/// With `lead`, a strip tab's title: centred on that x while it fits there, as near to
+/// it as the insets allow when it does not, and from the left inset once it is cut short.
+/// Without, centred between the insets either way.
+fn paint_workspace_tab_title(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    title: &str,
+    selected: bool,
+    preview: bool,
+    (left_inset, right_inset): (f32, f32),
+    lead: Option<f32>,
+) {
     let text_rect = egui::Rect::from_min_max(
-        rect.min + egui::vec2(text_inset, 0.0),
-        rect.max - egui::vec2(text_inset, 0.0),
+        rect.min + egui::vec2(left_inset, 0.0),
+        rect.max - egui::vec2(right_inset, 0.0),
     );
     let mut job = egui::text::LayoutJob::simple_singleline(
         title.to_owned(),
@@ -9884,7 +10014,16 @@ fn paint_workspace_tab(
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-    let pos = text_rect.center() - galley.size() * 0.5;
+    let mut pos = text_rect.center() - galley.size() * 0.5;
+    if let Some(centre) = lead {
+        pos.x = if galley.elided {
+            text_rect.left()
+        } else {
+            (centre - galley.size().x * 0.5)
+                .min(text_rect.right() - galley.size().x)
+                .max(text_rect.left())
+        };
+    }
     ui.painter()
         .with_clip_rect(text_rect.intersect(ui.clip_rect()))
         .galley(pos, galley, ui.visuals().text_color());
@@ -11137,6 +11276,7 @@ fn arrow_button(ui: &mut egui::Ui, descending: bool, label: &str) -> egui::Respo
 #[cfg(test)]
 mod interaction_tests {
     include!("connection_activity_benchmark.rs");
+    include!("workspace_tabs_benchmark.rs");
     include!("grid_selection_benchmark.rs");
     include!("transpose_benchmark.rs");
     use super::*;

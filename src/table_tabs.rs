@@ -6,6 +6,8 @@ pub(super) struct TableTab {
     pub browse: Browse,
     pub title: String,
     pub kept: bool,
+    /// Pinned in the workspace tab strip; a pinned tab is also kept.
+    pub tab_pinned: bool,
     filters: Vec<db::filters::Filter>,
     originals: Vec<Option<db::filters::Filter>>,
     filters_visible: bool,
@@ -106,6 +108,7 @@ impl Rustable {
             browse: self.browse.clone(),
             title: self.current_table_name().to_owned(),
             kept,
+            tab_pinned: existing.is_some_and(|i| self.table_tabs[i].tab_pinned),
             filters: if same_filter {
                 self.filter_rules.clone()
             } else {
@@ -285,6 +288,11 @@ impl Rustable {
     }
 
     pub(super) fn close_table_tab_id(&mut self, id: u64) {
+        self.close_table_tab_preferring(id, None);
+    }
+
+    /// `successor` is the table to show if this was the loaded one; otherwise the last tab.
+    pub(super) fn close_table_tab_preferring(&mut self, id: u64, successor: Option<u64>) {
         let Some(name) = self
             .table_tabs
             .iter()
@@ -322,7 +330,10 @@ impl Rustable {
         self.selected_column = None;
         self.selected = None;
         self.row_selection.clear();
-        if let Some(next) = self.table_tabs.last().map(|t| t.id) {
+        if let Some(next) = successor
+            .filter(|id| self.table_tabs.iter().any(|t| t.id == *id))
+            .or_else(|| self.table_tabs.last().map(|t| t.id))
+        {
             self.restore_table_tab_id(next);
             if !self.table_loaded {
                 self.refresh();

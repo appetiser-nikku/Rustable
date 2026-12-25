@@ -5,7 +5,7 @@ mod connection_tls_qa;
 use super::*;
 use crate::connection_probe::{Event as ProbeEvent, Probe, ProbeField};
 use crate::connection_profiles::{
-    ConnectionKind, GroupId, PostgresProfile, Profile, ProfileId, SshOptions,
+    ConnectionKind, GroupId, ListSort, PostgresProfile, Profile, ProfileId, SshOptions,
 };
 use crate::credential_store::{
     Operation as CredentialOperation, Purpose as CredentialPurpose, Worker as CredentialWorker,
@@ -34,14 +34,166 @@ pub(super) enum ProfileFile {
     SentinelKey,
 }
 
+/// What a connections file dialog is asked to do. Building the request is separate
+/// from opening the dialog, so tests can check one without ever causing the other.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TransferRequest {
+    Export {
+        file_name: String,
+        json: String,
+        connections: usize,
+    },
+    Import,
+}
+/// What the dialog's worker thread did. A cancelled dialog sends nothing to act on.
+/// An imported file arrives already parsed, so the UI thread only adds its entries.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(test, derive(Debug))]
+enum Transfer {
+    Exported(usize),
+    Import(crate::connection_profiles::ImportFile),
+}
+/// The label of the list footer's New menu.
+const NEW_MENU: &str = "New";
+/// The widest the form is drawn: what it had beside the list in a wide window
+/// before the list became a column of its own.
+const FORM_MAX_WIDTH: f32 = 658.0;
+
+/// Width of the saved-connection column in a manager this wide: a third of it,
+/// between 240 and 320 points. The form's fields need 290 points with their
+/// margins, so a window too narrow for both takes the difference from the column,
+/// down to 180.
+fn connection_list_width(manager: f32) -> f32 {
+    (manager * 0.33)
+        .clamp(240.0, 320.0)
+        .min(manager - 290.0)
+        .max(180.0)
+}
+
+/// An icon-only button of the list column, named in its hover text and to
+/// assistive technology. It is drawn as `icons::button` draws one; that names a
+/// button after its icon, and announcing a second name on top would be heard twice.
+fn list_icon_button(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    let visuals = ui.style().interact(&response);
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, 12.0, visuals.weak_bg_fill);
+    }
+    crate::icons::paint(
+        ui.painter(),
+        rect.center(),
+        icon,
+        18.0,
+        visuals.fg_stroke.color,
+    );
+    response.on_hover_text(label)
+}
+
+/// Why an import or export entry is switched off while another one is under way.
+#[cfg(not(target_arch = "wasm32"))]
+const TRANSFER_BUSY: &str = "Finish the open file dialog first.";
+
+/// A notice above the form: how an import or export ended, or that one is waiting
+/// on its file dialog. Returns whether it was dismissed.
+fn connection_notice(ui: &mut egui::Ui, text: &str, dismissable: bool) -> bool {
+    let frame = egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .corner_radius(8)
+        .inner_margin(egui::Margin {
+            left: 10,
+            right: if dismissable { 34 } else { 10 },
+            top: 6,
+            bottom: 6,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(text).wrap());
+        });
+    if !dismissable {
+        return false;
+    }
+    // Beside the first line, however many lines the notice wraps to.
+    let rect = frame.response.rect;
+    let close = egui::Rect::from_center_size(
+        egui::pos2(
+            rect.right() - 18.0,
+            rect.top() + rect.height().min(30.0) * 0.5,
+        ),
+        egui::Vec2::splat(22.0),
+    );
+    let response = ui.interact(
+        close,
+        ui.id().with("dismiss-connection-notice"),
+        egui::Sense::click(),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Dismiss notice")
+    });
+    let visuals = ui.style().interact(&response);
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(close, 6.0, visuals.weak_bg_fill);
+    }
+    crate::icons::paint(
+        ui.painter(),
+        close.center(),
+        "x",
+        14.0,
+        visuals.fg_stroke.color,
+    );
+    response.on_hover_text("Dismiss").clicked()
+}
+
+/// Button shape shared by the manager's list column and its form.
+fn manager_style(ui: &mut egui::Ui) {
+    ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
+    ui.visuals_mut().widgets.inactive.corner_radius = egui::CornerRadius::same(8);
+    ui.visuals_mut().widgets.hovered.corner_radius = egui::CornerRadius::same(8);
+    ui.visuals_mut().widgets.active.corner_radius = egui::CornerRadius::same(8);
+}
+
+/// The engines the welcome screen offers as tiles, four to a row, under the names
+/// their tiles show. The picker holds every connection type.
+const WELCOME_ENGINES: [(crate::connector_catalog::Connector, &str); 8] = {
+    use crate::connector_catalog::Connector as C;
+    [
+        (C::Postgres, "PostgreSQL"),
+        (C::Mysql, "MySQL"),
+        (C::MariaDb, "MariaDB"),
+        (C::Sqlite, "SQLite"),
+        (C::Redis, "Redis"),
+        (C::MongoDb, "MongoDB"),
+        (C::SqlServer, "SQL Server"),
+        (C::DuckDb, "DuckDB"),
+    ]
+};
+/// The side of the app's mark above the welcome heading.
+const WELCOME_MARK: f32 = 72.0;
+
+/// The top of a block `height` tall at the optical centre of `area`: its middle a
+/// little above the area's, with 45% of the spare room over it. A block taller
+/// than the area starts at the area's top.
+fn optical_top(area: egui::Rect, height: f32) -> f32 {
+    area.top() + ((area.height() - height) * 0.45).max(0.0)
+}
+
 #[derive(Default)]
 pub(super) struct Manager {
     selection: Option<ListSelection>,
     pending_delete: Option<ProfileId>,
     #[cfg(not(target_arch = "wasm32"))]
     tableplus_import: Option<crate::tableplus_import::Dialog>,
+    #[cfg(not(target_arch = "wasm32"))]
+    transfer: Option<std::sync::mpsc::Receiver<Result<Option<Transfer>, String>>>,
     import_notice: Option<String>,
     draft: Option<Profile>,
+    /// A new connection's form as it was opened, to tell one nobody has typed in
+    /// from one that holds the user's input.
+    new_draft: Option<Profile>,
     new_connection: Option<crate::connector_picker::Picker>,
     password: String,
     sentinel_password: String,
@@ -54,6 +206,8 @@ pub(super) struct Manager {
     scroll_to_profile: Option<ProfileId>,
     rename_group: Option<(GroupId, String)>,
     collapsed_groups: std::collections::HashSet<Option<GroupId>>,
+    /// The list's order and search matches, kept until something they depend on changes.
+    list_view: crate::connection_profiles::ListView,
     error: Option<String>,
     saved_feedback: Option<(Profile, u64)>,
     probe: Option<Probe>,
@@ -121,7 +275,7 @@ impl Manager {
         };
         let already_selected = self.draft.as_ref().is_some_and(|draft| draft.id == id);
         if !already_selected
-            && (self.dirty(profiles)
+            && (self.unsaved_input(profiles)
                 || !self.password.is_empty()
                 || !self.sentinel_password.is_empty())
         {
@@ -135,6 +289,10 @@ impl Manager {
         self.search.clear();
         self.collapsed_groups.remove(&profile.group);
         self.scroll_to_profile = Some(id);
+    }
+    /// Connections with no group have no heading, so they cannot be collapsed.
+    fn collapsed(&self, group: Option<GroupId>) -> bool {
+        group.is_some() && self.collapsed_groups.contains(&group)
     }
     fn queue_credential(&mut self, id: ProfileId, operation: CredentialOperation) {
         self.queue_credential_for(id, CredentialPurpose::Database, operation);
@@ -281,6 +439,7 @@ impl Manager {
         let load_sentinel =
             remembers(&profile, CredentialPurpose::RedisSentinel) && profile.id.0 != 0;
         let id = profile.id;
+        self.new_draft = (id.0 == 0).then(|| profile.clone());
         self.draft = Some(profile);
         self.error = None;
         if load {
@@ -384,6 +543,22 @@ impl Manager {
                 || self.saved_password_revision != Some(self.password_revision)
                 || self.sentinel_saved_password_revision != Some(self.sentinel_password_revision)
         })
+    }
+    /// A new connection's form exactly as it was opened: no field changed and no
+    /// password entered, even one typed and deleted again. Dropping it loses nothing.
+    fn untouched_new_draft(&self) -> bool {
+        self.draft
+            .as_ref()
+            .is_some_and(|draft| draft.id.0 == 0 && self.new_draft.as_ref() == Some(draft))
+            && self.password.is_empty()
+            && self.sentinel_password.is_empty()
+            && self.saved_password_revision == Some(self.password_revision)
+            && self.sentinel_saved_password_revision == Some(self.sentinel_password_revision)
+    }
+    /// Whether showing another connection in the form would lose what the user
+    /// entered. Unlike `dirty`, a new form nobody has typed in does not count.
+    fn unsaved_input(&self, profiles: &crate::connection_profiles::ConnectionProfiles) -> bool {
+        self.dirty(profiles) && !self.untouched_new_draft()
     }
 }
 
@@ -1126,6 +1301,21 @@ impl Rustable {
                 None => self.connection_manager.tableplus_import = Some(dialog),
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(result) = self
+            .connection_manager
+            .transfer
+            .as_ref()
+            .and_then(|transfer| match transfer.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Ok(None)),
+                // The worker requests a repaint when the dialog closes.
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            })
+        {
+            self.connection_manager.transfer = None;
+            self.finish_connection_transfer(result);
+        }
         self.connection_manager.poll_probe();
         ctx.data_mut(|data| {
             data.insert_temp(
@@ -1140,141 +1330,102 @@ impl Rustable {
         let mut test = false;
         let mut cancel_test = false;
         let mut ports_valid = true;
-        let panel = egui::CentralPanel::default()
-            .show(ctx, |ui| {
-                let mut content = ui.available_rect_before_wrap();
-                let width = content.width().min(1000.0);
-                content.min.x += (content.width() - width) * 0.5;
-                content.max.x = content.min.x + width;
-                ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
-                ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
-                ui.visuals_mut().widgets.inactive.corner_radius = egui::CornerRadius::same(8);
-                ui.visuals_mut().widgets.hovered.corner_radius = egui::CornerRadius::same(8);
-                ui.visuals_mut().widgets.active.corner_radius = egui::CornerRadius::same(8);
-                    if let Some(id) = self.connection_search_navigation(ctx) {
-                        action = Some(Action::Select(id));
-                        keyboard_selection = Some(id);
-                    }
-                    if keyboard_selection.is_none()
-                        && self.connection_manager.pending_delete.is_none()
-                        && ctx.memory(|m| m.has_focus(egui::Id::new("connection-search")))
-                        && !egui::Popup::is_any_open(ctx)
-                        && ctx.input_mut(|input| input.modifiers.is_none()
-                            && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
-                        let manager = &self.connection_manager;
-                        keyboard_connect = manager.draft.as_ref().is_some_and(|draft| {
-                            self.prefs.saved_connections.matching_profiles(&manager.search).contains(&draft.id)
-                                && (!manager.search.trim().is_empty() || !manager.collapsed_groups.contains(&draft.group))
+        // `Some(None)` exports everything, `Some(Some(group))` one group.
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut export: Option<Option<GroupId>> = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut import_file = false;
+        // The list answers these keys, so they are read before a panel draws its search field.
+        if let Some(id) = self.connection_search_navigation(ctx) {
+            action = Some(Action::Select(id));
+            keyboard_selection = Some(id);
+        }
+        if keyboard_selection.is_none()
+            && self.connection_manager.pending_delete.is_none()
+            && ctx.memory(|m| m.has_focus(egui::Id::new("connection-search")))
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|input| {
+                input.modifiers.is_none()
+                    && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+            })
+        {
+            let manager = &self.connection_manager;
+            keyboard_connect = manager.draft.as_ref().is_some_and(|draft| {
+                self.prefs
+                    .saved_connections
+                    .matching_profiles(&manager.search)
+                    .contains(&draft.id)
+                    && (!manager.search.trim().is_empty() || !manager.collapsed(draft.group))
+            });
+        }
+        // With nothing saved the welcome screen has the manager to itself.
+        let empty = self.prefs.saved_connections.profiles.is_empty()
+            && self.prefs.saved_connections.groups.is_empty()
+            && self.connection_manager.draft.is_none();
+        if !empty {
+            // The saved connections: a column the height of the manager at its left
+            // edge, which is the strip's right edge when connections are open.
+            let list = egui::SidePanel::left("saved-connections")
+                .resizable(false)
+                .exact_width(connection_list_width(ctx.available_rect().width()))
+                .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(12))
+                .show(ctx, |ui| {
+                    manager_style(ui);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let search_width = (ui.available_width() - 34.0).max(0.0);
+                        ui.allocate_ui_with_layout(egui::vec2(search_width, 28.0), egui::Layout::top_down(egui::Align::Min), |ui| { crate::controls::search_field(ui, egui::Id::new("connection-search"), "Search connections…", &mut self.connection_manager.search); });
+                        let options = list_icon_button(ui, "arrow-up-down", "List options");
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("connection-list-options-button"), options.rect));
+                        egui::Popup::menu(&options).show(|ui| match connection_list_options(ui, &mut self.prefs.connection_list) {
+                            Some(true) => self.connection_manager.collapsed_groups.clear(),
+                            Some(false) => self.connection_manager.collapsed_groups = self.prefs.saved_connections.groups.iter().map(|group| Some(group.id)).collect(),
+                            None => {}
                         });
-                    }
-                let show_toolbar = can_return || cfg!(any(target_arch = "wasm32", feature = "qa"));
-                let show_header = show_toolbar || self.connection_manager.import_notice.is_some();
-                if let Some(notice) = &self.connection_manager.import_notice { ui.label(notice); }
-                if show_toolbar {
-                ui.horizontal(|ui| {
-                    if can_return && ui.button("Back to database").clicked() {
-                        self.connections = false;
-                    }
-                    #[cfg(any(target_arch = "wasm32", feature = "qa"))]
-                    if ui.add_enabled(self.pending.is_none(), egui::Button::new("Studio demo")).clicked() {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        self.window_requests.push(crate::session_windows::WindowRequest { title: "Studio demo".into(), recover_sql: false, identity: None, connection: crate::session_windows::WindowConnection::Demo });
-                        #[cfg(target_arch = "wasm32")]
-                        { self.redis_demo_active = false; self.connections = false; }
-
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    if ui.add_enabled(self.pending.is_none(), egui::Button::new("Redis demo")).clicked() {
-                        if self.redis_workspace.is_none() {
-                            self.redis_workspace = Some(crate::redis_workspace::Workspace::new(Default::default(), String::new(), ctx.clone()));
-                        }
-                        self.redis_demo_active = true;
-                        self.connections = false;
-                    }
-                });
-                }
-                if show_header { ui.separator(); }
-                if self.prefs.saved_connections.profiles.is_empty()
-                    && self.prefs.saved_connections.groups.is_empty()
-                    && self.connection_manager.draft.is_none() {
-                    ui.add_space((ui.available_height() * 0.16).clamp(24.0, 120.0));
-                    ui.vertical_centered(|ui| {
-                        ui.heading("Welcome to Rustable");
-                        ui.add_space(8.0);
-                        ui.weak("Choose a database to create your first connection.");
-                        ui.add_space(24.0);
-                        let width = 572.0_f32.min(ui.available_width());
-                        ui.allocate_ui_with_layout(egui::vec2(width, 110.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                for engine in crate::icons::DatabaseEngine::ALL {
-                                    if engine.tile(ui, false).clicked() {
-                                        use crate::icons::DatabaseEngine;
-                                        action = Some(match engine {
-                                            DatabaseEngine::Postgres => Action::New(true),
-                                            DatabaseEngine::Sqlite => Action::New(false),
-                                            DatabaseEngine::Mysql => Action::NewMysql(false),
-                                            DatabaseEngine::MariaDb => Action::NewMysql(true),
-                                            DatabaseEngine::Redis => Action::NewRedis,
-                                        });
-                                    }
-                                }
-                            });
-                        });
-                        ui.add_space(12.0);
-                        if ui.button("More databases…").clicked() { self.connection_manager.new_connection = Some(crate::connector_picker::Picker::default()); }
-                        ui.add_space(24.0);
-                        #[cfg(not(target_arch = "wasm32"))]
-                        ui.menu_button("Import existing connections…", |ui| {
-                            if ui.button("From TablePro…").clicked() {
-                                self.connection_manager.tableplus_import = Some(crate::tableplus_import::Dialog::pick_source(ctx.clone(), true)); ui.close();
-                            }
-                            if ui.button("From TablePlus…").clicked() {
-                                self.connection_manager.tableplus_import = Some(crate::tableplus_import::Dialog::pick(ctx.clone())); ui.close();
-                            }
-                        });
-                        ui.add_space(8.0);
-                        if ui.button("New group").clicked() { action = Some(Action::AddGroup); }
-                        #[cfg(unix)]
-                        { ui.add_space(8.0); self.matrix_connection_button(ui); }
                     });
-                    return;
-                }
-                ui.horizontal_top(|ui| {
-                    let list_width = (ui.available_width() * 0.33).clamp(240.0, 320.0);
-                    ui.allocate_ui_with_layout(egui::vec2(list_width, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    // Reserve the split even when filtering leaves no rows to fill it.
-                    ui.set_width(list_width);
-                    connection_search(ui, &mut self.connection_manager.search);
                     ui.add_space(6.0);
                     let filtering = !self.connection_manager.search.trim().is_empty();
-                    let visible: std::collections::HashSet<_> = self.prefs.saved_connections.matching_profiles(&self.connection_manager.search).into_iter().collect();
+                    let matches = self.connection_manager.list_view.matches(&self.prefs.saved_connections, &self.connection_manager.search);
+                    let visible = &matches.profiles;
                     if filtering { ui.small("Clear search to reorder connections or groups."); }
                     let footer_height = 44.0;
-                    #[cfg(unix)]
-                    let footer_height = footer_height + if self.matrix_connector_available() { crate::controls::BUTTON_HEIGHT + 8.0 } else { 0.0 };
                     egui::ScrollArea::vertical().id_salt("saved-connection-list").auto_shrink([false, false]).max_height((ui.available_height() - footer_height).max(0.0)).show(ui, |ui| {
-                        let groups: Vec<_> = std::iter::once((None, "Ungrouped".to_owned()))
-                            .chain(self.prefs.saved_connections.groups.iter().map(|group| (Some(group.id), group.name.clone()))).collect();
+                        // A view of the saved order; only Custom order may be rearranged here.
+                        let sections = self.connection_manager.list_view.sections(&self.prefs.saved_connections, &self.prefs.connection_list);
+                        let sorted = self.prefs.connection_list.sort != ListSort::Custom;
+                        let reorder = !filtering && !sorted;
+                        let show_address = self.prefs.connection_list.show_address;
+                        let mut previous_section = None;
                         if visible.is_empty() && filtering { ui.weak("No matching connections."); }
                         if self.prefs.saved_connections.profiles.is_empty() && !filtering {
                             ui.add_space(18.0);
                             ui.heading("Your connections");
-                            ui.weak("Use + to add a database connection.");
+                            ui.weak("Choose New below to add a database connection.");
                             ui.add_space(12.0);
                         }
-                        for (group_index, (group_id, name)) in groups.into_iter().enumerate() {
-                            if group_id.is_none() && !self.prefs.saved_connections.in_group(None).any(|_| true) { continue; }
-                            if filtering && !name.to_lowercase().contains(&self.connection_manager.search.trim().to_lowercase())
-                                && !self.prefs.saved_connections.in_group(group_id).any(|profile| visible.contains(&profile.id)) { continue; }
-                            let collapsed = self.connection_manager.collapsed_groups.contains(&group_id) && !filtering;
-
+                        for section in sections.iter() {
+                            // `group_index` is the position in the saved order, which Move up and Move down edit.
+                            let (group_id, group_index, members) = (section.group, section.group_index, &section.members);
+                            let name = group_id.map_or("", |_| self.prefs.saved_connections.groups[group_index].name.as_str());
+                            if group_id.is_none() && members.is_empty() { continue; }
+                            if filtering && !group_id.is_some_and(|id| matches.groups.contains(&id))
+                                && !members.iter().any(|index| visible.contains(&self.prefs.saved_connections.profiles[*index].id)) { continue; }
+                            let collapsed = self.connection_manager.collapsed(group_id) && !filtering;
+                            // Connections with no group have no heading: a divider sets them apart.
+                            if previous_section.is_some_and(|ungrouped: bool| ungrouped != group_id.is_none()) {
+                                ui.separator();
+                                ui.add_space(6.0);
+                            }
+                            previous_section = Some(group_id.is_none());
+                            if group_id.is_some() {
                             let editing = self.connection_manager.rename_group.as_ref().is_some_and(|(id, _)| Some(*id) == group_id);
                             let group_selected = self.connection_manager.selection == Some(ListSelection::Group(group_id));
                             let frame = egui::Frame::new()
                                 .fill(if group_selected { ui.visuals().selection.bg_fill } else { Color32::TRANSPARENT })
                                 .corner_radius(8.0)
-                                .inner_margin(egui::Margin { left: 48, right: 8, top: 8, bottom: 8 });
+                                .inner_margin(egui::Margin { left: 40, right: 36, top: 8, bottom: 8 });
+                            let hover_fill = ui.painter().add(egui::Shape::Noop);
                             let header = frame.show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 let foreground = connection_title_color(ui, group_selected);
@@ -1298,60 +1449,81 @@ impl Rustable {
                                         action = Some(Action::RenameGroup(*id, value.clone()));
                                     }
                                     response
-                                } else if let Some(id) = group_id.filter(|_| !filtering) {
-                                    ui.dnd_drag_source(egui::Id::new(("connection-group", id.0)), Drag::Group(id), |ui| ui.label(RichText::new(&name).font(egui::FontId::new(14.0, egui::TextStyle::Heading.resolve(ui.style()).family)))).response
-                                } else { ui.label(RichText::new(&name).font(egui::FontId::new(14.0, egui::TextStyle::Heading.resolve(ui.style()).family))) }
+                                } else if let Some(id) = group_id.filter(|_| reorder) {
+                                    ui.dnd_drag_source(egui::Id::new(("connection-group", id.0)), Drag::Group(id), |ui| ui.add(egui::Label::new(RichText::new(name).font(egui::FontId::new(14.0, egui::TextStyle::Heading.resolve(ui.style()).family))).truncate())).response
+                                } else { ui.add(egui::Label::new(RichText::new(name).font(egui::FontId::new(14.0, egui::TextStyle::Heading.resolve(ui.style()).family))).truncate()) }
 
                             });
                             if header.response.contains_pointer() && egui::DragAndDrop::has_payload_of_type::<Drag>(ui.ctx()) {
                                 ui.painter().rect_stroke(header.response.rect, 4.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
                             }
                             let dropped = header.response.dnd_release_payload::<Drag>();
-                            if let Some(dropped) = dropped.filter(|_| !filtering) {
+                            if let Some(dropped) = dropped.filter(|_| reorder) {
                                 match *dropped {
                                     Drag::Profile(id) => action = Some(Action::Move(id, group_id, usize::MAX)),
-                                    Drag::Group(id) => action = Some(Action::MoveGroup(id, group_index.saturating_sub(1))),
+                                    Drag::Group(id) => action = Some(Action::MoveGroup(id, group_index)),
                                 }
                             }
-                            crate::icons::paint(ui.painter(), egui::pos2(header.response.rect.left() + 10.0, header.response.rect.center().y), if collapsed { "chevron-right" } else { "chevron-down" }, 14.0, ui.visuals().weak_text_color());
-                            crate::icons::paint(ui.painter(), egui::pos2(header.response.rect.left() + 32.0, header.response.rect.center().y), "folder", 20.0, if group_selected { ui.visuals().selection.stroke.color } else { ui.visuals().weak_text_color() });
+                            // One icon slot: the folder, or the disclosure chevron under the pointer.
+                            let hovered = !editing && header.response.contains_pointer();
+                            if hovered && !group_selected {
+                                ui.painter().set(hover_fill, egui::Shape::rect_filled(header.response.rect, 8.0, ui.visuals().widgets.hovered.weak_bg_fill));
+                            }
+                            let icon = egui::pos2(header.response.rect.left() + 20.0, header.response.rect.center().y);
+                            let icon_color = if group_selected { ui.visuals().selection.stroke.color } else { ui.visuals().weak_text_color() };
+                            if hovered && !filtering {
+                                ui.painter().rect_filled(egui::Rect::from_center_size(icon, egui::Vec2::splat(22.0)), 6.0, ui.visuals().widgets.hovered.bg_fill);
+                                crate::icons::paint(ui.painter(), icon, if collapsed { "chevron-right" } else { "chevron-down" }, 14.0, icon_color);
+                            } else {
+                                crate::icons::paint(ui.painter(), icon, "folder", 20.0, icon_color);
+                            }
                             if !editing {
+                            ui.painter().text(egui::pos2(header.response.rect.right() - 12.0, header.response.rect.center().y), egui::Align2::RIGHT_CENTER, members.len().to_string(), egui::FontId::proportional(12.0), icon_color);
                             let heading_response = header.inner.interact(egui::Sense::click()) | header.response.interact(egui::Sense::click());
                             if heading_response.clicked() || heading_response.secondary_clicked() {
                                 heading_response.request_focus();
                                 self.connection_manager.selection = Some(ListSelection::Group(group_id));
                             }
                             let disclosure_clicked = heading_response.clicked() && heading_response.interact_pointer_pos()
-                                .is_some_and(|pos| pos.x < header.response.rect.left() + 22.0);
+                                .is_some_and(|pos| pos.x < header.response.rect.left() + 36.0);
+                            // The chevron is an icon-only action: it says what a click does.
+                            if hovered && !filtering && ui.input(|input| input.pointer.hover_pos()).is_some_and(|pos| pos.x < header.response.rect.left() + 36.0) {
+                                heading_response.clone().on_hover_text(if collapsed { "Expand group" } else { "Collapse group" });
+                            }
                             if !filtering && (disclosure_clicked || heading_response.double_clicked()) {
                                 if collapsed { self.connection_manager.collapsed_groups.remove(&group_id); } else { self.connection_manager.collapsed_groups.insert(group_id); }
                             }
                             if let Some(id) = group_id {
                                 connection_menu(&heading_response, heading_response.has_focus()).show(|ui| {
                                     ui.add_enabled_ui(!filtering, |ui| {
-                                        let index = group_index.saturating_sub(1);
-                                        if connection_menu_action(ui, index > 0, "Move up").clicked() { action = Some(Action::MoveGroup(id, index - 1)); ui.close(); }
-                                        if connection_menu_action(ui, index + 1 < self.prefs.saved_connections.groups.len(), "Move down").clicked() { action = Some(Action::MoveGroup(id, index + 1)); ui.close(); }
+                                        let index = group_index;
+                                        if connection_reorder_action(ui, index > 0, sorted, "Move up").clicked() { action = Some(Action::MoveGroup(id, index - 1)); ui.close(); }
+                                        if connection_reorder_action(ui, index + 1 < self.prefs.saved_connections.groups.len(), sorted, "Move down").clicked() { action = Some(Action::MoveGroup(id, index + 1)); ui.close(); }
                                     });
                                     ui.separator();
-                                    if connection_menu_action(ui, true, "Rename group").clicked() { self.connection_manager.rename_group = Some((id, name.clone())); self.connection_manager.focus_group_name = true; ui.close(); }
+                                    if connection_menu_action(ui, true, "Rename group").clicked() { self.connection_manager.rename_group = Some((id, name.to_owned())); self.connection_manager.focus_group_name = true; ui.close(); }
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    if ui.add_enabled(self.connection_manager.transfer.is_none(), egui::Button::new("Export group…")).on_disabled_hover_text(TRANSFER_BUSY).clicked() { export = Some(Some(id)); ui.close(); }
                                     if ui.button("Delete group · keep connections").clicked() { action = Some(Action::DeleteGroup(id)); ui.close(); }
                                 });
                             }
                             }
+                            }
                             if collapsed { continue; }
                             egui::Frame::new()
-                                .inner_margin(egui::Margin { left: 24, right: 0, top: 0, bottom: 0 })
+                                .inner_margin(egui::Margin { left: if group_id.is_some() { 24 } else { 0 }, right: 0, top: 0, bottom: 0 })
                                 .show(ui, |ui| {
-                            for (index, profile) in self.prefs.saved_connections.in_group(group_id).enumerate() {
+                            for (index, profile) in members.iter().map(|index| &self.prefs.saved_connections.profiles[*index]).enumerate() {
                                 if !visible.contains(&profile.id) { continue; }
                                 let selected = self.connection_manager.selection
                                     .or_else(|| self.connection_manager.draft.as_ref().map(|draft| ListSelection::Profile(draft.id)))
                                     == Some(ListSelection::Profile(profile.id));
-                                let render_row = |ui: &mut egui::Ui| connection_row(ui, profile, selected);
-                                let response = if filtering { ui.scope(render_row) } else { ui.dnd_drag_source(egui::Id::new(("saved-connection", profile.id.0)), Drag::Profile(profile.id), render_row) };
-                                let row_response = response.response.interact(egui::Sense::click()) | response.inner.clone();
-                                if response.inner.clicked() || row_response.clicked() { row_response.request_focus(); action = Some(Action::Select(profile.id)); }
+                                let render_row = |ui: &mut egui::Ui| connection_row(ui, profile, selected, show_address, 0.0);
+                                let response = if reorder { ui.dnd_drag_source(egui::Id::new(("saved-connection", profile.id.0)), Drag::Profile(profile.id), render_row) } else { ui.scope(render_row) };
+                                let (inner, hover) = response.inner;
+                                let row_response = response.response.interact(egui::Sense::click()) | inner.clone();
+                                if let Some(hover) = hover { row_response.clone().on_hover_text(hover); }
+                                if inner.clicked() || row_response.clicked() { row_response.request_focus(); action = Some(Action::Select(profile.id)); }
                                 if row_response.double_clicked() {
                                     if selected && self.connection_manager.draft.as_ref().is_some_and(|draft| draft.id == profile.id) {
                                         keyboard_connect = true;
@@ -1364,7 +1536,7 @@ impl Rustable {
                                     row_response.request_focus();
                                     self.connection_manager.selection = Some(ListSelection::Profile(profile.id));
                                 }
-                                if !filtering && let Some(dropped) = response.response.dnd_release_payload::<Drag>()
+                                if reorder && let Some(dropped) = response.response.dnd_release_payload::<Drag>()
                                     && let Drag::Profile(id) = *dropped {
                                     let after = ui.input(|input| input.pointer.interact_pos()).is_some_and(|pos| pos.y > response.response.rect.center().y);
                                     let old = self.prefs.saved_connections.in_group(group_id).position(|profile| profile.id == id);
@@ -1379,8 +1551,8 @@ impl Rustable {
                                 let keyboard_menu = row_response.has_focus() || (selected && ctx.memory(|m| m.has_focus(egui::Id::new("connection-search"))));
                                 connection_menu(&row_response, keyboard_menu).show(|ui| {
                                     ui.add_enabled_ui(!filtering, |ui| {
-                                        if connection_menu_action(ui, index > 0, "Move up").clicked() { action = Some(Action::Move(profile.id, group_id, index - 1)); ui.close(); }
-                                        if connection_menu_action(ui, index + 1 < self.prefs.saved_connections.in_group(group_id).count(), "Move down").clicked() { action = Some(Action::Move(profile.id, group_id, index + 1)); ui.close(); }
+                                        if connection_reorder_action(ui, index > 0, sorted, "Move up").clicked() { action = Some(Action::Move(profile.id, group_id, index - 1)); ui.close(); }
+                                        if connection_reorder_action(ui, index + 1 < members.len(), sorted, "Move down").clicked() { action = Some(Action::Move(profile.id, group_id, index + 1)); ui.close(); }
                                         let destinations = group_id.is_some() || !self.prefs.saved_connections.groups.is_empty();
                                         let move_button = connection_menu_action(ui, destinations, "Move to group ⏵");
                                         if move_button.clicked() && move_button.has_focus() {
@@ -1405,16 +1577,25 @@ impl Rustable {
                         }
                     });
                     ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                    if ui.button("+ New").on_hover_text("New connection").clicked() {
+                    ui.horizontal(|ui| {
+                    // As tall as the Settings button, so New sits on its centre line.
+                    ui.set_min_height(28.0);
+                    let new_menu = crate::controls::new_button(ui, NEW_MENU, true);
+                    egui::Popup::menu(&new_menu).show(|ui| {
+                    if ui.button("New connection").clicked() {
                         if self.connection_manager.dirty(&self.prefs.saved_connections) {
                             self.connection_manager.error = Some("Save or discard the connection form before adding another.".into());
                         } else {
                             self.connection_manager.new_connection = Some(crate::connector_picker::Picker::default());
                         }
+                        ui.close();
                     }
+                    if ui.button("New group").clicked() { action = Some(Action::AddGroup); ui.close(); }
                     #[cfg(not(target_arch = "wasm32"))]
+                    {
+                    ui.separator();
                     ui.menu_button("Import…", |ui| {
+                        if ui.add_enabled(self.connection_manager.transfer.is_none(), egui::Button::new("Rustable file…")).on_disabled_hover_text(TRANSFER_BUSY).clicked() { import_file = true; ui.close(); }
                         if ui.button("From TablePro…").clicked() {
                             self.connection_manager.tableplus_import = Some(crate::tableplus_import::Dialog::pick_source(ctx.clone(), true));
                             ui.close();
@@ -1424,16 +1605,164 @@ impl Rustable {
                             ui.close();
                         }
                     });
-                    if ui.button("New group").clicked() { action = Some(Action::AddGroup); }
+                    if ui.add_enabled(self.connection_manager.transfer.is_none(), egui::Button::new("Export…")).on_disabled_hover_text(TRANSFER_BUSY).clicked() { export = Some(None); ui.close(); }
+                    }
                     });
-                    #[cfg(unix)]
-                    if self.matrix_connector_available() { ui.add_space(4.0); self.matrix_connection_button(ui); }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let settings = list_icon_button(ui, "sliders-horizontal", "Settings");
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("connection-settings-button"), settings.rect));
+                        egui::Popup::menu(&settings).show(|ui| {
+                            #[cfg(unix)]
+                            if self.matrix_connector_available() {
+                                if self.matrix_connection_button(ui) { ui.close(); }
+                                ui.separator();
+                            }
+                            if ui.button("Settings…").clicked() { self.settings_open = true; ui.close(); }
+                        });
                     });
-                    ui.separator();
+                    });
+                });
+            #[cfg(test)]
+            ctx.data_mut(|data| {
+                data.insert_temp(
+                    egui::Id::new("connection-list-geometry"),
+                    list.response.rect,
+                )
+            });
+            #[cfg(not(test))]
+            let _ = list;
+        }
+        // What the list leaves of the manager: an empty state is centred in it.
+        let area = ctx.available_rect();
+        let panel = egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin { left: 8, right: 8, top: if empty { 8 } else { 20 }, bottom: 8 }))
+            .show(ctx, |ui| {
+                // Centred in what the list leaves. The welcome screen keeps its width,
+                // and the form the width it had beside the list in a wide window.
+                let mut content = ui.available_rect_before_wrap();
+                let width = content.width().min(if empty { 1000.0 } else { FORM_MAX_WIDTH });
+                content.min.x += (content.width() - width) * 0.5;
+                content.max.x = content.min.x + width;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
+                manager_style(ui);
+                let show_toolbar = can_return || cfg!(any(target_arch = "wasm32", feature = "qa"));
+                #[cfg(not(target_arch = "wasm32"))]
+                let waiting = self.connection_manager.transfer.is_some();
+                #[cfg(target_arch = "wasm32")]
+                let waiting = false;
+                if waiting {
+                    connection_notice(ui, "Waiting for the file dialog…", false);
+                    ui.add_space(8.0);
+                } else if let Some(notice) = &self.connection_manager.import_notice {
+                    if connection_notice(ui, notice, true) { self.connection_manager.import_notice = None; }
+                    ui.add_space(8.0);
+                }
+                if show_toolbar {
+                ui.horizontal(|ui| {
+                    if can_return && ui.button("Back to database").clicked() {
+                        self.connections = false;
+                    }
+                    #[cfg(any(target_arch = "wasm32", feature = "qa"))]
+                    if ui.add_enabled(self.pending.is_none(), egui::Button::new("Studio demo")).clicked() {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.window_requests.push(crate::session_windows::WindowRequest { title: "Studio demo".into(), recover_sql: false, identity: None, connection: crate::session_windows::WindowConnection::Demo });
+                        #[cfg(target_arch = "wasm32")]
+                        { self.redis_demo_active = false; self.connections = false; }
+
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    if ui.add_enabled(self.pending.is_none(), egui::Button::new("Redis demo")).clicked() {
+                        if self.redis_workspace.is_none() {
+                            self.redis_workspace = Some(crate::redis_workspace::Workspace::new(Default::default(), String::new(), ctx.clone()));
+                        }
+                        self.redis_demo_active = true;
+                        self.connections = false;
+                    }
+                });
+                }
+                if show_toolbar { ui.separator(); }
+                if empty {
+                    // One block at the optical centre of the window: the mark, the heading,
+                    // the engines in rows of four and a row of quiet buttons. A window too
+                    // narrow for four tiles takes two to a row, and one too short scrolls.
+                    use crate::connector_catalog::Connector;
+                    let gap = 10.0;
+                    let columns = match ((ui.available_width() + gap) / (Connector::TILE_SIZE.x + gap)) as usize { 0 | 1 => 1, 2 | 3 => 2, _ => 4 };
+                    let rows = WELCOME_ENGINES.len().div_ceil(columns);
+                    let tiles_height = rows as f32 * Connector::TILE_SIZE.y + (rows - 1) as f32 * gap;
+                    let all_types = format!("All {} connection types…", Connector::ALL.len());
+                    let button_width = |ui: &egui::Ui, label: &str| ui.painter().layout_no_wrap(label.to_owned(), egui::TextStyle::Button.resolve(ui.style()), Color32::PLACEHOLDER).size().x + 2.0 * ui.spacing().button_padding.x;
+                    // The Settings button ends the row, and is as tall as the row.
+                    let buttons = egui::vec2(button_width(ui, &all_types) + 8.0 + if cfg!(target_arch = "wasm32") { 0.0 } else { button_width(ui, "Import…") + 8.0 } + 28.0, 28.0);
+                    let height = WELCOME_MARK + 20.0 + ui.text_style_height(&egui::TextStyle::Heading) + 14.0 + ui.text_style_height(&egui::TextStyle::Body) + 30.0 + tiles_height + 28.0 + buttons.y;
+                    let above = (optical_top(area, height) - ui.cursor().top()).max(0.0);
+                    egui::ScrollArea::vertical().id_salt("welcome").auto_shrink([false, false]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add_space(above);
+                    let block = ui.vertical_centered(|ui| {
+                        let (mark, _) = ui.allocate_exact_size(egui::Vec2::splat(WELCOME_MARK), egui::Sense::hover());
+                        egui::Image::new(egui::include_image!("../assets/rustable-mark.svg")).paint_at(ui, mark);
+                        ui.add_space(20.0);
+                        ui.heading("Welcome to Rustable");
+                        ui.add_space(14.0);
+                        ui.weak("Choose a database to create your first connection.");
+                        ui.add_space(30.0 - gap);
+                        for row in WELCOME_ENGINES.chunks(columns) {
+                            ui.add_space(gap);
+                            let width = row.len() as f32 * Connector::TILE_SIZE.x + (row.len() - 1) as f32 * gap;
+                            ui.allocate_ui_with_layout(egui::vec2(width, Connector::TILE_SIZE.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for &(connector, label) in row {
+                                    if connector.tile(ui, label, false).clicked() { action = connector_action(connector); }
+                                }
+                            });
+                        }
+                        ui.add_space(28.0);
+                        ui.allocate_ui_with_layout(buttons, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if ui.button(all_types).clicked() { self.connection_manager.new_connection = Some(crate::connector_picker::Picker::default()); }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            ui.menu_button("Import…", |ui| {
+                                if ui.add_enabled(self.connection_manager.transfer.is_none(), egui::Button::new("Rustable file…")).on_disabled_hover_text(TRANSFER_BUSY).clicked() { import_file = true; ui.close(); }
+                                if ui.button("From TablePro…").clicked() {
+                                    self.connection_manager.tableplus_import = Some(crate::tableplus_import::Dialog::pick_source(ctx.clone(), true)); ui.close();
+                                }
+                                if ui.button("From TablePlus…").clicked() {
+                                    self.connection_manager.tableplus_import = Some(crate::tableplus_import::Dialog::pick(ctx.clone())); ui.close();
+                                }
+                            });
+                            // The list footer's Settings button and its menu, for want of a
+                            // footer. New group joins the menu here: nothing else on this
+                            // screen leads to it while no connection is saved.
+                            let settings = list_icon_button(ui, "sliders-horizontal", "Settings");
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("connection-settings-button"), settings.rect));
+                            egui::Popup::menu(&settings).show(|ui| {
+                                if ui.button("New group").clicked() { action = Some(Action::AddGroup); ui.close(); }
+                                ui.separator();
+                                #[cfg(unix)]
+                                if self.matrix_connector_available() && self.matrix_connection_button(ui) { ui.close(); }
+                                if ui.button("Settings…").clicked() { self.settings_open = true; ui.close(); }
+                            });
+                        });
+                    });
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("welcome-geometry"), block.response.rect));
+                    #[cfg(not(test))]
+                    let _ = block;
+                    });
+                    return;
+                }
                     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
                     let Some(draft) = &mut self.connection_manager.draft else {
-                        ui.add_space((ui.available_height() * 0.25).min(160.0));
-                        ui.vertical_centered(|ui| {
+                        // One block at the optical centre of what the list leaves. Only
+                        // this empty state is centred: a form starts at the top.
+                        let spacing = ui.spacing().item_spacing.y;
+                        let button = (ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y).max(ui.spacing().interact_size.y);
+                        let height = ui.text_style_height(&egui::TextStyle::Heading) + spacing + 8.0 + ui.text_style_height(&egui::TextStyle::Body) + spacing + 16.0 + button;
+                        ui.add_space((optical_top(area, height) - ui.cursor().top()).max(0.0));
+                        let block = ui.vertical_centered(|ui| {
                             ui.heading("Select a connection");
                             ui.add_space(8.0);
                             ui.weak("Choose a connection on the left to view its settings.");
@@ -1442,6 +1771,10 @@ impl Rustable {
                                 self.connection_manager.new_connection = Some(crate::connector_picker::Picker::default());
                             }
                         });
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("connection-empty-geometry"), block.response.rect));
+                        #[cfg(not(test))]
+                        let _ = block;
                         return;
                     };
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
@@ -1802,7 +2135,6 @@ impl Rustable {
                     });
                     });
                 });
-                });
             });
         #[cfg(test)]
         ctx.data_mut(|data| {
@@ -1832,6 +2164,17 @@ impl Rustable {
         }
         if test {
             self.connection_manager.start_probe(ctx);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(request) = if import_file {
+            Some(Ok(TransferRequest::Import))
+        } else {
+            export.map(|group| self.connection_export_request(group))
+        } {
+            match request {
+                Ok(request) => self.start_connection_transfer(ctx, request),
+                Err(error) => self.connection_manager.error = Some(error),
+            }
         }
         #[cfg(target_arch = "wasm32")]
         if pick.is_some() {
@@ -1894,6 +2237,94 @@ impl Rustable {
             } else {
                 self.error = None;
             }
+        }
+    }
+
+    /// Everything an export needs, gathered before any dialog opens.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn connection_export_request(&self, group: Option<GroupId>) -> Result<TransferRequest, String> {
+        let store = &self.prefs.saved_connections;
+        let json = store.export_json(group)?;
+        let name = group
+            .and_then(|id| store.groups.iter().find(|group| group.id == id))
+            .map(|group| {
+                group
+                    .name
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() { c } else { '-' })
+                    .collect::<String>()
+            })
+            .filter(|name| name.chars().any(char::is_alphanumeric));
+        Ok(TransferRequest::Export {
+            file_name: match name {
+                Some(name) => format!("{name}-connections.json"),
+                None => "rustable-connections.json".into(),
+            },
+            json,
+            connections: match group {
+                Some(_) => store.in_group(group).count(),
+                None => store.profiles.len(),
+            },
+        })
+    }
+
+    /// The dialog and file IO stay off the rendering thread. Test builds never open
+    /// a dialog: they record the request for the test to inspect.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_connection_transfer(&mut self, ctx: &egui::Context, request: TransferRequest) {
+        #[cfg(test)]
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new("connection-transfer-request"), request)
+        });
+        // The last import or export's notice gives way to this one's.
+        self.connection_manager.import_notice = None;
+        #[cfg(not(test))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.connection_manager.transfer = Some(rx);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let dialog = rfd::FileDialog::new().add_filter("Rustable connections", &["json"]);
+                let path = match &request {
+                    TransferRequest::Export { file_name, .. } => dialog
+                        .set_title("Export connections")
+                        .set_file_name(file_name)
+                        .save_file(),
+                    TransferRequest::Import => dialog
+                        .set_title("Choose a Rustable connections file")
+                        .pick_file(),
+                };
+                let _ = tx.send(complete_connection_transfer(request, path));
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_connection_transfer(&mut self, result: Result<Option<Transfer>, String>) {
+        match result {
+            Ok(None) => {}
+            Ok(Some(Transfer::Exported(count))) => {
+                self.connection_manager.import_notice = Some(format!(
+                    "Exported {}. Passwords are not included.",
+                    connection_count(count)
+                ));
+            }
+            Ok(Some(Transfer::Import(file))) => {
+                let imported = self.prefs.saved_connections.import(file);
+                self.profiles_changed();
+                let skipped = if imported.skipped == 0 {
+                    String::new()
+                } else {
+                    format!(" Skipped {} already saved.", imported.skipped)
+                };
+                self.connection_manager.import_notice = Some(format!(
+                    "Imported {}.{skipped} Passwords are not included; review the settings before connecting.{}",
+                    connection_count(imported.added),
+                    cleared_paths_notice(&imported.needs_paths)
+                ));
+            }
+            Err(error) => self.connection_manager.error = Some(error),
         }
     }
 
@@ -1972,12 +2403,13 @@ impl Rustable {
             .matching_profiles(&manager.search)
             .into_iter()
             .collect();
-        let ordered: Vec<_> = std::iter::once(None)
-            .chain(store.groups.iter().map(|group| Some(group.id)))
-            .filter(|group| filtering || !manager.collapsed_groups.contains(group))
-            .flat_map(|group| store.in_group(group))
-            .filter(|profile| matches.contains(&profile.id))
-            .map(|profile| profile.id)
+        let ordered: Vec<_> = store
+            .list_order(&self.prefs.connection_list)
+            .into_iter()
+            .filter(|(group, _)| filtering || !manager.collapsed(*group))
+            .flat_map(|(_, members)| members)
+            .map(|index| store.profiles[index].id)
+            .filter(|id| matches.contains(id))
             .collect();
         let current = manager
             .draft
@@ -2005,7 +2437,10 @@ impl Rustable {
                     self.connection_manager.selection = Some(ListSelection::Profile(id));
                     return Ok(());
                 }
-                if self.connection_manager.dirty(&self.prefs.saved_connections) {
+                if self
+                    .connection_manager
+                    .unsaved_input(&self.prefs.saved_connections)
+                {
                     return Err("Save or discard the connection form before switching.".into());
                 }
                 let profile = self
@@ -2285,6 +2720,7 @@ impl Rustable {
                         ))
                     }
                 };
+                let id = profile.id;
                 self.window_requests
                     .push(crate::session_windows::WindowRequest {
                         title: profile.name.clone(),
@@ -2292,6 +2728,9 @@ impl Rustable {
                         identity: Some(ProfileIdentity::from(profile)),
                         connection,
                     });
+                self.prefs
+                    .connection_list
+                    .mark_used(id, &self.prefs.saved_connections);
             }
             Action::Save(open) => {
                 if open {
@@ -2499,6 +2938,10 @@ impl Rustable {
                 if !self.connection_manager.search.trim().is_empty() {
                     return Err("Clear search before reordering connections.".into());
                 }
+                // Moving to a group's end changes membership, not a sorted view's order.
+                if index != usize::MAX && self.prefs.connection_list.sort != ListSort::Custom {
+                    return Err(REORDER_HINT.into());
+                }
                 self.prefs
                     .saved_connections
                     .move_profile(id, group, index)?;
@@ -2512,11 +2955,86 @@ impl Rustable {
                 if !self.connection_manager.search.trim().is_empty() {
                     return Err("Clear search before reordering groups.".into());
                 }
+                if self.prefs.connection_list.sort != ListSort::Custom {
+                    return Err(REORDER_HINT.into());
+                }
                 self.prefs.saved_connections.move_group(id, index)?;
             }
         }
         Ok(())
     }
+}
+
+const REORDER_HINT: &str = "Choose Custom order in the list options to reorder.";
+
+#[cfg(not(target_arch = "wasm32"))]
+fn connection_count(count: usize) -> String {
+    if count == 1 {
+        "1 connection".into()
+    } else {
+        format!("{count} connections")
+    }
+}
+
+/// The import notice's last sentence: which connections lost a file path on the way
+/// in. A long list names the first three.
+#[cfg(not(target_arch = "wasm32"))]
+fn cleared_paths_notice(names: &[String]) -> String {
+    let listed = match names {
+        [] => return String::new(),
+        [one] => one.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [first, second, third] => format!("{first}, {second} and {third}"),
+        [first, second, third, rest @ ..] => {
+            format!("{first}, {second}, {third} and {} more", rest.len())
+        }
+    };
+    format!(
+        " {} an SSH key, certificate or JDBC file chosen again, because file paths are not imported: {listed}.",
+        if names.len() == 1 {
+            "1 connection needs".to_owned()
+        } else {
+            format!("{} connections need", names.len())
+        }
+    )
+}
+
+/// The list options menu. Returns `Some(true)` for Expand all, `Some(false)` for Collapse all.
+fn connection_list_options(
+    ui: &mut egui::Ui,
+    options: &mut crate::connection_profiles::ListOptions,
+) -> Option<bool> {
+    let mut expand = None;
+    crate::controls::section_label(ui, "SORT BY");
+    for (sort, label) in [
+        (ListSort::Name, "Name A–Z"),
+        (ListSort::Recent, "Recently used"),
+        (ListSort::Custom, "Custom order"),
+    ] {
+        if crate::controls::menu_check(ui, options.sort == sort, label).clicked() {
+            options.sort = sort;
+            ui.close();
+        }
+    }
+    ui.separator();
+    if crate::controls::menu_check(ui, options.groups_first, "Groups first").clicked() {
+        options.groups_first = !options.groups_first;
+        ui.close();
+    }
+    if crate::controls::menu_check(ui, options.show_address, "Show address").clicked() {
+        options.show_address = !options.show_address;
+        ui.close();
+    }
+    ui.separator();
+    if crate::controls::menu_check(ui, false, "Expand all").clicked() {
+        expand = Some(true);
+        ui.close();
+    }
+    if crate::controls::menu_check(ui, false, "Collapse all").clicked() {
+        expand = Some(false);
+        ui.close();
+    }
+    expand
 }
 
 /// Shift+F10 anchors to the focused row rather than the last pointer position.
@@ -2553,6 +3071,21 @@ fn connection_menu_action(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui
     response
 }
 
+/// Move up and Move down edit the saved order, so a sorted view switches them off.
+fn connection_reorder_action(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    sorted: bool,
+    label: &str,
+) -> egui::Response {
+    let response = connection_menu_action(ui, enabled && !sorted, label);
+    if sorted {
+        response.on_disabled_hover_text(REORDER_HINT)
+    } else {
+        response
+    }
+}
+
 fn connection_destination_action(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
     let response = ui.add_enabled(enabled, egui::Button::new(label));
     // A submenu's first sizing pass is disabled. Keep this request separate from
@@ -2566,6 +3099,37 @@ fn connection_destination_action(ui: &mut egui::Ui, enabled: bool, label: &str) 
         response.request_focus();
     }
     response
+}
+
+/// File IO for a closed connections dialog, run on its worker thread, which also
+/// parses an imported file. `None` is a cancelled dialog. Reads are bounded before
+/// anything is parsed.
+#[cfg(not(target_arch = "wasm32"))]
+fn complete_connection_transfer(
+    request: TransferRequest,
+    path: Option<PathBuf>,
+) -> Result<Option<Transfer>, String> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    match request {
+        TransferRequest::Export {
+            json, connections, ..
+        } => std::fs::write(&path, json)
+            .map(|()| Some(Transfer::Exported(connections)))
+            .map_err(|error| format!("Cannot write {}: {error}", path.display())),
+        TransferRequest::Import => {
+            let unreadable = |error| format!("Cannot read {}: {error}", path.display());
+            if std::fs::metadata(&path).map_err(unreadable)?.len()
+                > crate::connection_profiles::EXPORT_MAX_BYTES
+            {
+                return Err("This file is too large to be a Rustable connections file.".into());
+            }
+            let text = std::fs::read_to_string(&path).map_err(unreadable)?;
+            crate::connection_profiles::ImportFile::parse(&text)
+                .map(|file| Some(Transfer::Import(file)))
+        }
+    }
 }
 
 /// One hit target per connection: the badge, title and endpoint select the same row.
@@ -2782,10 +3346,24 @@ fn connector_action(connector: crate::connector_catalog::Connector) -> Option<Ac
     })
 }
 
-fn connection_row(ui: &mut egui::Ui, profile: &Profile, selected: bool) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 55.0), egui::Sense::click());
-    if selected || response.hovered() {
+/// Draws one saved connection and returns its hover text for the caller to attach:
+/// in the manager a drag handle covers the row, so the row's own response is not
+/// the one under the pointer. A row out of view has none. `trailing` is the room
+/// kept clear at the row's end for a control the caller draws there.
+fn connection_row(
+    ui: &mut egui::Ui,
+    profile: &Profile,
+    selected: bool,
+    show_address: bool,
+    trailing: f32,
+) -> (egui::Response, Option<String>) {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), if show_address { 55.0 } else { 40.0 }),
+        egui::Sense::click(),
+    );
+    // In Custom order a drag handle covers the row and takes its hover, so the
+    // highlight follows the pointer itself.
+    if selected || response.contains_pointer() {
         ui.painter().rect_filled(
             rect,
             8.0,
@@ -2795,6 +3373,18 @@ fn connection_row(ui: &mut egui::Ui, profile: &Profile, selected: bool) -> egui:
                 ui.visuals().widgets.hovered.weak_bg_fill
             },
         );
+    }
+    let center = egui::pos2(rect.left() + 23.0, rect.center().y);
+    ui.painter()
+        .circle_filled(center, 17.0, Color32::from_rgb(244, 241, 234));
+    crate::connector_catalog::Connector::for_connection(&profile.connection).paint_logo(
+        ui,
+        egui::Rect::from_center_size(center, egui::vec2(24.0, 24.0)),
+    );
+    // A row scrolled out of view keeps its place and its logo's cached texture, and
+    // skips the address and the text layout, which are most of what a row costs.
+    if !ui.is_rect_visible(rect) {
+        return (response, None);
     }
     let (_badge, _color, endpoint) = match &profile.connection {
         ConnectionKind::Cassandra(config) => (
@@ -2889,47 +3479,56 @@ fn connection_row(ui: &mut egui::Ui, profile: &Profile, selected: bool) -> egui:
             network_endpoint(&config.host, &config.database, config.ssh.as_ref()),
         ),
     };
-    let center = egui::pos2(rect.left() + 23.0, rect.center().y);
-    ui.painter()
-        .circle_filled(center, 17.0, Color32::from_rgb(244, 241, 234));
-    crate::connector_catalog::Connector::for_connection(&profile.connection).paint_logo(
-        ui,
-        egui::Rect::from_center_size(center, egui::vec2(24.0, 24.0)),
-    );
     let left = rect.left() + 47.0;
-    let width = (rect.right() - left - 8.0).max(1.0);
+    let right = rect.right() - trailing;
+    let width = (right - left - 8.0).max(1.0);
     let foreground = connection_title_color(ui, selected);
-    let title = ui.painter().layout_no_wrap(
-        profile.name.clone(),
-        egui::FontId::new(14.0, egui::TextStyle::Button.resolve(ui.style()).family),
-        foreground,
-    );
-    let painter = ui.painter().with_clip_rect(egui::Rect::from_min_max(
-        egui::pos2(left, rect.top()),
-        rect.max,
-    ));
-    painter.galley(
-        egui::pos2(left, rect.top() + 7.0),
-        title.clone(),
-        foreground,
-    );
-    let tag_x = left + title.size().x + 8.0;
+    // The tag is the list's only mark of a production connection, so it is always
+    // drawn and the name is cut short, with an ellipsis, to leave it room.
     let tag = ui.painter().layout_no_wrap(
         profile.environment.to_lowercase(),
         egui::FontId::proportional(10.0),
         foreground,
     );
-    if tag_x + tag.size().x + 10.0 < rect.right() {
-        let tag_rect = egui::Rect::from_min_size(
-            egui::pos2(tag_x, rect.top() + 8.0),
-            tag.size() + egui::vec2(8.0, 4.0),
-        );
-        let tint = Color32::from_rgb(profile.color[0], profile.color[1], profile.color[2]);
-        painter.rect_filled(tag_rect, 4.0, tint.gamma_multiply(0.3));
-        painter.galley(tag_rect.min + egui::vec2(4.0, 2.0), tag, foreground);
+    let mut title = egui::text::LayoutJob::simple(
+        profile.name.clone(),
+        egui::FontId::new(14.0, egui::TextStyle::Button.resolve(ui.style()).family),
+        foreground,
+        (width - tag.size().x - 10.0).max(1.0),
+    );
+    title.wrap.max_rows = 1;
+    title.wrap.break_anywhere = true;
+    let title = ui.fonts_mut(|fonts| fonts.layout_job(title));
+    let painter = ui.painter().with_clip_rect(egui::Rect::from_min_max(
+        egui::pos2(left, rect.top()),
+        egui::pos2(right, rect.bottom()),
+    ));
+    // Without the address line the name is centred on the logo.
+    let title_top = if show_address {
+        rect.top() + 7.0
+    } else {
+        rect.center().y - title.size().y * 0.5
+    };
+    painter.galley(egui::pos2(left, title_top), title.clone(), foreground);
+    let tag_x = left + title.size().x + 8.0;
+    let tag_rect = egui::Rect::from_min_size(
+        egui::pos2(tag_x, title_top + 1.0),
+        tag.size() + egui::vec2(8.0, 4.0),
+    );
+    let tint = Color32::from_rgb(profile.color[0], profile.color[1], profile.color[2]);
+    painter.rect_filled(tag_rect, 4.0, tint.gamma_multiply(0.3));
+    painter.galley(tag_rect.min + egui::vec2(4.0, 2.0), tag, foreground);
+    // A name too long for the row is given whole on hover, above the address.
+    let hover = if title.elided {
+        format!("{}\n{endpoint}", profile.name)
+    } else {
+        endpoint.clone()
+    };
+    if !show_address {
+        return (response, Some(hover));
     }
     let mut job = egui::text::LayoutJob::simple(
-        endpoint.clone(),
+        endpoint,
         egui::FontId::proportional(12.0),
         if selected {
             foreground.gamma_multiply(0.8)
@@ -2944,74 +3543,7 @@ fn connection_row(ui: &mut egui::Ui, profile: &Profile, selected: bool) -> egui:
     job.wrap.break_anywhere = true;
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     painter.galley(egui::pos2(left, rect.top() + 30.0), galley, foreground);
-    response.on_hover_text(endpoint)
-}
-
-fn connection_search(ui: &mut egui::Ui, text: &mut String) {
-    egui::Frame::new()
-        .fill(ui.visuals().extreme_bg_color)
-        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .corner_radius(12.0)
-        .inner_margin(egui::Margin::symmetric(7, 3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let editor_width = (ui.available_width() - 14.0 - 18.0 - 8.0).max(0.0);
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(14.0, 20.0), egui::Sense::hover());
-                crate::icons::paint(
-                    ui.painter(),
-                    rect.center(),
-                    "search",
-                    14.0,
-                    ui.visuals().weak_text_color(),
-                );
-                let search_response = ui.add_sized(
-                    [editor_width, 20.0],
-                    TextEdit::singleline(text)
-                        .id(egui::Id::new("connection-search"))
-                        .vertical_align(egui::Align::Center)
-                        .frame(false)
-                        .margin(egui::Margin::ZERO)
-                        .hint_text("Search connections…")
-                        .desired_width(editor_width),
-                );
-                if search_response.has_focus() {
-                    ui.ctx().memory_mut(|memory| {
-                        memory.set_focus_lock_filter(
-                            search_response.id,
-                            egui::EventFilter {
-                                vertical_arrows: true,
-                                horizontal_arrows: true,
-                                ..Default::default()
-                            },
-                        )
-                    });
-                }
-                // Reserve this slot even while empty. Neither text-edit margins nor
-                // button padding may grow a column/window during repeated layout.
-                let (clear_rect, response) = ui.allocate_exact_size(
-                    egui::vec2(18.0, 20.0),
-                    if text.is_empty() {
-                        egui::Sense::hover()
-                    } else {
-                        egui::Sense::click()
-                    },
-                );
-                if !text.is_empty() {
-                    crate::icons::paint(
-                        ui.painter(),
-                        clear_rect.center(),
-                        "x",
-                        12.0,
-                        ui.visuals().weak_text_color(),
-                    );
-                    if response.on_hover_text("Clear search").clicked() {
-                        text.clear();
-                    }
-                }
-            });
-        });
+    (response, Some(hover))
 }
 
 fn ssh_form(
@@ -3203,6 +3735,118 @@ impl Rustable {
                 }))
             }),
         )
+    }
+}
+
+/// Entry points for the one-window strip and switcher in `session_windows.rs`.
+impl Rustable {
+    /// First step of opening a saved profile from outside the manager: select it,
+    /// which reads its saved password afresh. A form holding unsaved input is
+    /// neither saved nor discarded: this fails, and the manager the caller then
+    /// shows has that form up and its connection marked in the list. A new
+    /// connection's form nobody has typed in is not input, and gives way.
+    pub(crate) fn select_saved_connection(&mut self, id: ProfileId) -> Result<(), String> {
+        let result: Result<(), String> = if self
+            .connection_manager
+            .unsaved_input(&self.prefs.saved_connections)
+        {
+            let edited = self
+                .connection_manager
+                .draft
+                .as_ref()
+                .and_then(|draft| self.prefs.saved_connections.profile(draft.id));
+            if let Some(edited) = edited {
+                self.connection_manager.selection = Some(ListSelection::Profile(edited.id));
+                self.connection_manager
+                    .collapsed_groups
+                    .remove(&edited.group);
+                self.connection_manager.scroll_to_profile = Some(edited.id);
+            }
+            Err("Save or discard the connection form before opening another connection.".into())
+        } else {
+            match self.prefs.saved_connections.profile(id).cloned() {
+                Some(profile) => {
+                    self.connection_manager.select(profile);
+                    Ok(())
+                }
+                None => Err("Connection no longer exists.".into()),
+            }
+        };
+        if let Err(error) = &result {
+            self.connection_manager.error = Some(error.clone());
+        }
+        result
+    }
+    /// Second step, repeated while it returns `Ok(false)`: once the saved password
+    /// has loaded, open the selected profile as the manager's own Connect does.
+    pub(crate) fn open_selected_connection(&mut self, id: ProfileId) -> Result<bool, String> {
+        self.poll_credentials();
+        let selected = self
+            .connection_manager
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.id == id);
+        // A password that could not be read has to reach the user: connecting now
+        // would save an empty one in its place.
+        let result: Result<bool, String> =
+            if let Some(error) = self.connection_manager.error.clone() {
+                Err(error)
+            } else if !selected {
+                Err("Another connection was selected before this one opened.".into())
+            } else if self.connection_manager.loading_password() {
+                Ok(false)
+            } else {
+                self.connection_action(Action::OpenWindow).map(|()| true)
+            };
+        if let Err(error) = &result {
+            self.connection_manager.error = Some(error.clone());
+        }
+        result
+    }
+    /// The saved profile in the manager's form.
+    #[cfg(test)]
+    pub(crate) fn manager_draft_id(&self) -> Option<ProfileId> {
+        self.connection_manager.draft.as_ref().map(|draft| draft.id)
+    }
+    /// Start a new connection draft, as the manager's own New button does.
+    pub(crate) fn start_new_connection(&mut self) {
+        if self.connection_manager.dirty(&self.prefs.saved_connections) {
+            self.connection_manager.error =
+                Some("Save or discard the connection form before adding another.".into());
+        } else {
+            self.connection_manager.new_connection =
+                Some(crate::connector_picker::Picker::default());
+        }
+    }
+    /// The saved-connection list's sections in display order, from the order the
+    /// manager keeps: worked out again only when the list or its options change.
+    pub(crate) fn connection_list_sections(
+        &mut self,
+    ) -> std::sync::Arc<[crate::connection_profiles::ListSection]> {
+        self.connection_manager
+            .list_view
+            .sections(&self.prefs.saved_connections, &self.prefs.connection_list)
+    }
+    /// How many times the kept list order and its search matches were worked out.
+    #[cfg(test)]
+    pub(crate) fn connection_list_computed(&self) -> (usize, usize) {
+        self.connection_manager.list_view.computed
+    }
+}
+
+/// The manager list's row, for the switcher's lists. The switcher always shows the
+/// address, whatever the manager list's own option says. `trailing` is the room it
+/// keeps at the row's end for the mark it draws there: the text is cut short of it.
+pub(crate) fn saved_connection_row(
+    ui: &mut egui::Ui,
+    profile: &Profile,
+    selected: bool,
+    trailing: f32,
+) -> egui::Response {
+    let (response, hover) = connection_row(ui, profile, selected, true, trailing);
+    match hover {
+        Some(hover) => response.on_hover_text(hover),
+        None => response,
     }
 }
 
@@ -3547,6 +4191,7 @@ mod tests {
     }
     include!("redis_connection_benchmark.rs");
     include!("click_benchmark.rs");
+    include!("connection_list_benchmark.rs");
     include!("postgres_connection_benchmark.rs");
     fn app() -> Rustable {
         let mut app = Rustable::with_preferences(&egui::Context::default(), Preferences::default());
@@ -4350,9 +4995,11 @@ mod tests {
         let mut app = app();
         app.connections = true;
         manager_frame(&ctx, &mut app, vec![]);
-        let output = manager_frame(&ctx, &mut app, vec![]);
-        let button = painted_text(&output, "New group").unwrap();
-        manager_click(&ctx, &mut app, button, egui::PointerButton::Primary);
+        manager_frame(&ctx, &mut app, vec![]);
+        // With nothing saved, the welcome screen's Settings menu holds New group.
+        let settings = test_rect(&ctx, "connection-settings-button").center();
+        manager_click(&ctx, &mut app, settings, egui::PointerButton::Primary);
+        menu_click(&ctx, &mut app, "New group");
         assert_eq!(app.prefs.saved_connections.groups.len(), 1);
         let id = app.prefs.saved_connections.groups[0].id;
         manager_frame(&ctx, &mut app, vec![]);
@@ -4398,8 +5045,14 @@ mod tests {
     fn search_enter_connects_only_visible_valid_selection() {
         let ctx = egui::Context::default();
         let mut app = app();
+        let group = app
+            .prefs
+            .saved_connections
+            .add_group("Keyboard group".into())
+            .unwrap();
         app.connection_action(Action::New(true)).unwrap();
         app.connection_manager.draft.as_mut().unwrap().name = "Keyboard connect".into();
+        app.connection_manager.draft.as_mut().unwrap().group = Some(group);
         app.connection_action(Action::Save(false)).unwrap();
         let id = app.connection_manager.draft.as_ref().unwrap().id;
         app.connections = true;
@@ -4422,7 +5075,7 @@ mod tests {
         enter(&mut app);
         assert!(app.window_requests.is_empty());
         app.connection_manager.search.clear();
-        app.connection_manager.collapsed_groups.insert(None);
+        app.connection_manager.collapsed_groups.insert(Some(group));
         enter(&mut app);
         assert!(app.window_requests.is_empty());
         app.connection_manager.collapsed_groups.clear();
@@ -5541,8 +6194,7 @@ mod tests {
             app.connection_manager.search = search;
             for _ in 0..20 {
                 let output = manager_frame(&ctx, &mut app, vec![]);
-                let footer =
-                    painted_text(&output, "New group").expect("connection controls visible");
+                let footer = painted_text(&output, NEW_MENU).expect("connection controls visible");
                 assert!(
                     footer.y > 840.0 && footer.y < 900.0,
                     "connection controls should stay at the bottom: {footer:?}"
@@ -5997,6 +6649,2321 @@ mod tests {
             matches!(&app.connection_manager.draft.as_ref().unwrap().connection, ConnectionKind::SQLite { path } if path.as_os_str().is_empty())
         );
     }
+    fn saved_sqlite(app: &mut Rustable, name: &str, group: Option<GroupId>) -> ProfileId {
+        let mut profile = Profile::draft(
+            name.into(),
+            ConnectionKind::SQLite {
+                path: PathBuf::from(format!("/fixtures/{name}.sqlite")),
+            },
+        );
+        profile.group = group;
+        app.prefs.saved_connections.add_profile(profile).unwrap()
+    }
+    fn test_rect(ctx: &egui::Context, name: &'static str) -> egui::Rect {
+        ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new(name)))
+            .unwrap()
+    }
+    /// Click a menu entry painted in the last frame, then render the result.
+    fn menu_click(ctx: &egui::Context, app: &mut Rustable, label: &str) -> egui::FullOutput {
+        let mut output = manager_frame(ctx, app, vec![]);
+        // Popups paint last; prefer them over the same text in the list behind.
+        output.shapes.reverse();
+        let target = painted_text(&output, label).unwrap_or_else(|| panic!("{label} is shown"));
+        manager_click(ctx, app, target, egui::PointerButton::Primary);
+        manager_frame(ctx, app, vec![])
+    }
+    /// Horizontal rules in the list column strictly between two heights.
+    fn dividers(output: &egui::FullOutput, above: f32, below: f32) -> usize {
+        output
+            .shapes
+            .iter()
+            .filter(|clipped| match &clipped.shape {
+                egui::Shape::LineSegment { points, .. } => {
+                    points[0].y == points[1].y
+                        && points[0].y > above.min(below)
+                        && points[0].y < above.max(below)
+                        && points[0].x.max(points[1].x) < 540.0
+                }
+                _ => false,
+            })
+            .count()
+    }
+    fn painted_icon(
+        ctx: &egui::Context,
+        output: &egui::FullOutput,
+        name: &str,
+        size: u32,
+    ) -> Option<egui::Pos2> {
+        let Ok(egui::load::TexturePoll::Ready { texture }) = ctx.try_load_texture(
+            &format!("bytes://lucide/{name}.svg"),
+            egui::TextureOptions::LINEAR,
+            egui::load::SizeHint::Width(size),
+        ) else {
+            return None;
+        };
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == texture.id => Some(
+                    egui::Rect::from_points(
+                        &mesh.vertices.iter().map(|v| v.pos).collect::<Vec<_>>(),
+                    )
+                    .center(),
+                ),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn preferences_saved_before_list_options_keep_the_previous_list() {
+        let mut storage = Storage::default();
+        storage
+            .0
+            .insert("preferences".into(), "(connections_migrated:true)".into());
+        let restored: Preferences = eframe::get_value(&storage, "preferences").unwrap();
+        assert_eq!(
+            restored.connection_list,
+            crate::connection_profiles::ListOptions::default()
+        );
+        let mut app = app();
+        app.prefs.connection_list.sort = ListSort::Name;
+        app.prefs.connection_list.groups_first = true;
+        app.prefs.connection_list.show_address = false;
+        eframe::set_value(&mut storage, "preferences", &app.prefs);
+        let restored: Preferences = eframe::get_value(&storage, "preferences").unwrap();
+        assert_eq!(restored.connection_list, app.prefs.connection_list);
+    }
+
+    #[test]
+    fn ungrouped_connections_sit_beside_a_divider_without_a_heading() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        saved_sqlite(&mut app, "Loose row", None);
+        saved_sqlite(&mut app, "Second loose row", None);
+        app.connections = true;
+        manager_frame(&ctx, &mut app, vec![]);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(painted_text(&output, "Ungrouped").is_none());
+        let first = painted_text(&output, "Loose row").unwrap();
+        let second = painted_text(&output, "Second loose row").unwrap();
+        assert_eq!(
+            dividers(&output, first.y, second.y + 40.0),
+            0,
+            "nothing to separate without groups"
+        );
+
+        let group = app
+            .prefs
+            .saved_connections
+            .add_group("Team".into())
+            .unwrap();
+        saved_sqlite(&mut app, "Grouped row", Some(group));
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(painted_text(&output, "Ungrouped").is_none());
+        let loose = painted_text(&output, "Second loose row").unwrap();
+        let heading = painted_text(&output, "Team").unwrap();
+        let grouped = painted_text(&output, "Grouped row").unwrap();
+        assert!(loose.y < heading.y, "no group comes first by default");
+        assert_eq!(dividers(&output, loose.y, heading.y), 1);
+        // Both names are equally long, so their centres differ by the indent alone.
+        assert_eq!("Grouped row".len(), "Loose row".len() + 2);
+        assert!(
+            painted_text(&output, "Loose row").unwrap().x < grouped.x - 12.0,
+            "only grouped rows are indented"
+        );
+
+        app.prefs.connection_list.groups_first = true;
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        let loose = painted_text(&output, "Loose row").unwrap();
+        let grouped = painted_text(&output, "Grouped row").unwrap();
+        assert!(grouped.y < loose.y);
+        assert_eq!(dividers(&output, grouped.y, loose.y), 1);
+
+        // Collapsing every group leaves the connections without one in view.
+        app.connection_manager.collapsed_groups.insert(Some(group));
+        app.connection_manager.collapsed_groups.insert(None);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(painted_text(&output, "Grouped row").is_none());
+        assert!(painted_text(&output, "Loose row").is_some());
+    }
+
+    #[test]
+    fn list_options_menu_changes_the_view_and_never_the_saved_order() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let beta = app
+            .prefs
+            .saved_connections
+            .add_group("Beta".into())
+            .unwrap();
+        let alpha = app
+            .prefs
+            .saved_connections
+            .add_group("Alpha".into())
+            .unwrap();
+        let zed = saved_sqlite(&mut app, "Zed", Some(beta));
+        saved_sqlite(&mut app, "Amy", Some(beta));
+        let solo = saved_sqlite(&mut app, "Solo", None);
+        let saved = serde_json::to_string(&app.prefs.saved_connections).unwrap();
+        app.connections = true;
+        manager_frame(&ctx, &mut app, vec![]);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        let y = |output: &egui::FullOutput, label: &str| painted_text(output, label).unwrap().y;
+        assert!(y(&output, "Solo") < y(&output, "Beta"));
+        assert!(y(&output, "Beta") < y(&output, "Alpha"));
+        assert!(y(&output, "Zed") < y(&output, "Amy"));
+        assert!(painted_text(&output, "/fixtures/Solo.sqlite").is_some());
+        let row_step = y(&output, "Amy") - y(&output, "Zed");
+
+        let open = |app: &mut Rustable| {
+            let button = test_rect(&ctx, "connection-list-options-button").center();
+            manager_click(&ctx, app, button, egui::PointerButton::Primary);
+        };
+        open(&mut app);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        for label in [
+            "SORT BY",
+            "Name A–Z",
+            "Recently used",
+            "Custom order",
+            "Groups first",
+            "Show address",
+            "Expand all",
+            "Collapse all",
+        ] {
+            assert!(painted_text(&output, label).is_some(), "{label}");
+        }
+        // The menu's heading is a section label, at the size shared with the lists.
+        let heading = painted_galleys(&output)
+            .into_iter()
+            .find(|galley| galley.text() == "SORT BY")
+            .unwrap();
+        assert_eq!(
+            heading.job.sections[0].format.font_id.size,
+            crate::controls::SECTION_LABEL_SIZE
+        );
+        let output = menu_click(&ctx, &mut app, "Name A–Z");
+        assert_eq!(app.prefs.connection_list.sort, ListSort::Name);
+        assert!(
+            painted_text(&output, "Custom order").is_none(),
+            "menu closed"
+        );
+        assert!(y(&output, "Alpha") < y(&output, "Beta"));
+        assert!(y(&output, "Amy") < y(&output, "Zed"));
+        assert_eq!(
+            serde_json::to_string(&app.prefs.saved_connections).unwrap(),
+            saved
+        );
+
+        // A sorted view cannot be reordered, by menu or by a stale request.
+        let row = painted_text(&output, "Zed").unwrap();
+        manager_click(&ctx, &mut app, row, egui::PointerButton::Secondary);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        let up = painted_text(&output, "Move up").unwrap();
+        manager_click(&ctx, &mut app, up, egui::PointerButton::Primary);
+        assert!(
+            app.connection_action(Action::Move(zed, Some(beta), 1))
+                .is_err()
+        );
+        assert!(app.connection_action(Action::MoveGroup(alpha, 0)).is_err());
+        assert_eq!(
+            serde_json::to_string(&app.prefs.saved_connections).unwrap(),
+            saved
+        );
+        manager_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!egui::Popup::is_any_open(&ctx));
+
+        open(&mut app);
+        menu_click(&ctx, &mut app, "Groups first");
+        assert!(app.prefs.connection_list.groups_first);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(y(&output, "Beta") < y(&output, "Solo"));
+
+        open(&mut app);
+        let output = menu_click(&ctx, &mut app, "Show address");
+        assert!(!app.prefs.connection_list.show_address);
+        assert!(painted_text(&output, "/fixtures/Solo.sqlite").is_none());
+        assert!(
+            y(&output, "Zed") - y(&output, "Amy") < row_step,
+            "rows without an address are shorter"
+        );
+
+        open(&mut app);
+        let output = menu_click(&ctx, &mut app, "Collapse all");
+        assert_eq!(
+            app.connection_manager.collapsed_groups,
+            [Some(alpha), Some(beta)].into_iter().collect()
+        );
+        assert!(painted_text(&output, "Zed").is_none());
+        assert!(painted_text(&output, "Solo").is_some());
+        open(&mut app);
+        let output = menu_click(&ctx, &mut app, "Expand all");
+        assert!(app.connection_manager.collapsed_groups.is_empty());
+        assert!(painted_text(&output, "Zed").is_some());
+
+        // Changing group is not a reorder, and Custom order brings reordering back.
+        app.connection_action(Action::Move(solo, Some(alpha), usize::MAX))
+            .unwrap();
+        open(&mut app);
+        menu_click(&ctx, &mut app, "Custom order");
+        assert_eq!(app.prefs.connection_list.sort, ListSort::Custom);
+        app.connection_action(Action::Move(zed, Some(beta), 1))
+            .unwrap();
+        app.connection_action(Action::MoveGroup(alpha, 0)).unwrap();
+        assert_eq!(app.prefs.saved_connections.groups[0].id, alpha);
+    }
+
+    #[test]
+    fn opening_a_connection_records_it_for_the_recently_used_order() {
+        let mut app = app();
+        let mut ids = Vec::new();
+        for name in ["Opened first", "Never opened", "Opened last"] {
+            app.connection_action(Action::New(false)).unwrap();
+            let draft = app.connection_manager.draft.as_mut().unwrap();
+            draft.name = name.into();
+            draft.connection = ConnectionKind::SQLite {
+                path: PathBuf::from(":memory:"),
+            };
+            app.connection_action(Action::Save(false)).unwrap();
+            ids.push(app.connection_manager.draft.as_ref().unwrap().id);
+        }
+        assert!(app.prefs.connection_list.recent.is_empty());
+        for id in [ids[0], ids[2]] {
+            app.connection_action(Action::SelectAndOpen(id)).unwrap();
+        }
+        assert_eq!(app.take_window_requests().len(), 2);
+        assert_eq!(app.prefs.connection_list.recent, [ids[2], ids[0]]);
+        app.prefs.connection_list.sort = ListSort::Recent;
+        let store = &app.prefs.saved_connections;
+        let order: Vec<_> = store
+            .list_order(&app.prefs.connection_list)
+            .into_iter()
+            .flat_map(|(_, members)| members)
+            .map(|index| store.profiles[index].id)
+            .collect();
+        assert_eq!(order, [ids[2], ids[0], ids[1]]);
+        assert_eq!(
+            store
+                .profiles
+                .iter()
+                .map(|profile| profile.id)
+                .collect::<Vec<_>>(),
+            ids
+        );
+    }
+
+    #[test]
+    fn group_row_shows_its_folder_until_the_pointer_brings_the_chevron() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let group = app
+            .prefs
+            .saved_connections
+            .add_group("Hover group".into())
+            .unwrap();
+        saved_sqlite(&mut app, "Member", Some(group));
+        saved_sqlite(&mut app, "Other member", Some(group));
+        app.connections = true;
+        for _ in 0..3 {
+            manager_frame(&ctx, &mut app, vec![]);
+        }
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        let heading = painted_text(&output, "Hover group").unwrap();
+        let folder = painted_icon(&ctx, &output, "folder", 20).expect("folder icon");
+        assert!((folder.y - heading.y).abs() < 4.0 && folder.x < heading.x);
+        assert!(painted_icon(&ctx, &output, "chevron-down", 14).is_none());
+        assert!(painted_icon(&ctx, &output, "chevron-right", 14).is_none());
+        let count = painted_text(&output, "2").expect("member count");
+        assert!((count.y - heading.y).abs() < 4.0 && count.x > heading.x);
+
+        let hover = |app: &mut Rustable, pos| {
+            manager_frame(&ctx, app, vec![egui::Event::PointerMoved(pos)]);
+            manager_frame(&ctx, app, vec![egui::Event::PointerMoved(pos)]);
+            manager_frame(&ctx, app, vec![egui::Event::PointerMoved(pos)])
+        };
+        let output = hover(&mut app, heading);
+        let chevron = painted_icon(&ctx, &output, "chevron-down", 14).expect("expanded chevron");
+        assert!(
+            (chevron - folder).length() < 1.0,
+            "the chevron takes the folder's slot"
+        );
+        assert!(painted_icon(&ctx, &output, "folder", 20).is_none());
+
+        // A click on the name selects; a click on the icon slot collapses.
+        manager_click(&ctx, &mut app, heading, egui::PointerButton::Primary);
+        assert!(app.connection_manager.collapsed_groups.is_empty());
+        manager_click(&ctx, &mut app, chevron, egui::PointerButton::Primary);
+        assert!(
+            app.connection_manager
+                .collapsed_groups
+                .contains(&Some(group))
+        );
+        let output = hover(&mut app, chevron);
+        assert!(painted_icon(&ctx, &output, "chevron-right", 14).is_some());
+        assert!(painted_text(&output, "Member").is_none());
+        manager_click(&ctx, &mut app, chevron, egui::PointerButton::Primary);
+        assert!(app.connection_manager.collapsed_groups.is_empty());
+
+        let output = hover(&mut app, egui::pos2(900.0, 700.0));
+        assert!(painted_icon(&ctx, &output, "folder", 20).is_some());
+        assert!(painted_icon(&ctx, &output, "chevron-down", 14).is_none());
+    }
+
+    #[test]
+    fn footer_menus_keep_every_action_reachable() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        saved_sqlite(&mut app, "Loose row", None);
+        app.connections = true;
+        manager_frame(&ctx, &mut app, vec![]);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        for label in ["New group", "Import…", "Settings…"] {
+            assert!(painted_text(&output, label).is_none(), "{label}");
+        }
+
+        let output = menu_click(&ctx, &mut app, NEW_MENU);
+        for label in ["New connection", "New group", "Import…"] {
+            assert!(painted_text(&output, label).is_some(), "{label}");
+        }
+        let output = menu_click(&ctx, &mut app, "Import…");
+        for label in ["From TablePro…", "From TablePlus…"] {
+            assert!(painted_text(&output, label).is_some(), "{label}");
+        }
+        while egui::Popup::is_any_open(&ctx) {
+            manager_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+
+        menu_click(&ctx, &mut app, NEW_MENU);
+        menu_click(&ctx, &mut app, "New connection");
+        assert!(app.connection_manager.new_connection.is_some());
+        app.connection_manager.new_connection = None;
+        // The picker's modal layer blocks the list for one more frame.
+        manager_frame(&ctx, &mut app, vec![]);
+        menu_click(&ctx, &mut app, NEW_MENU);
+        menu_click(&ctx, &mut app, "New group");
+        assert_eq!(app.prefs.saved_connections.groups.len(), 1);
+        assert!(app.connection_manager.rename_group.take().is_some());
+
+        let settings = test_rect(&ctx, "connection-settings-button").center();
+        manager_click(&ctx, &mut app, settings, egui::PointerButton::Primary);
+        assert!(!app.settings_open);
+        menu_click(&ctx, &mut app, "Settings…");
+        assert!(app.settings_open);
+    }
+
+    fn transfer_request(ctx: &egui::Context) -> Option<TransferRequest> {
+        let id = egui::Id::new("connection-transfer-request");
+        ctx.data_mut(|data| {
+            let request = data.get_temp::<TransferRequest>(id);
+            data.remove::<TransferRequest>(id);
+            request
+        })
+    }
+
+    #[test]
+    fn export_and_import_entries_ask_for_a_file_without_opening_a_dialog() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let group = app
+            .prefs
+            .saved_connections
+            .add_group("Team".into())
+            .unwrap();
+        saved_sqlite(&mut app, "Team row", Some(group));
+        saved_sqlite(&mut app, "Loose row", None);
+        app.connections = true;
+        manager_frame(&ctx, &mut app, vec![]);
+
+        menu_click(&ctx, &mut app, NEW_MENU);
+        menu_click(&ctx, &mut app, "Export…");
+        let Some(TransferRequest::Export {
+            file_name,
+            json,
+            connections,
+        }) = transfer_request(&ctx)
+        else {
+            panic!("Export… asks for a file to write");
+        };
+        assert_eq!(file_name, "rustable-connections.json");
+        assert_eq!(connections, 2);
+        assert!(json.contains("Team row") && json.contains("Loose row"));
+        assert!(!egui::Popup::is_any_open(&ctx));
+
+        menu_click(&ctx, &mut app, NEW_MENU);
+        menu_click(&ctx, &mut app, "Import…");
+        menu_click(&ctx, &mut app, "Rustable file…");
+        assert_eq!(transfer_request(&ctx), Some(TransferRequest::Import));
+
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        let heading = painted_text(&output, "Team").unwrap();
+        manager_click(&ctx, &mut app, heading, egui::PointerButton::Secondary);
+        menu_click(&ctx, &mut app, "Export group…");
+        let Some(TransferRequest::Export {
+            file_name,
+            json,
+            connections,
+        }) = transfer_request(&ctx)
+        else {
+            panic!("Export group… asks for a file to write");
+        };
+        assert_eq!(file_name, "Team-connections.json");
+        assert_eq!(connections, 1);
+        assert!(json.contains("Team row") && !json.contains("Loose row"));
+        assert!(
+            app.connection_manager.transfer.is_none(),
+            "tests record the request instead of opening a dialog"
+        );
+    }
+
+    #[test]
+    fn exported_file_holds_no_password_fields_for_any_connector() {
+        let ctx = egui::Context::default();
+        let mut profiles = Vec::new();
+        for (index, connector) in crate::connector_catalog::Connector::ALL
+            .into_iter()
+            .enumerate()
+        {
+            let mut app = Rustable::with_launcher_preferences(&ctx, Preferences::default());
+            app.connection_action(connector_action(connector).unwrap())
+                .unwrap();
+            app.connection_manager.password = "session-secret-must-not-be-exported".into();
+            app.connection_manager.sentinel_password =
+                "sentinel-secret-must-not-be-exported".into();
+            let mut profile = app.connection_manager.draft.take().unwrap();
+            profile.id = ProfileId(index as u64 + 10);
+            profile.name = connector.metadata().name.into();
+            profile.remember_password = true;
+            if let ConnectionKind::Redis(settings) = &mut profile.connection {
+                settings.sentinel = Some(crate::redis_settings::Sentinel {
+                    remember_password: true,
+                    ..Default::default()
+                });
+            }
+            profiles.push(profile);
+        }
+        let count = profiles.len();
+        // Saved profiles as they are read from preferences, whatever each form requires.
+        let store: crate::connection_profiles::ConnectionProfiles =
+            serde_json::from_value(serde_json::json!({ "profiles": profiles })).unwrap();
+        let json = store.export_json(None).unwrap();
+        assert!(!json.contains("secret-must-not-be-exported"));
+        fn keys(value: &serde_json::Value, found: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (key, value) in map {
+                        found.push(key.to_lowercase());
+                        keys(value, found);
+                    }
+                }
+                serde_json::Value::Array(values) => {
+                    values.iter().for_each(|value| keys(value, found))
+                }
+                _ => {}
+            }
+        }
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["profiles"].as_array().unwrap().len(), count);
+        let mut found = Vec::new();
+        keys(&value, &mut found);
+        assert!(found.iter().any(|key| key == "host"));
+        for key in found {
+            assert!(
+                !["password", "passphrase", "secret", "credential"]
+                    .iter()
+                    .any(|word| key.contains(word)),
+                "{key} looks like a secret"
+            );
+            // `token_kind` names the kind of token a warehouse expects, not a token.
+            assert!(!key.contains("token") || key == "token_kind", "{key}");
+        }
+    }
+
+    #[test]
+    fn exported_file_round_trips_through_disk_into_another_installation() {
+        let mut source = app();
+        let team = source
+            .prefs
+            .saved_connections
+            .add_group("Team".into())
+            .unwrap();
+        saved_sqlite(&mut source, "Loose row", None);
+        let mut staging = Profile::draft(
+            "Staging".into(),
+            ConnectionKind::Postgres(PostgresProfile {
+                host: "db.internal".into(),
+                ssh: Some(SshOptions {
+                    host: "gateway.example".into(),
+                    user: "jump".into(),
+                    identity_file: Some("/home/source/.ssh/id_staging".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        );
+        staging.group = Some(team);
+        staging.environment = "Staging".into();
+        staging.color = [9, 8, 7];
+        staging.remember_password = true;
+        source.prefs.saved_connections.add_profile(staging).unwrap();
+        source.connection_manager.password = "NEVER_EXPORT_THIS".into();
+
+        let directory = std::env::temp_dir().join(format!(
+            "rustable-connection-export-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("connections.json");
+        let request = source.connection_export_request(None).unwrap();
+        assert!(matches!(
+            complete_connection_transfer(request.clone(), None),
+            Ok(None)
+        ));
+        assert!(!path.exists(), "a cancelled dialog writes nothing");
+        let exported = complete_connection_transfer(request, Some(path.clone())).unwrap();
+        assert!(matches!(exported, Some(Transfer::Exported(2))));
+        source.finish_connection_transfer(Ok(exported));
+        assert_eq!(
+            source.connection_manager.import_notice.as_deref(),
+            Some("Exported 2 connections. Passwords are not included.")
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("NEVER_EXPORT_THIS"));
+        assert!(!text.to_lowercase().contains("password"));
+
+        let mut target = app();
+        saved_sqlite(&mut target, "Already here", None);
+        let revision = target.profiles_revision;
+        // The worker that reads the file hands it over parsed, with the other
+        // machine's key file already gone.
+        let loaded = complete_connection_transfer(TransferRequest::Import, Some(path.clone()));
+        assert!(matches!(loaded, Ok(Some(Transfer::Import(_)))));
+        assert!(!format!("{loaded:?}").contains("id_staging"));
+        target.finish_connection_transfer(loaded);
+        assert_eq!(target.connection_manager.error, None);
+        assert_eq!(
+            target.connection_manager.import_notice.as_deref(),
+            Some(
+                "Imported 2 connections. Passwords are not included; review the settings before connecting. 1 connection needs an SSH key, certificate or JDBC file chosen again, because file paths are not imported: Staging."
+            )
+        );
+        assert_ne!(target.profiles_revision, revision);
+        assert!(
+            target.connection_manager.credential_pending.is_empty(),
+            "an import never touches the credential store"
+        );
+        let store = &target.prefs.saved_connections;
+        assert_eq!(store.groups.len(), 1);
+        assert_eq!(store.groups[0].name, "Team");
+        assert_eq!(store.profiles.len(), 3);
+        for (original, restored) in source
+            .prefs
+            .saved_connections
+            .profiles
+            .iter()
+            .zip(&store.profiles[1..])
+        {
+            let mut expected = original.clone();
+            expected.id = restored.id;
+            expected.group = original.group.map(|_| store.groups[0].id);
+            expected.remember_password = false;
+            if let ConnectionKind::Postgres(settings) = &mut expected.connection {
+                assert!(
+                    settings
+                        .ssh
+                        .as_mut()
+                        .unwrap()
+                        .identity_file
+                        .take()
+                        .is_some()
+                );
+            }
+            assert_eq!(restored, &expected);
+        }
+
+        // Importing it again, or something that is not an export, changes nothing.
+        let before = serde_json::to_string(store).unwrap();
+        let loaded = complete_connection_transfer(TransferRequest::Import, Some(path.clone()));
+        target.finish_connection_transfer(loaded);
+        assert_eq!(
+            target.connection_manager.import_notice.as_deref(),
+            Some(
+                "Imported 0 connections. Skipped 2 already saved. Passwords are not included; review the settings before connecting."
+            )
+        );
+        std::fs::write(&path, "[{\"Driver\":\"PostgreSQL\"}]").unwrap();
+        let loaded = complete_connection_transfer(TransferRequest::Import, Some(path.clone()));
+        assert!(loaded.is_err(), "the worker rejects what it cannot parse");
+        target.finish_connection_transfer(loaded);
+        assert_eq!(
+            target.connection_manager.error.as_deref(),
+            Some("Unsupported file. Choose a connections file exported from Rustable.")
+        );
+        let missing = complete_connection_transfer(
+            TransferRequest::Import,
+            Some(directory.join("missing.json")),
+        );
+        assert!(missing.is_err());
+        assert_eq!(
+            serde_json::to_string(&target.prefs.saved_connections).unwrap(),
+            before
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// One manager frame in a window of `size` at `time` seconds, to the right of a
+    /// strip `strip` points wide, as the shell draws one while connections are open.
+    fn sized_frame(
+        ctx: &egui::Context,
+        app: &mut Rustable,
+        size: [f32; 2],
+        strip: f32,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                if strip > 0.0 {
+                    egui::SidePanel::left("test-connection-strip")
+                        .resizable(false)
+                        .exact_width(strip)
+                        .show(ctx, |_| {});
+                }
+                app.connections_window(ctx)
+            },
+        )
+    }
+    fn form_geometry(ctx: &egui::Context) -> (egui::Vec2, egui::Rect) {
+        ctx.data(|data| {
+            data.get_temp::<(egui::Vec2, egui::Rect)>(egui::Id::new("connection-form-geometry"))
+        })
+        .unwrap()
+    }
+    /// Every text painted in the frame, tooltips and menus included.
+    fn painted_galleys(output: &egui::FullOutput) -> Vec<std::sync::Arc<egui::Galley>> {
+        fn collect(shape: &egui::Shape, found: &mut Vec<std::sync::Arc<egui::Galley>>) {
+            match shape {
+                egui::Shape::Text(text) => found.push(text.galley.clone()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, found)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut found);
+        }
+        found
+    }
+    /// Hold the pointer still at `pos` until hover text has had time to appear.
+    fn hover_until_tooltip(
+        ctx: &egui::Context,
+        app: &mut Rustable,
+        size: [f32; 2],
+        pos: egui::Pos2,
+        start: f64,
+    ) -> egui::FullOutput {
+        let mut output = sized_frame(
+            ctx,
+            app,
+            size,
+            0.0,
+            start,
+            vec![egui::Event::PointerMoved(pos)],
+        );
+        for step in 1..=6 {
+            output = sized_frame(ctx, app, size, 0.0, start + f64::from(step) * 0.5, vec![]);
+        }
+        output
+    }
+    fn close_popups(ctx: &egui::Context, app: &mut Rustable) {
+        while egui::Popup::is_any_open(ctx) {
+            manager_frame(
+                ctx,
+                app,
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+    }
+
+    #[test]
+    fn saved_connections_fill_a_column_at_the_left_edge_beside_a_centred_form() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let group = app
+            .prefs
+            .saved_connections
+            .add_group("Team".into())
+            .unwrap();
+        saved_sqlite(&mut app, "Grouped row", Some(group));
+        app.connection_action(Action::New(true)).unwrap();
+        app.connection_manager.draft.as_mut().unwrap().name = "Layout profile".into();
+        app.connection_action(Action::Save(false)).unwrap();
+        app.connections = true;
+        let frame = |app: &mut Rustable, size: [f32; 2], strip: f32| {
+            for _ in 0..3 {
+                sized_frame(&ctx, app, size, strip, 0.0, vec![]);
+            }
+            sized_frame(&ctx, app, size, strip, 0.0, vec![])
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.6;
+
+        let output = frame(&mut app, [1400.0, 900.0], 0.0);
+        let list = test_rect(&ctx, "connection-list-geometry");
+        assert!(
+            near(list.left(), 0.0) && near(list.top(), 0.0),
+            "the column starts at the manager's corner: {list:?}"
+        );
+        assert!(
+            near(list.width(), 320.0) && near(list.bottom(), 900.0),
+            "and runs the manager's height: {list:?}"
+        );
+        // Search and list options at the top.
+        let options = test_rect(&ctx, "connection-list-options-button");
+        assert!(near(options.top(), 12.0) && near(options.right(), 308.0));
+        // New and Settings pinned at the bottom.
+        let settings = test_rect(&ctx, "connection-settings-button");
+        assert!(settings.bottom() > 870.0 && settings.bottom() <= 888.0);
+        assert!(near(settings.right(), 308.0));
+        let new = painted_text(&output, NEW_MENU).expect("New button");
+        assert!(near(new.y, settings.center().y) && new.x < 100.0);
+        // The list between them.
+        for label in ["Layout profile", "Team", "Grouped row"] {
+            let row = painted_text(&output, label).unwrap();
+            assert!(
+                row.x < list.right() && row.y > options.bottom() && row.y < settings.top(),
+                "{label}: {row:?}"
+            );
+        }
+        // The form takes what is left: centred, and as wide as it was before.
+        let panel = test_rect(&ctx, "connection-manager-geometry");
+        assert!(near(panel.left(), list.right()) && near(panel.right(), 1400.0));
+        let (content, inner) = form_geometry(&ctx);
+        assert!(near(inner.width(), FORM_MAX_WIDTH), "{inner:?}");
+        assert!(near(inner.center().x, (list.right() + 1400.0) * 0.5));
+        assert!(content.x <= inner.width() + 1.0);
+
+        // Beside the strip of open connections the column starts at the strip's edge.
+        frame(&mut app, [1400.0, 900.0], 68.0);
+        let list = test_rect(&ctx, "connection-list-geometry");
+        assert!(near(list.left(), 68.0) && near(list.width(), 320.0) && near(list.bottom(), 900.0));
+        let (_, inner) = form_geometry(&ctx);
+        assert!(near(inner.width(), FORM_MAX_WIDTH));
+        assert!(near(inner.center().x, (list.right() + 1400.0) * 0.5));
+
+        // Narrower windows: the column keeps a third of the manager down to 240
+        // points, then gives way so the form's fields still fit, down to 180.
+        for (width, column) in [
+            (960.0, 316.8),
+            (760.0, 250.8),
+            (500.0, 210.0),
+            (440.0, 180.0),
+        ] {
+            let output = frame(&mut app, [width, 650.0], 0.0);
+            let list = test_rect(&ctx, "connection-list-geometry");
+            assert!(
+                near(list.left(), 0.0) && near(list.width(), column),
+                "{width}: {list:?}"
+            );
+            assert!(near(list.width(), connection_list_width(width)));
+            for name in [
+                "connection-list-options-button",
+                "connection-settings-button",
+            ] {
+                let button = test_rect(&ctx, name);
+                assert!(
+                    button.left() > 0.0 && button.right() < list.right(),
+                    "{width}: {name} leaves the column: {button:?}"
+                );
+            }
+            let new = painted_text(&output, NEW_MENU).expect("New button");
+            assert!(new.x < list.right() && new.y > 600.0 && new.y < 650.0);
+            if width < 500.0 {
+                continue;
+            }
+            let panel = test_rect(&ctx, "connection-manager-geometry");
+            assert!(
+                near(panel.left(), list.right()) && near(panel.right(), width),
+                "{width}: the form is pushed past the window: {panel:?}"
+            );
+            let (content, inner) = form_geometry(&ctx);
+            assert!(
+                content.x <= inner.width() + 1.0,
+                "{width}: the form's fields overflow sideways: {content:?} {inner:?}"
+            );
+            for label in ["Discard", "Save", "Connect"] {
+                let action = painted_text(&output, label).expect("form action");
+                assert!(
+                    action.x > list.right() && action.x < width && action.y < 650.0,
+                    "{width}: {label} is clipped: {action:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn welcome_screen_keeps_the_whole_manager_until_there_is_something_to_list() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.connections = true;
+        manager_frame(&ctx, &mut app, vec![]);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        let list = egui::Id::new("connection-list-geometry");
+        assert!(ctx.data(|data| data.get_temp::<egui::Rect>(list)).is_none());
+        let panel = test_rect(&ctx, "connection-manager-geometry");
+        assert_eq!((panel.left(), panel.right()), (0.0, 1400.0));
+        assert!(painted_text(&output, "Welcome to Rustable").is_some());
+        assert!(painted_text(&output, NEW_MENU).is_none());
+
+        // Choosing an engine brings the column in beside its form, with a way on.
+        let sqlite = painted_text(&output, "SQLite").unwrap();
+        manager_click(&ctx, &mut app, sqlite, egui::PointerButton::Primary);
+        manager_frame(&ctx, &mut app, vec![]);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        let column = test_rect(&ctx, "connection-list-geometry");
+        assert_eq!(column.left(), 0.0);
+        for label in [
+            "Your connections",
+            "Choose New below to add a database connection.",
+            NEW_MENU,
+        ] {
+            let text = painted_text(&output, label).unwrap_or_else(|| panic!("{label}"));
+            assert!(text.x < column.right(), "{label}");
+        }
+    }
+
+    /// Every rectangle painted in the frame, as (rectangle, textured).
+    fn painted_rects(output: &egui::FullOutput) -> Vec<(egui::Rect, bool)> {
+        fn collect(shape: &egui::Shape, found: &mut Vec<(egui::Rect, bool)>) {
+            match shape {
+                egui::Shape::Rect(rect) => found.push((rect.rect, rect.brush.is_some())),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, found)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut found);
+        }
+        found
+    }
+    /// The rectangle a text is painted in, however its lines are aligned.
+    fn text_rect(output: &egui::FullOutput, value: &str) -> egui::Rect {
+        fn find(shape: &egui::Shape, value: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == value => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, value)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| find(&clipped.shape, value))
+            .unwrap_or_else(|| panic!("{value} is shown"))
+    }
+    /// The frame painted behind a button's label.
+    fn button_rect(output: &egui::FullOutput, label: &str) -> egui::Rect {
+        let text = text_rect(output, label);
+        painted_rects(output)
+            .into_iter()
+            .map(|(rect, _)| rect)
+            .filter(|rect| rect.expand(0.5).contains_rect(text) && rect.height() < 40.0)
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .unwrap_or_else(|| panic!("{label} is a button"))
+    }
+    /// The welcome screen's tiles, row by row.
+    fn welcome_tiles(output: &egui::FullOutput) -> Vec<egui::Rect> {
+        let size = crate::connector_catalog::Connector::TILE_SIZE;
+        let mut tiles: Vec<_> = painted_rects(output)
+            .into_iter()
+            .map(|(rect, _)| rect)
+            .filter(|rect| (rect.size() - size).length() < 0.6)
+            .collect();
+        tiles.sort_by(|a, b| {
+            (a.top(), a.left())
+                .partial_cmp(&(b.top(), b.left()))
+                .unwrap()
+        });
+        tiles
+    }
+    fn all_types_label() -> String {
+        format!(
+            "All {} connection types…",
+            crate::connector_catalog::Connector::ALL.len()
+        )
+    }
+
+    #[test]
+    fn welcome_screen_is_one_centred_block_with_two_rows_of_engines_at_every_size() {
+        // The smallest window, the default one, full HD and a maximised 1440p window,
+        // alone and beside the strip of open connections.
+        for size in [
+            [960.0, 640.0],
+            [1280.0, 820.0],
+            [1920.0, 1080.0],
+            [2560.0, 1440.0],
+        ] {
+            for strip in [0.0, 68.0] {
+                let ctx = egui::Context::default();
+                let mut app = app();
+                app.connections = true;
+                for _ in 0..3 {
+                    sized_frame(&ctx, &mut app, size, strip, 0.0, vec![]);
+                }
+                let output = sized_frame(&ctx, &mut app, size, strip, 0.0, vec![]);
+                let window = egui::Rect::from_min_max(egui::pos2(strip, 0.0), size.into());
+                let middle = window.center().x;
+                let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+                let at = format!("{size:?} beside {strip}");
+
+                // The mark, drawn from the vector asset, over the heading and its line.
+                let marks: Vec<_> = painted_rects(&output)
+                    .into_iter()
+                    .filter(|(rect, textured)| *textured && near(rect.width(), WELCOME_MARK))
+                    .map(|(rect, _)| rect)
+                    .collect();
+                assert_eq!(marks.len(), 1, "{at}: the app's mark is drawn once");
+                let mark = marks[0];
+                assert!(near(mark.height(), WELCOME_MARK), "{at}: {mark:?}");
+                let heading = text_rect(&output, "Welcome to Rustable");
+                let line = text_rect(
+                    &output,
+                    "Choose a database to create your first connection.",
+                );
+
+                // Eight engines, four to a row, in the agreed order.
+                let tiles = welcome_tiles(&output);
+                assert_eq!(tiles.len(), 8, "{at}");
+                for (row, labels) in WELCOME_ENGINES.chunks(4).enumerate() {
+                    let row_tiles = &tiles[row * 4..row * 4 + 4];
+                    for (index, (tile, (_, label))) in row_tiles.iter().zip(labels).enumerate() {
+                        assert!(near(tile.top(), row_tiles[0].top()), "{at}: {label}");
+                        if index > 0 {
+                            let gap = tile.left() - row_tiles[index - 1].right();
+                            assert!(near(gap, 10.0), "{at}: {label} is {gap} from its neighbour");
+                        }
+                        let name = painted_text(&output, label).unwrap();
+                        assert!(tile.contains(name), "{at}: {label} names its own tile");
+                    }
+                    assert!(
+                        near((row_tiles[0].left() + row_tiles[3].right()) * 0.5, middle),
+                        "{at}: row {row} is centred: {row_tiles:?}"
+                    );
+                }
+                assert!(near(tiles[4].top() - tiles[0].bottom(), 10.0), "{at}");
+                assert_eq!(
+                    WELCOME_ENGINES.map(|(_, label)| label),
+                    [
+                        "PostgreSQL",
+                        "MySQL",
+                        "MariaDB",
+                        "SQLite",
+                        "Redis",
+                        "MongoDB",
+                        "SQL Server",
+                        "DuckDB"
+                    ]
+                );
+
+                // One row of buttons under them, centred as a row.
+                let all_types = button_rect(&output, &all_types_label());
+                let import = button_rect(&output, "Import…");
+                let settings = test_rect(&ctx, "connection-settings-button");
+                for button in [all_types, import] {
+                    assert!(
+                        near(button.center().y, settings.center().y),
+                        "{at}: {button:?} is beside {settings:?}"
+                    );
+                }
+                assert!(near(import.left() - all_types.right(), 8.0), "{at}");
+                assert!(near(settings.left() - import.right(), 8.0), "{at}");
+                assert!(
+                    near((all_types.left() + settings.right()) * 0.5, middle),
+                    "{at}: the buttons are centred: {all_types:?} to {settings:?}"
+                );
+                // What the stacked buttons offered is in this row or its Settings menu.
+                for label in [
+                    "More databases…",
+                    "Import existing connections…",
+                    "New group",
+                    "Connect an AI agent…",
+                    NEW_MENU,
+                ] {
+                    assert!(painted_text(&output, label).is_none(), "{at}: {label}");
+                }
+
+                // Top to bottom with room between, each part on the centre line.
+                let parts = [mark, heading, line, tiles[0], tiles[4], all_types];
+                for (part, next) in parts.iter().zip(&parts[1..]) {
+                    assert!(
+                        part.bottom() + 8.0 <= next.top(),
+                        "{at}: {part:?} runs into {next:?}"
+                    );
+                }
+                for part in [mark, heading, line] {
+                    assert!(near(part.center().x, middle), "{at}: {part:?}");
+                }
+                // Nothing leaves the window.
+                for part in parts.iter().chain(&tiles).chain(&[import, settings]) {
+                    assert!(
+                        window.shrink(8.0).contains_rect(*part),
+                        "{at}: {part:?} is clipped by {window:?}"
+                    );
+                }
+
+                // The block from the mark to the buttons sits at the optical centre:
+                // its middle at the window's or a little above, never below.
+                let block = test_rect(&ctx, "welcome-geometry");
+                assert!(near(block.top(), mark.top()), "{at}: {block:?}");
+                assert!(near(block.bottom(), settings.bottom()), "{at}: {block:?}");
+                assert!(
+                    near(block.top(), optical_top(window, block.height())),
+                    "{at}: the block starts at {} of {window:?}",
+                    block.top()
+                );
+                let above = window.center().y - block.center().y;
+                assert!(
+                    (0.0..=size[1] * 0.05).contains(&above),
+                    "{at}: the block's middle is {above} above the window's"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn welcome_screen_too_small_for_two_rows_takes_two_tiles_a_row_and_scrolls() {
+        // Smaller than the app's window can be made; a browser canvas can be.
+        let size = [520.0, 420.0];
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size.into());
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.connections = true;
+        for _ in 0..3 {
+            sized_frame(&ctx, &mut app, size, 0.0, 0.0, vec![]);
+        }
+        let output = sized_frame(&ctx, &mut app, size, 0.0, 0.0, vec![]);
+        let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+
+        // Four rows of two, each centred and inside the window's width.
+        let tiles = welcome_tiles(&output);
+        assert_eq!(tiles.len(), 8);
+        for pair in tiles.chunks(2) {
+            assert!(near(pair[0].top(), pair[1].top()), "{pair:?}");
+            assert!(near(pair[1].left() - pair[0].right(), 10.0), "{pair:?}");
+            assert!(near((pair[0].left() + pair[1].right()) * 0.5, 260.0));
+            assert!(pair[0].left() >= 8.0 && pair[1].right() <= 512.0);
+        }
+        for (pair, next) in tiles.chunks(2).zip(tiles.chunks(2).skip(1)) {
+            assert!(near(next[0].top() - pair[0].bottom(), 10.0));
+        }
+        // The block is taller than the window: it starts at the top, and the row of
+        // buttons is below the bottom edge until the screen is scrolled.
+        let block = test_rect(&ctx, "welcome-geometry");
+        assert!(
+            near(block.top(), 8.0) && block.bottom() > 420.0,
+            "{block:?}"
+        );
+        let settings = test_rect(&ctx, "connection-settings-button");
+        assert!(settings.top() > 420.0, "{settings:?}");
+
+        let mut time = 0.0;
+        for frame in 0..60 {
+            time += 1.0 / 60.0;
+            let events = if frame < 10 {
+                vec![
+                    egui::Event::PointerMoved(window.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -200.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            } else {
+                vec![]
+            };
+            sized_frame(&ctx, &mut app, size, 0.0, time, events);
+        }
+        let output = sized_frame(&ctx, &mut app, size, 0.0, time, vec![]);
+        // Scrolled to its end, the same block shows its last row and the buttons.
+        let scrolled = test_rect(&ctx, "welcome-geometry");
+        assert!(near(scrolled.height(), block.height()), "{scrolled:?}");
+        assert!(near(scrolled.bottom(), 412.0), "{scrolled:?}");
+        let settings = test_rect(&ctx, "connection-settings-button");
+        assert!(window.shrink(8.0).contains_rect(settings), "{settings:?}");
+        let all_types = button_rect(&output, &all_types_label());
+        assert!(window.shrink(8.0).contains_rect(all_types), "{all_types:?}");
+        assert!(near(
+            (all_types.left() + settings.right()) * 0.5,
+            window.center().x
+        ));
+    }
+
+    #[test]
+    fn welcome_mark_is_the_vector_asset_drawn_by_the_app_s_own_loader() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.connections = true;
+        manager_frame(&ctx, &mut app, vec![]);
+        // Twice the points it is drawn at, as on a display of that scale.
+        let side = (WELCOME_MARK * 2.0) as usize;
+        let Ok(egui::load::ImagePoll::Ready { image }) = ctx.try_load_image(
+            "bytes://../assets/rustable-mark.svg",
+            egui::load::SizeHint::Size {
+                width: side as u32,
+                height: side as u32,
+                maintain_aspect_ratio: true,
+            },
+        ) else {
+            panic!("the welcome screen registers the mark and it loads at once");
+        };
+        assert_eq!(image.size, [side, side]);
+        // A rounded tile: clear at the corner, solid under its top edge.
+        assert_eq!(image[(0, 0)].a(), 0);
+        assert_eq!(image[(side / 2, side / 10)].a(), 255);
+        // The letter's top bar keeps its copper through the gradient and the mask.
+        let letter = image[(side * 42 / 128, side * 40 / 128)];
+        assert!(
+            letter.a() == 255
+                && letter.r() > 180
+                && letter.r() > letter.g()
+                && letter.g() > letter.b(),
+            "{letter:?}"
+        );
+    }
+
+    #[test]
+    fn welcome_tiles_and_buttons_do_what_the_stacked_buttons_did() {
+        use crate::connector_catalog::Connector;
+        // Each tile starts a connection of its own engine.
+        for (connector, label) in WELCOME_ENGINES {
+            let ctx = egui::Context::default();
+            let mut app = app();
+            app.connections = true;
+            manager_frame(&ctx, &mut app, vec![]);
+            let output = manager_frame(&ctx, &mut app, vec![]);
+            let tile = painted_text(&output, label).unwrap();
+            manager_click(&ctx, &mut app, tile, egui::PointerButton::Primary);
+            let draft = app
+                .connection_manager
+                .draft
+                .as_ref()
+                .unwrap_or_else(|| panic!("{label} opens a form"));
+            assert_eq!(Connector::for_connection(&draft.connection), connector);
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.connections = true;
+        manager_frame(&ctx, &mut app, vec![]);
+        // The picker, under the number of connection types it offers.
+        assert_eq!(all_types_label(), "All 25 connection types…");
+        menu_click(&ctx, &mut app, &all_types_label());
+        assert!(app.connection_manager.new_connection.take().is_some());
+        // The picker's modal layer blocks the screen for one more frame.
+        manager_frame(&ctx, &mut app, vec![]);
+
+        // Import, with the sources it had.
+        let output = menu_click(&ctx, &mut app, "Import…");
+        for label in ["Rustable file…", "From TablePro…", "From TablePlus…"] {
+            assert!(painted_text(&output, label).is_some(), "{label}");
+        }
+        menu_click(&ctx, &mut app, "Rustable file…");
+        assert_eq!(transfer_request(&ctx), Some(TransferRequest::Import));
+        assert!(!egui::Popup::is_any_open(&ctx));
+
+        // New group and Settings, in the menu of the list footer's Settings button.
+        let settings = test_rect(&ctx, "connection-settings-button").center();
+        manager_click(&ctx, &mut app, settings, egui::PointerButton::Primary);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        for label in ["New group", "Settings…"] {
+            assert!(painted_text(&output, label).is_some(), "{label}");
+        }
+        assert!(!app.settings_open);
+        menu_click(&ctx, &mut app, "Settings…");
+        assert!(app.settings_open);
+        manager_click(&ctx, &mut app, settings, egui::PointerButton::Primary);
+        menu_click(&ctx, &mut app, "New group");
+        assert_eq!(app.prefs.saved_connections.groups.len(), 1);
+    }
+
+    #[test]
+    fn nothing_selected_is_one_centred_block_beside_the_list_at_every_size() {
+        // The smallest window, the default one, full HD and a maximised 1440p window,
+        // alone and beside the strip of open connections.
+        for size in [
+            [960.0, 640.0],
+            [1280.0, 820.0],
+            [1920.0, 1080.0],
+            [2560.0, 1440.0],
+        ] {
+            for strip in [0.0, 68.0] {
+                let ctx = egui::Context::default();
+                let mut app = app();
+                let group = app
+                    .prefs
+                    .saved_connections
+                    .add_group("Team".into())
+                    .unwrap();
+                saved_sqlite(&mut app, "Grouped row", Some(group));
+                let loose = saved_sqlite(&mut app, "Loose row", None);
+                app.connections = true;
+                for _ in 0..3 {
+                    sized_frame(&ctx, &mut app, size, strip, 0.0, vec![]);
+                }
+                let output = sized_frame(&ctx, &mut app, size, strip, 0.0, vec![]);
+                assert!(app.connection_manager.draft.is_none());
+                let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+                let at = format!("{size:?} beside {strip}");
+
+                // The area to the right of the list, the whole height of the window.
+                let list = test_rect(&ctx, "connection-list-geometry");
+                assert!(near(list.left(), strip), "{at}: {list:?}");
+                let area = egui::Rect::from_min_max(egui::pos2(list.right(), 0.0), size.into());
+                let panel = test_rect(&ctx, "connection-manager-geometry");
+                assert!(
+                    near(panel.left(), area.left()) && near(panel.right(), area.right()),
+                    "{at}: {panel:?}"
+                );
+                assert!(near(panel.top(), 0.0) && near(panel.bottom(), area.bottom()));
+
+                // The heading, its line and the button, one under another on the
+                // area's centre line, with nothing outside it.
+                let heading = text_rect(&output, "Select a connection");
+                let line = text_rect(
+                    &output,
+                    "Choose a connection on the left to view its settings.",
+                );
+                let button = button_rect(&output, "New connection");
+                let parts = [heading, line, button];
+                for part in parts {
+                    assert!(
+                        near(part.center().x, area.center().x),
+                        "{at}: {part:?} is off the centre of {area:?}"
+                    );
+                    assert!(
+                        area.shrink(8.0).contains_rect(part),
+                        "{at}: {part:?} is clipped by {area:?}"
+                    );
+                }
+                for (part, next) in parts.iter().zip(&parts[1..]) {
+                    assert!(
+                        part.bottom() + 8.0 <= next.top(),
+                        "{at}: {part:?} runs into {next:?}"
+                    );
+                }
+
+                // The block sits at the optical centre: its middle at the area's or a
+                // little above, never below.
+                let block = test_rect(&ctx, "connection-empty-geometry");
+                assert!(near(block.top(), heading.top()), "{at}: {block:?}");
+                assert!(near(block.bottom(), button.bottom()), "{at}: {block:?}");
+                assert!(
+                    near(block.top(), optical_top(area, block.height())),
+                    "{at}: the block starts at {} of {area:?}",
+                    block.top()
+                );
+                let above = area.center().y - block.center().y;
+                assert!(
+                    (0.0..=size[1] * 0.05).contains(&above),
+                    "{at}: the block's middle is {above} above the area's"
+                );
+
+                // The list keeps its rows and its footer beside it.
+                for label in ["Grouped row", "Loose row", NEW_MENU] {
+                    let text = painted_text(&output, label).unwrap_or_else(|| panic!("{label}"));
+                    assert!(text.x < list.right(), "{at}: {label}");
+                }
+
+                // New connection still opens the picker.
+                for pressed in [true, false] {
+                    sized_frame(
+                        &ctx,
+                        &mut app,
+                        size,
+                        strip,
+                        0.0,
+                        vec![
+                            egui::Event::PointerMoved(button.center()),
+                            egui::Event::PointerButton {
+                                pos: button.center(),
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+                assert!(
+                    app.connection_manager.new_connection.take().is_some(),
+                    "{at}: New connection opens the picker"
+                );
+
+                // A selected connection's form is not centred with it: it stays at the top.
+                app.connection_action(Action::Select(loose)).unwrap();
+                for _ in 0..3 {
+                    sized_frame(&ctx, &mut app, size, strip, 0.0, vec![]);
+                }
+                let output = sized_frame(&ctx, &mut app, size, strip, 0.0, vec![]);
+                assert!(painted_text(&output, "Select a connection").is_none());
+                let (_, inner) = form_geometry(&ctx);
+                assert!(near(inner.top(), 20.0), "{at}: {inner:?}");
+                assert!(near(inner.center().x, area.center().x), "{at}: {inner:?}");
+                let title = painted_text(&output, "SQLite Connection").unwrap();
+                assert!(title.y < 60.0, "{at}: {title:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_names_stay_inside_the_list_column_and_are_given_whole_on_hover() {
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+            let mut app = app();
+            let long_group = "Group with a long name ".repeat(8).trim().to_owned();
+            let long_name = "Connection with a long name ".repeat(8).trim().to_owned();
+            let group = app
+                .prefs
+                .saved_connections
+                .add_group(long_group.clone())
+                .unwrap();
+            saved_sqlite(&mut app, &long_name, Some(group));
+            saved_sqlite(&mut app, "Short", None);
+            app.connections = true;
+            let mut time = 0.0;
+            for size in [[1400.0, 900.0], [760.0, 600.0]] {
+                for _ in 0..3 {
+                    sized_frame(&ctx, &mut app, size, 0.0, time, vec![]);
+                }
+                let output = sized_frame(&ctx, &mut app, size, 0.0, time, vec![]);
+                let list = test_rect(&ctx, "connection-list-geometry");
+                assert!(
+                    (list.width() - connection_list_width(size[0])).abs() < 0.6,
+                    "long names widened the column: {list:?}"
+                );
+                // A group's name keeps to one line, so every heading is as tall.
+                let heading = painted_galleys(&output)
+                    .into_iter()
+                    .find(|galley| galley.text() == long_group)
+                    .expect("group heading");
+                assert!(heading.elided && heading.rows.len() == 1);
+                assert!(heading.size().x < list.width());
+                let count = painted_text(&output, "1").expect("member count");
+                assert!(count.x < list.right() && count.x > list.right() - 40.0);
+
+                // The row cuts the name short; hovering gives all of it, then the address.
+                let row = painted_text(&output, &long_name).expect("row");
+                let whole = format!("{long_name}\n/fixtures/{long_name}.sqlite");
+                assert!(painted_text(&output, &whole).is_none());
+                let output = hover_until_tooltip(
+                    &ctx,
+                    &mut app,
+                    size,
+                    egui::pos2(list.left() + 80.0, row.y),
+                    time + 1.0,
+                );
+                assert!(
+                    painted_text(&output, &whole).is_some(),
+                    "hover names the connection in full"
+                );
+                // A name that fits needs no repeating.
+                let short = painted_text(&output, "Short").unwrap();
+                let output = hover_until_tooltip(&ctx, &mut app, size, short, time + 10.0);
+                assert!(
+                    painted_galleys(&output)
+                        .iter()
+                        .filter(|galley| galley.text() == "/fixtures/Short.sqlite")
+                        .count()
+                        >= 2,
+                    "the address is the hover text"
+                );
+                assert!(painted_text(&output, "Short\n/fixtures/Short.sqlite").is_none());
+                time += 20.0;
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_name_is_cut_short_to_keep_the_environment_tag_in_the_row() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let group = app
+            .prefs
+            .saved_connections
+            .add_group("Quarry".into())
+            .unwrap();
+        // Names of growing length: some fit the row with their tag, some only
+        // without it, and the last not at all.
+        let names = [
+            "Quarry production ledger",
+            "Quarry production ledger two",
+            "Quarry production ledger three",
+            "Quarry production ledger number four",
+            "Quarry production ledger, the reporting replica of the second region",
+        ];
+        for name in names {
+            let mut profile = Profile::draft(
+                name.into(),
+                ConnectionKind::SQLite {
+                    path: PathBuf::from(format!("/fixtures/{name}.sqlite")),
+                },
+            );
+            profile.group = Some(group);
+            profile.environment = "Production".into();
+            app.prefs.saved_connections.add_profile(profile).unwrap();
+        }
+        saved_sqlite(&mut app, "Short", None);
+        app.connections = true;
+        type Painted = Vec<(egui::Rect, std::sync::Arc<egui::Galley>)>;
+        fn texts(output: &egui::FullOutput) -> Painted {
+            fn collect(shape: &egui::Shape, found: &mut Painted) {
+                match shape {
+                    egui::Shape::Text(text) => found.push((
+                        egui::Rect::from_min_size(text.pos, text.galley.size()),
+                        text.galley.clone(),
+                    )),
+                    egui::Shape::Vec(shapes) => {
+                        shapes.iter().for_each(|shape| collect(shape, found))
+                    }
+                    _ => {}
+                }
+            }
+            let mut found = Vec::new();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut found);
+            }
+            found
+        }
+        let find = |texts: &Painted, value: &str| {
+            texts
+                .iter()
+                .find(|(_, galley)| galley.text() == value)
+                .unwrap_or_else(|| panic!("{value} is painted"))
+                .clone()
+        };
+        let mut time = 0.0;
+        // Whether a name that had the row's width to itself was cut for its tag.
+        let mut gave_way = false;
+        for size in [[1400.0, 900.0], [760.0, 600.0]] {
+            for _ in 0..3 {
+                sized_frame(&ctx, &mut app, size, 0.0, time, vec![]);
+            }
+            let output = sized_frame(&ctx, &mut app, size, 0.0, time, vec![]);
+            let list = test_rect(&ctx, "connection-list-geometry");
+            let texts = texts(&output);
+            let tags: Vec<_> = texts
+                .iter()
+                .filter(|(_, galley)| galley.text() == "production")
+                .collect();
+            assert_eq!(tags.len(), names.len(), "every row keeps its tag");
+            for name in names {
+                let (title, galley) = find(&texts, name);
+                assert_eq!(galley.rows.len(), 1);
+                // The tag follows the name on its line and ends inside the list.
+                let (tag, _) = tags
+                    .iter()
+                    .find(|(tag, _)| title.y_range().contains(tag.center().y))
+                    .expect("tag on the name's line");
+                assert!(title.right() < tag.left(), "{title:?} runs into {tag:?}");
+                assert!(tag.right() < list.right(), "{tag:?} leaves {list:?}");
+                // What the row has for text is the width its address is cut to.
+                let (_, address) = find(&texts, &format!("/fixtures/{name}.sqlite"));
+                let whole = ctx.fonts_mut(|fonts| {
+                    let format = &galley.job.sections[0].format;
+                    fonts.layout_no_wrap(name.to_owned(), format.font_id.clone(), format.color)
+                });
+                assert_eq!(
+                    galley.elided,
+                    whole.size().x + tag.width() + 10.0 > address.job.wrap.max_width,
+                    "{name} at {size:?}"
+                );
+                gave_way |= galley.elided && whole.size().x <= address.job.wrap.max_width;
+                // A name cut short is given whole on hover, above the address.
+                let hover = format!("{name}\n/fixtures/{name}.sqlite");
+                let output = hover_until_tooltip(
+                    &ctx,
+                    &mut app,
+                    size,
+                    egui::pos2(list.left() + 80.0, title.center().y),
+                    time + 1.0,
+                );
+                assert_eq!(painted_text(&output, &hover).is_some(), galley.elided);
+                time += 10.0;
+            }
+            let (_, longest) = find(&texts, names[4]);
+            assert!(longest.elided);
+            // A name that fits is drawn whole, with its tag where it was.
+            let (short, galley) = find(&texts, "Short");
+            assert!(!galley.elided);
+            let (tag, _) = find(&texts, "local");
+            assert!((tag.left() - short.right() - 12.0).abs() < 0.01);
+            time += 20.0;
+        }
+        assert!(
+            gave_way,
+            "no name was cut short only to make room for its tag"
+        );
+    }
+
+    #[test]
+    fn rows_scrolled_out_of_view_are_not_laid_out_and_keep_their_place() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        for index in 0..300 {
+            saved_sqlite(&mut app, &format!("Row fixture {index:03}"), None);
+        }
+        app.connections = true;
+        let rows = |output: &egui::FullOutput| {
+            painted_galleys(output)
+                .iter()
+                .filter(|galley| galley.text().starts_with("Row fixture"))
+                .count()
+        };
+        for _ in 0..3 {
+            manager_frame(&ctx, &mut app, vec![]);
+        }
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        let painted = rows(&output);
+        assert!(
+            (8..=20).contains(&painted),
+            "only the rows on screen are laid out, not all 300: {painted}"
+        );
+        assert!(painted_text(&output, "Row fixture 000").is_some());
+        assert!(painted_text(&output, "Row fixture 299").is_none());
+
+        // The rows not drawn still take their space: the list scrolls to its end.
+        let pointer = egui::pos2(100.0, 400.0);
+        let mut output = manager_frame(&ctx, &mut app, vec![]);
+        for _ in 0..80 {
+            output = manager_frame(
+                &ctx,
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pointer),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -4000.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(painted_text(&output, "Row fixture 299").is_some());
+        assert!(painted_text(&output, "Row fixture 000").is_none());
+        assert!((8..=20).contains(&rows(&output)));
+        // A row out of view can still be selected, and is scrolled to.
+        let first = app.prefs.saved_connections.profiles[0].id;
+        app.connection_action(Action::Select(first)).unwrap();
+        app.connection_manager.scroll_to_profile = Some(first);
+        for _ in 0..30 {
+            output = manager_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(painted_text(&output, "Row fixture 000").is_some());
+    }
+
+    #[test]
+    fn manager_orders_its_list_when_something_changes_not_on_every_frame() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let beta = app
+            .prefs
+            .saved_connections
+            .add_group("Beta".into())
+            .unwrap();
+        let alpha = app
+            .prefs
+            .saved_connections
+            .add_group("Alpha".into())
+            .unwrap();
+        let memory = |app: &mut Rustable, name: &str, group| {
+            let mut profile = Profile::draft(
+                name.into(),
+                ConnectionKind::SQLite {
+                    path: PathBuf::from(":memory:"),
+                },
+            );
+            profile.group = group;
+            app.prefs.saved_connections.add_profile(profile).unwrap()
+        };
+        let zed = memory(&mut app, "Zed", Some(beta));
+        let amy = memory(&mut app, "Amy", Some(beta));
+        let solo = memory(&mut app, "Solo", None);
+        app.connections = true;
+        // How often the order and the search were worked out over four frames. Each
+        // frame also checks the kept order against a fresh one, inside `ListView`.
+        let frames = |app: &mut Rustable| {
+            let before = app.connection_manager.list_view.computed;
+            for _ in 0..3 {
+                manager_frame(&ctx, app, vec![]);
+            }
+            let output = manager_frame(&ctx, app, vec![]);
+            let after = app.connection_manager.list_view.computed;
+            ((after.0 - before.0, after.1 - before.1), output)
+        };
+        let y = |output: &egui::FullOutput, label: &str| {
+            painted_text(output, label)
+                .unwrap_or_else(|| panic!("{label} is listed"))
+                .y
+        };
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed, (1, 1));
+        assert!(y(&output, "Solo") < y(&output, "Zed") && y(&output, "Zed") < y(&output, "Amy"));
+        assert_eq!(frames(&mut app).0, (0, 0), "nothing changed");
+
+        // Added, then renamed, through the form.
+        app.connection_action(Action::New(false)).unwrap();
+        let draft = app.connection_manager.draft.as_mut().unwrap();
+        draft.name = "Bob".into();
+        draft.connection = ConnectionKind::SQLite {
+            path: PathBuf::from(":memory:"),
+        };
+        app.connection_action(Action::Save(false)).unwrap();
+        let bob = app.connection_manager.draft.as_ref().unwrap().id;
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed, (1, 1));
+        assert!(y(&output, "Solo") < y(&output, "Bob") && y(&output, "Bob") < y(&output, "Beta"));
+        assert_eq!(frames(&mut app).0, (0, 0));
+        app.connection_manager.draft.as_mut().unwrap().name = "Aaron".into();
+        assert_eq!(
+            frames(&mut app).0,
+            (0, 0),
+            "an unsaved name is not in the list"
+        );
+        app.connection_action(Action::Save(false)).unwrap();
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed, (1, 1));
+        assert!(painted_text(&output, "Bob").is_none());
+
+        // An option that orders the list, set as the menu sets it, and one that does not.
+        app.prefs.connection_list.sort = ListSort::Name;
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed, (1, 0));
+        assert!(y(&output, "Alpha") < y(&output, "Beta") && y(&output, "Amy") < y(&output, "Zed"));
+        app.prefs.connection_list.groups_first = true;
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed, (1, 0));
+        assert!(y(&output, "Beta") < y(&output, "Solo"));
+        app.prefs.connection_list.show_address = false;
+        assert_eq!(frames(&mut app).0, (0, 0));
+
+        // Moved to a group, and moved within the saved order.
+        app.connection_action(Action::Move(bob, Some(alpha), usize::MAX))
+            .unwrap();
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed, (1, 1));
+        assert!(
+            y(&output, "Alpha") < y(&output, "Aaron") && y(&output, "Aaron") < y(&output, "Beta")
+        );
+        app.prefs.connection_list.sort = ListSort::Custom;
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed, (1, 0));
+        assert!(y(&output, "Beta") < y(&output, "Alpha") && y(&output, "Zed") < y(&output, "Amy"));
+        app.connection_action(Action::Move(amy, Some(beta), 0))
+            .unwrap();
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed, (1, 1));
+        assert!(y(&output, "Amy") < y(&output, "Zed"));
+        app.connection_action(Action::MoveGroup(alpha, 0)).unwrap();
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed, (1, 1));
+        assert!(y(&output, "Alpha") < y(&output, "Beta"));
+
+        // Groups renamed, added and deleted.
+        app.connection_action(Action::RenameGroup(alpha, "Omega".into()))
+            .unwrap();
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed, (1, 1));
+        assert!(
+            painted_text(&output, "Alpha").is_none() && painted_text(&output, "Omega").is_some()
+        );
+        app.connection_action(Action::AddGroup).unwrap();
+        app.connection_manager.rename_group = None;
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed, (1, 1));
+        assert!(painted_text(&output, "New group").is_some());
+        let added = app.prefs.saved_connections.groups.last().unwrap().id;
+        app.connection_action(Action::DeleteGroup(added)).unwrap();
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed, (1, 1));
+        assert!(painted_text(&output, "New group").is_none());
+
+        // Duplicated and removed.
+        app.connection_action(Action::Duplicate(solo)).unwrap();
+        let copy = app.connection_manager.draft.as_ref().unwrap().id;
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed, (1, 1));
+        assert!(y(&output, "Solo") < y(&output, "Solo copy"));
+        app.connection_action(Action::Delete(copy)).unwrap();
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed, (1, 1));
+        assert!(painted_text(&output, "Solo copy").is_none());
+
+        // Opened: Recently used puts it first in its group.
+        app.prefs.connection_list.sort = ListSort::Recent;
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed, (1, 0));
+        assert!(y(&output, "Amy") < y(&output, "Zed"));
+        app.connection_action(Action::SelectAndOpen(zed)).unwrap();
+        assert_eq!(app.take_window_requests().len(), 1);
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed.0, 1);
+        assert!(y(&output, "Zed") < y(&output, "Amy"));
+        assert_eq!(frames(&mut app).0, (0, 0));
+
+        // Searching looks through the list once for each new text.
+        app.connection_manager.search = "zed".into();
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed, (0, 1));
+        assert!(painted_text(&output, "Amy").is_none() && painted_text(&output, "Zed").is_some());
+        app.connection_manager.search.clear();
+        assert_eq!(frames(&mut app).0, (0, 1));
+
+        // Imported.
+        let file = crate::connection_profiles::ImportFile::parse(
+            &serde_json::json!({
+                "format": crate::connection_profiles::EXPORT_FORMAT,
+                "version": crate::connection_profiles::EXPORT_VERSION,
+                "profiles": [Profile::draft(
+                    "Imported row".into(),
+                    ConnectionKind::SQLite { path: PathBuf::from(":memory:") },
+                )],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        app.finish_connection_transfer(Ok(Some(Transfer::Import(file))));
+        let (computed, output) = frames(&mut app);
+        assert_eq!(computed, (1, 1));
+        assert!(painted_text(&output, "Imported row").is_some());
+        assert_eq!(frames(&mut app).0, (0, 0));
+    }
+
+    #[test]
+    fn transfer_notices_show_a_pending_state_then_the_outcome_and_can_be_dismissed() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        saved_sqlite(&mut app, "Loose row", None);
+        app.connections = true;
+        manager_frame(&ctx, &mut app, vec![]);
+        manager_frame(&ctx, &mut app, vec![]);
+
+        // A file dialog is open: say so, and say why the other entries are off.
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.connection_manager.import_notice = Some("An earlier notice".into());
+        app.connection_manager.transfer = Some(rx);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        let list = test_rect(&ctx, "connection-list-geometry");
+        let waiting = painted_text(&output, "Waiting for the file dialog…").expect("pending state");
+        assert!(waiting.x > list.right(), "above the form, not in the list");
+        assert!(painted_text(&output, "An earlier notice").is_none());
+        let output = menu_click(&ctx, &mut app, NEW_MENU);
+        let export = painted_text(&output, "Export…").expect("still listed");
+        let output = hover_until_tooltip(&ctx, &mut app, [1400.0, 900.0], export, 5.0);
+        assert!(
+            painted_text(&output, TRANSFER_BUSY).is_some(),
+            "the switched-off entry says why"
+        );
+        manager_click(&ctx, &mut app, export, egui::PointerButton::Primary);
+        assert!(
+            transfer_request(&ctx).is_none(),
+            "one file dialog at a time"
+        );
+        close_popups(&ctx, &mut app);
+
+        // The worker finishes: the outcome takes the pending line's place.
+        tx.send(Ok(Some(Transfer::Exported(1)))).unwrap();
+        let exported = "Exported 1 connection. Passwords are not included.";
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(app.connection_manager.transfer.is_none());
+        assert!(painted_text(&output, "Waiting for the file dialog…").is_none());
+        let notice = painted_text(&output, exported).expect("outcome");
+        assert!(notice.x > list.right());
+        // Nothing keeps the manager repainting once the notice is up.
+        for _ in 0..4 {
+            manager_frame(&ctx, &mut app, vec![]);
+        }
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                > std::time::Duration::from_secs(60),
+            "the notice settles at idle"
+        );
+        assert!(
+            painted_text(&output, exported).is_some(),
+            "it stays until dismissed"
+        );
+
+        let dismiss = painted_icon(&ctx, &output, "x", 14).expect("dismiss button");
+        assert!((dismiss.y - notice.y).abs() < 6.0 && dismiss.x > notice.x);
+        let mut clicked = Vec::new();
+        for pressed in [true, false] {
+            let output = manager_frame(
+                &ctx,
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(dismiss),
+                    egui::Event::PointerButton {
+                        pos: dismiss,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            clicked.extend(clicked_labels(&output));
+        }
+        assert_eq!(clicked, ["Dismiss notice"]);
+        assert!(app.connection_manager.import_notice.is_none());
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(painted_text(&output, exported).is_none());
+
+        // A failure is shown with what went wrong, and leaves no stale success behind.
+        app.finish_connection_transfer(Err("Cannot read /nowhere/connections.json: gone".into()));
+        // The toast sizes itself on its first frame and shows on the next.
+        manager_frame(&ctx, &mut app, vec![]);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(painted_text(&output, "Unable to complete action").is_some());
+        assert!(painted_text(&output, "Cannot read /nowhere/connections.json: gone").is_some());
+        assert!(app.connection_manager.import_notice.is_none());
+    }
+
+    #[test]
+    fn import_notice_names_the_connections_that_need_a_file_chosen_again() {
+        let names = |count: usize| (1..=count).map(|n| format!("C{n}")).collect::<Vec<_>>();
+        let tail = "an SSH key, certificate or JDBC file chosen again, because file paths are not imported:";
+        assert_eq!(cleared_paths_notice(&[]), "");
+        assert_eq!(
+            cleared_paths_notice(&names(1)),
+            format!(" 1 connection needs {tail} C1.")
+        );
+        assert_eq!(
+            cleared_paths_notice(&names(2)),
+            format!(" 2 connections need {tail} C1 and C2.")
+        );
+        assert_eq!(
+            cleared_paths_notice(&names(3)),
+            format!(" 3 connections need {tail} C1, C2 and C3.")
+        );
+        assert_eq!(
+            cleared_paths_notice(&names(40)),
+            format!(" 40 connections need {tail} C1, C2, C3 and 37 more.")
+        );
+    }
+
+    /// What assistive technology is told was clicked in this frame.
+    fn clicked_labels(output: &egui::FullOutput) -> Vec<String> {
+        output
+            .platform_output
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                egui::output::OutputEvent::Clicked(info) => info.label.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn list_buttons_are_named_and_rows_show_hover_while_they_can_be_dragged() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let group = app
+            .prefs
+            .saved_connections
+            .add_group("Hover group".into())
+            .unwrap();
+        saved_sqlite(&mut app, "Member", Some(group));
+        saved_sqlite(&mut app, "Loose row", None);
+        app.connections = true;
+        for _ in 0..3 {
+            manager_frame(&ctx, &mut app, vec![]);
+        }
+        let output = manager_frame(&ctx, &mut app, vec![]);
+
+        // Each icon-only button is announced once, by what it does.
+        let new = painted_text(&output, NEW_MENU).unwrap();
+        for (start, button, label) in [
+            (
+                100.0,
+                test_rect(&ctx, "connection-list-options-button").center(),
+                "List options",
+            ),
+            (
+                110.0,
+                test_rect(&ctx, "connection-settings-button").center(),
+                "Settings",
+            ),
+            (120.0, new, NEW_MENU),
+        ] {
+            let mut clicked = Vec::new();
+            for pressed in [true, false] {
+                let output = manager_frame(
+                    &ctx,
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(button),
+                        egui::Event::PointerButton {
+                            pos: button,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+                clicked.extend(clicked_labels(&output));
+            }
+            assert_eq!(clicked, [label]);
+            assert!(egui::Popup::is_any_open(&ctx), "{label} opens its menu");
+            close_popups(&ctx, &mut app);
+            let output = hover_until_tooltip(&ctx, &mut app, [1400.0, 900.0], button, start);
+            if label != NEW_MENU {
+                assert!(painted_text(&output, label).is_some(), "{label} hover text");
+            }
+        }
+
+        // Hover is painted behind a row in Custom order, where rows can be dragged,
+        // and in a sorted view, where they cannot.
+        for sort in [ListSort::Custom, ListSort::Name] {
+            app.prefs.connection_list.sort = sort;
+            manager_frame(&ctx, &mut app, vec![]);
+            let output = manager_frame(&ctx, &mut app, vec![]);
+            let row = painted_text(&output, "Loose row").unwrap();
+            let fill = ctx.style().visuals.widgets.hovered.weak_bg_fill;
+            let highlighted = |output: &egui::FullOutput| {
+                output.shapes.iter().any(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Rect(shape)
+                        if shape.fill == fill && shape.rect.contains(row) && shape.rect.height() < 60.0)
+                })
+            };
+            assert!(!highlighted(&output));
+            for _ in 0..2 {
+                manager_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(row)]);
+            }
+            let output = manager_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(row)]);
+            assert!(highlighted(&output), "{sort:?}: the row under the pointer");
+            manager_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(egui::pos2(900.0, 700.0))],
+            );
+        }
+
+        // The chevron that takes the folder's place says what a click on it does.
+        app.prefs.connection_list.sort = ListSort::Custom;
+        manager_frame(&ctx, &mut app, vec![]);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        let folder = painted_icon(&ctx, &output, "folder", 20).expect("folder icon");
+        let output = hover_until_tooltip(&ctx, &mut app, [1400.0, 900.0], folder, 200.0);
+        assert!(painted_text(&output, "Collapse group").is_some());
+        manager_click(&ctx, &mut app, folder, egui::PointerButton::Primary);
+        assert!(
+            app.connection_manager
+                .collapsed_groups
+                .contains(&Some(group))
+        );
+        let output = hover_until_tooltip(&ctx, &mut app, [1400.0, 900.0], folder, 300.0);
+        assert!(painted_text(&output, "Expand group").is_some());
+        // Over the name there is nothing to explain.
+        let heading = painted_text(&output, "Hover group").unwrap();
+        let output = hover_until_tooltip(&ctx, &mut app, [1400.0, 900.0], heading, 400.0);
+        assert!(painted_text(&output, "Expand group").is_none());
+    }
+
+    #[test]
+    fn large_windows_keep_the_list_at_the_edge_and_the_form_centred_beside_it() {
+        // The owner's sizes: the mock-up's, full HD and a maximised 1440p window.
+        for size in [[1360.0, 840.0], [1920.0, 1080.0], [2560.0, 1440.0]] {
+            let [width, height] = size;
+            let ctx = egui::Context::default();
+            let mut app = app();
+            let group = app
+                .prefs
+                .saved_connections
+                .add_group("Team".into())
+                .unwrap();
+            saved_sqlite(&mut app, "Grouped row", Some(group));
+            app.connection_action(Action::New(true)).unwrap();
+            app.connection_manager.draft.as_mut().unwrap().name = "Layout profile".into();
+            app.connection_action(Action::Save(false)).unwrap();
+            app.connections = true;
+            for _ in 0..3 {
+                sized_frame(&ctx, &mut app, size, 0.0, 0.0, vec![]);
+            }
+            let output = sized_frame(&ctx, &mut app, size, 0.0, 0.0, vec![]);
+            let near = |a: f32, b: f32| (a - b).abs() < 0.6;
+
+            // The list: anchored to the left edge, the whole height of the window.
+            let list = test_rect(&ctx, "connection-list-geometry");
+            assert!(
+                near(list.left(), 0.0) && near(list.top(), 0.0),
+                "{size:?}: {list:?}"
+            );
+            assert!(near(list.width(), 320.0), "{size:?}: {list:?}");
+            assert!(near(list.bottom(), height), "{size:?}: {list:?}");
+            // Its right border is one line from the top of the window to the bottom.
+            assert!(
+                output.shapes.iter().any(|clipped| matches!(&clipped.shape,
+                    egui::Shape::LineSegment { points, .. }
+                        if near(points[0].x, 320.0) && near(points[1].x, 320.0)
+                            && points[0].y.min(points[1].y) < 1.0
+                            && points[0].y.max(points[1].y) > height - 1.0)),
+                "{size:?}: the column's border runs the full height"
+            );
+            // Search and options at its top, New and Settings at the window's bottom.
+            let options = test_rect(&ctx, "connection-list-options-button");
+            assert!(near(options.top(), 12.0) && near(options.right(), 308.0));
+            let settings = test_rect(&ctx, "connection-settings-button");
+            assert!(
+                settings.bottom() <= height - 12.0 && settings.bottom() > height - 18.0,
+                "{size:?}: the footer is pinned to the bottom: {settings:?}"
+            );
+            assert!(near(settings.right(), 308.0));
+            let new = painted_text(&output, NEW_MENU).expect("New button");
+            assert!(near(new.y, settings.center().y) && new.x > 12.0 && new.x < 100.0);
+            // The rows start under the search field, not somewhere down the window.
+            let first = painted_text(&output, "Layout profile").unwrap();
+            assert!(
+                first.x < 320.0 && first.y > 40.0 && first.y < 90.0,
+                "{size:?}: {first:?}"
+            );
+
+            // The form: centred in what is left, no wider than before, top-aligned.
+            let panel = test_rect(&ctx, "connection-manager-geometry");
+            assert!(near(panel.left(), 320.0) && near(panel.right(), width));
+            assert!(near(panel.top(), 0.0) && near(panel.bottom(), height));
+            let (content, inner) = form_geometry(&ctx);
+            assert!(near(inner.width(), FORM_MAX_WIDTH), "{size:?}: {inner:?}");
+            assert!(
+                near(inner.center().x, (320.0 + width) * 0.5),
+                "{size:?}: the form is centred beside the list: {inner:?}"
+            );
+            assert!(near(inner.top(), 20.0), "{size:?}: {inner:?}");
+            assert!(content.x <= inner.width() + 1.0);
+            // Its actions follow its fields instead of dropping to the window's bottom.
+            let heading = painted_text(&output, "PostgreSQL Connection").unwrap();
+            assert!(heading.y < 60.0 && heading.x > inner.left() && heading.x < inner.right());
+            for label in ["Discard", "Save", "Connect"] {
+                let action = painted_text(&output, label).unwrap();
+                assert!(
+                    action.x > inner.left() && action.x < inner.right() && action.y < 640.0,
+                    "{size:?}: {label} at {action:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn untouched_new_draft_gives_way_to_a_saved_connection_and_typed_input_does_not() {
+        use crate::credential_store::MemoryBackend;
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.connection_manager.credentials = Some(CredentialWorker::with_backend(
+            std::sync::Arc::new(MemoryBackend::default()),
+        ));
+        // Two saved connections, the first with a password in the credential store.
+        let mut ids = Vec::new();
+        for (name, password) in [("Saved first", "STORED_SECRET"), ("Saved second", "")] {
+            app.connection_action(Action::New(true)).unwrap();
+            app.connection_manager.draft.as_mut().unwrap().name = name.into();
+            app.connection_manager.password = password.into();
+            app.connection_action(Action::Save(false)).unwrap();
+            settle_credentials(&mut app);
+            ids.push(app.connection_manager.draft.as_ref().unwrap().id);
+        }
+        let [first, second] = [ids[0], ids[1]];
+        app.connection_action(Action::Discard).unwrap();
+        app.connections = true;
+        let new_draft = |app: &mut Rustable, ctx: &egui::Context| {
+            app.connection_action(Action::New(true)).unwrap();
+            // Drawing the form must not count as typing in it.
+            for _ in 0..3 {
+                manager_frame(ctx, app, vec![]);
+            }
+            assert!(app.connection_manager.dirty(&app.prefs.saved_connections));
+        };
+        let saved = serde_json::to_string(&app.prefs.saved_connections).unwrap();
+
+        // From the strip or the switcher: the untouched draft is dropped, and the
+        // saved password is read as it always was.
+        new_draft(&mut app, &ctx);
+        assert!(app.connection_manager.untouched_new_draft());
+        assert_eq!(app.select_saved_connection(first), Ok(()));
+        assert_eq!(app.connection_manager.error, None);
+        assert_eq!(app.connection_manager.draft.as_ref().unwrap().id, first);
+        assert!(app.connection_manager.loading_password());
+        // The shell asks again until the password has come back from the store.
+        let start = Instant::now();
+        while app.open_selected_connection(first) == Ok(false) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(3));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(app.connection_manager.error, None);
+        assert_eq!(app.connection_manager.password, "STORED_SECRET");
+        let request = app.take_window_requests().pop().expect("opened");
+        assert_eq!(request.identity.unwrap().id, first);
+        settle_credentials(&mut app);
+        assert_eq!(
+            serde_json::to_string(&app.prefs.saved_connections).unwrap(),
+            saved,
+            "the dropped draft was never saved"
+        );
+
+        // In the manager itself: a click on a saved row, and Edit connection….
+        new_draft(&mut app, &ctx);
+        app.connection_action(Action::Select(second)).unwrap();
+        assert_eq!(app.connection_manager.draft.as_ref().unwrap().id, second);
+        new_draft(&mut app, &ctx);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        let row = painted_text(&output, "Saved first").unwrap();
+        manager_click(&ctx, &mut app, row, egui::PointerButton::Primary);
+        assert_eq!(app.connection_manager.draft.as_ref().unwrap().id, first);
+        assert_eq!(app.connection_manager.error, None);
+        settle_credentials(&mut app);
+        assert_eq!(app.connection_manager.password, "STORED_SECRET");
+        new_draft(&mut app, &ctx);
+        app.connection_manager
+            .reveal_profile(second, &app.prefs.saved_connections);
+        assert_eq!(app.connection_manager.draft.as_ref().unwrap().id, second);
+        assert_eq!(app.connection_manager.error, None);
+        // Another new connection is still asked about, as before.
+        new_draft(&mut app, &ctx);
+        assert!(app.connection_action(Action::New(false)).is_err());
+        app.connection_action(Action::Discard).unwrap();
+
+        // A new draft with anything typed in it blocks, and is kept.
+        type Edit = fn(&mut Rustable);
+        let edits: [(&str, Edit); 4] = [
+            ("a name", |app| {
+                app.connection_manager.draft.as_mut().unwrap().name = "Half typed".into()
+            }),
+            ("a host", |app| {
+                if let ConnectionKind::Postgres(config) =
+                    &mut app.connection_manager.draft.as_mut().unwrap().connection
+                {
+                    config.host = "db.example".into();
+                }
+            }),
+            ("a password", |app| {
+                app.connection_manager.password = "typed".into();
+                app.connection_manager.password_revision += 1;
+            }),
+            ("a password typed and deleted", |app| {
+                app.connection_manager.password_revision += 1;
+            }),
+        ];
+        for (what, edit) in edits {
+            new_draft(&mut app, &ctx);
+            edit(&mut app);
+            assert!(!app.connection_manager.untouched_new_draft(), "{what}");
+            let before = app.connection_manager.draft.clone();
+            assert_eq!(
+                app.select_saved_connection(first),
+                Err(
+                    "Save or discard the connection form before opening another connection.".into()
+                ),
+                "{what}"
+            );
+            assert!(app.open_selected_connection(first).is_err(), "{what}");
+            assert_eq!(
+                app.connection_action(Action::Select(second)),
+                Err("Save or discard the connection form before switching.".into()),
+                "{what}"
+            );
+            app.connection_manager
+                .reveal_profile(second, &app.prefs.saved_connections);
+            assert_eq!(
+                app.connection_manager.draft, before,
+                "{what}: the form is kept"
+            );
+            assert!(app.window_requests.is_empty());
+            // The manager the shell brings up shows that form with the message.
+            manager_frame(&ctx, &mut app, vec![]);
+            let output = manager_frame(&ctx, &mut app, vec![]);
+            assert!(painted_text(&output, "PostgreSQL Connection").is_some());
+            assert!(painted_text(&output, "Unable to complete action").is_some());
+            app.connection_manager.error = None;
+            app.connection_action(Action::Discard).unwrap();
+        }
+
+        // A saved connection with unsaved edits blocks too, and the list marks it,
+        // even when its group was folded away.
+        let group = app
+            .prefs
+            .saved_connections
+            .add_group("Team".into())
+            .unwrap();
+        app.connection_action(Action::Move(second, Some(group), usize::MAX))
+            .unwrap();
+        app.connection_action(Action::Select(second)).unwrap();
+        app.connection_manager.draft.as_mut().unwrap().name = "Edited second".into();
+        app.connection_manager.selection = Some(ListSelection::Group(Some(group)));
+        app.connection_manager.collapsed_groups.insert(Some(group));
+        assert!(app.select_saved_connection(first).is_err());
+        assert_eq!(
+            app.connection_manager.draft.as_ref().unwrap().name,
+            "Edited second"
+        );
+        assert_eq!(
+            app.connection_manager.selection,
+            Some(ListSelection::Profile(second))
+        );
+        assert!(app.connection_manager.collapsed_groups.is_empty());
+        assert_eq!(app.connection_manager.scroll_to_profile, Some(second));
+        manager_frame(&ctx, &mut app, vec![]);
+        let output = manager_frame(&ctx, &mut app, vec![]);
+        assert!(
+            painted_text(&output, "Saved second").is_some(),
+            "its row is in view"
+        );
+        assert!(
+            painted_text(
+                &output,
+                "Save or discard the connection form before opening another connection."
+            )
+            .is_some()
+        );
+        assert!(app.connection_action(Action::Select(first)).is_err());
+        assert!(app.window_requests.is_empty());
+    }
+
     #[test]
     fn legacy_migration_runs_once_and_respects_saved_removal() {
         let mut prefs = Preferences {

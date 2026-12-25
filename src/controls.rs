@@ -26,6 +26,199 @@ pub(crate) fn rounded_action_buttons(ui: &mut egui::Ui) {
     }
 }
 
+/// The New button of a connection list's footer: the label after the Lucide plus,
+/// at the shared button height. `menu` adds the chevron of a button that opens one.
+pub(crate) fn new_button(ui: &mut egui::Ui, label: &str, menu: bool) -> egui::Response {
+    let padding = ui.spacing().button_padding.x;
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::TextStyle::Button.resolve(ui.style()),
+        egui::Color32::PLACEHOLDER,
+    );
+    let chevron = if menu { 6.0 + 12.0 } else { 0.0 };
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(
+            padding + 14.0 + 6.0 + galley.size().x + chevron + padding,
+            BUTTON_HEIGHT,
+        ),
+        egui::Sense::click(),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    let visuals = ui.style().interact(&response);
+    ui.painter().rect(
+        rect.expand(visuals.expansion),
+        visuals.corner_radius,
+        visuals.weak_bg_fill,
+        visuals.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let color = visuals.text_color();
+    crate::icons::paint(
+        ui.painter(),
+        egui::pos2(rect.left() + padding + 7.0, rect.center().y),
+        "plus",
+        14.0,
+        color,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + padding + 20.0,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        color,
+    );
+    if menu {
+        crate::icons::paint(
+            ui.painter(),
+            egui::pos2(rect.right() - padding - 6.0, rect.center().y),
+            "chevron-down",
+            12.0,
+            color,
+        );
+    }
+    response
+}
+
+/// Menu row with a reserved check column, so labels align whether or not they are chosen.
+pub(crate) fn menu_check(ui: &mut egui::Ui, checked: bool, label: &str) -> egui::Response {
+    let padding = ui.spacing().button_padding;
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::TextStyle::Button.resolve(ui.style()),
+        egui::Color32::PLACEHOLDER,
+    );
+    let size = egui::vec2(
+        22.0 + galley.size().x + 2.0 * padding.x,
+        (galley.size().y + 2.0 * padding.y).max(ui.spacing().interact_size.y),
+    );
+    let (rect, response) = ui.allocate_at_least(size, egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), checked, label)
+    });
+    let visuals = ui.style().interact(&response);
+    if response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
+    }
+    if checked {
+        crate::icons::paint(
+            ui.painter(),
+            egui::pos2(rect.left() + padding.x + 7.0, rect.center().y),
+            "check",
+            14.0,
+            visuals.text_color(),
+        );
+    }
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + padding.x + 22.0,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        visuals.text_color(),
+    );
+    response
+}
+
+/// The size of a section label: the SQL sidebar draws its Tables and Views headings
+/// at it.
+pub(crate) const SECTION_LABEL_SIZE: f32 = 11.0;
+
+/// A quiet label that heads a section of a list, a menu or a card.
+pub(crate) fn section_label(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+    ui.label(egui::RichText::new(text).size(SECTION_LABEL_SIZE).weak())
+}
+
+/// A search field on its own surface: the search icon, the text, and a clear button
+/// whose slot is kept while the text is empty. Returns the text field and whether the
+/// text changed, by typing or by the clear button.
+pub(crate) fn search_field(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    hint: &str,
+    text: &mut String,
+) -> (egui::Response, bool) {
+    egui::Frame::new()
+        .fill(ui.visuals().extreme_bg_color)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .corner_radius(12.0)
+        .inner_margin(egui::Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let editor_width = (ui.available_width() - 14.0 - 18.0 - 8.0).max(0.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(14.0, 20.0), egui::Sense::hover());
+                crate::icons::paint(
+                    ui.painter(),
+                    rect.center(),
+                    "search",
+                    14.0,
+                    ui.visuals().weak_text_color(),
+                );
+                let search_response = ui.add_sized(
+                    [editor_width, 20.0],
+                    egui::TextEdit::singleline(text)
+                        .id(id)
+                        .vertical_align(egui::Align::Center)
+                        .frame(false)
+                        .margin(egui::Margin::ZERO)
+                        .hint_text(hint)
+                        .desired_width(editor_width),
+                );
+                let mut changed = search_response.changed();
+                if search_response.has_focus() {
+                    ui.ctx().memory_mut(|memory| {
+                        memory.set_focus_lock_filter(
+                            search_response.id,
+                            egui::EventFilter {
+                                vertical_arrows: true,
+                                horizontal_arrows: true,
+                                ..Default::default()
+                            },
+                        )
+                    });
+                }
+                // Reserve this slot even while empty. Neither text-edit margins nor
+                // button padding may grow a column/window during repeated layout.
+                let (clear_rect, response) = ui.allocate_exact_size(
+                    egui::vec2(18.0, 20.0),
+                    if text.is_empty() {
+                        egui::Sense::hover()
+                    } else {
+                        egui::Sense::click()
+                    },
+                );
+                if !text.is_empty() {
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            ui.is_enabled(),
+                            "Clear search",
+                        )
+                    });
+                    crate::icons::paint(
+                        ui.painter(),
+                        clear_rect.center(),
+                        "x",
+                        12.0,
+                        ui.visuals().weak_text_color(),
+                    );
+                    if response.on_hover_text("Clear search").clicked() {
+                        text.clear();
+                        changed = true;
+                    }
+                }
+                (search_response, changed)
+            })
+            .inner
+        })
+        .inner
+}
+
 /// Same pill geometry, active inset and separators as the SQL table view switch.
 pub(crate) fn segments<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
@@ -314,6 +507,112 @@ pub(crate) fn table_surface<R>(
                 .gamma_multiply(0.25);
             content(ui)
         })
+}
+
+#[cfg(test)]
+mod new_button_tests {
+    use super::*;
+    #[test]
+    fn new_button_has_the_shared_height_with_or_without_a_menu() {
+        let ctx = egui::Context::default();
+        let mut rects = Vec::new();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                base_spacing(ui.spacing_mut());
+                rects.push(new_button(ui, "New", false).rect);
+                rects.push(new_button(ui, "New", true).rect);
+                // The manager's own button padding changes the width alone.
+                ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
+                rects.push(new_button(ui, "New", true).rect);
+            });
+        });
+        assert!(rects.iter().all(|rect| rect.height() == BUTTON_HEIGHT));
+        // The chevron and its gap are all that a menu adds.
+        assert!((rects[1].width() - rects[0].width() - 18.0).abs() < 0.01);
+        assert!((rects[2].width() - rects[1].width() - 4.0).abs() < 0.01);
+    }
+}
+
+#[cfg(test)]
+mod section_label_tests {
+    use super::*;
+    #[test]
+    fn section_label_is_quiet_text_at_the_sql_sidebar_heading_size() {
+        let ctx = egui::Context::default();
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                section_label(ui, "Open (3)");
+            });
+        });
+        fn find(shape: &egui::Shape) -> Option<std::sync::Arc<egui::Galley>> {
+            match shape {
+                egui::Shape::Text(text) => Some(text.galley.clone()),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                _ => None,
+            }
+        }
+        let galley = output
+            .shapes
+            .iter()
+            .find_map(|clipped| find(&clipped.shape))
+            .expect("the label");
+        assert_eq!(galley.text(), "Open (3)");
+        let format = &galley.job.sections[0].format;
+        // Not the 9 point small text, which a heading is hard to read in.
+        assert_eq!(format.font_id, egui::FontId::proportional(11.0));
+        assert_eq!(format.color, ctx.style().visuals.weak_text_color());
+    }
+}
+
+#[cfg(test)]
+mod search_field_tests {
+    use super::*;
+    #[test]
+    fn clear_button_empties_the_text_and_reports_the_change() {
+        let ctx = egui::Context::default();
+        let mut text = String::from("alt");
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut result = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 200.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let id = egui::Id::new("search-under-test");
+                        let (field, changed) = search_field(ui, id, "Search…", &mut text);
+                        result = Some((field.rect, changed, text.clone()));
+                    });
+                },
+            );
+            result.unwrap()
+        };
+        let (field, changed, _) = frame(vec![]);
+        assert!(!changed);
+        // The clear button's slot follows the text, inside the same surface.
+        let clear = egui::pos2(field.right() + 13.0, field.center().y);
+        frame(vec![egui::Event::PointerMoved(clear)]);
+        let mut click = |pressed| {
+            frame(vec![egui::Event::PointerButton {
+                pos: clear,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }])
+        };
+        click(true);
+        let (after, changed, text) = click(false);
+        assert!(changed && text.is_empty());
+        // The slot stays, so the field keeps its width with nothing to clear.
+        assert_eq!(after, field);
+        let (rest, changed, _) = frame(vec![]);
+        assert!(!changed && rest == field);
+    }
 }
 
 #[cfg(test)]

@@ -1,7 +1,9 @@
 # TablePro connection import
 
-Use **Import… → From TablePro…** in the connection manager, then **Choose export
-file…**. Select a connections export created in TablePro (`.tablepro` or
+In the connection manager, open **New** at the bottom of the connection list and
+choose **Import… → From TablePro…**, then **Choose export file…**. With no saved
+connections yet, the welcome screen has the same entry under **Import…**. Select a
+connections export created in TablePro (`.tablepro` or
 unencrypted JSON), not a database file or SQL dump. Unlock it locally if encrypted,
 review the preview, and select which
 connections to add. Existing profiles are never overwritten; duplicate handling

@@ -323,7 +323,7 @@ fn run_native_mode(#[cfg(unix)] matrix_socket: Option<std::path::PathBuf>) -> ef
                     .with_icon(application_icon())
                     .with_title("Rustable")
                     .with_inner_size(session_windows::LAUNCHER_SIZE)
-                    .with_min_inner_size([760.0, 560.0]),
+                    .with_min_inner_size(session_windows::MIN_WINDOW_SIZE),
             ),
             vsync: true,
             ..Default::default()

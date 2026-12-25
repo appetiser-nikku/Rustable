@@ -29,6 +29,10 @@ pub fn paint(
             "bytes://lucide/list-upload.svg",
             include_bytes!("../assets/icons/lucide/list-upload.svg"),
         ),
+        "arrow-up-down" => (
+            "bytes://lucide/arrow-up-down.svg",
+            include_bytes!("../assets/icons/lucide/arrow-up-down.svg"),
+        ),
         "arrow-right" => (
             "bytes://lucide/arrow-right.svg",
             include_bytes!("../assets/icons/lucide/arrow-right.svg"),
@@ -505,22 +509,6 @@ pub enum DatabaseEngine {
     Redis,
 }
 impl DatabaseEngine {
-    pub const ALL: [Self; 5] = [
-        Self::Postgres,
-        Self::Sqlite,
-        Self::Mysql,
-        Self::MariaDb,
-        Self::Redis,
-    ];
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Postgres => "PostgreSQL",
-            Self::Sqlite => "SQLite",
-            Self::Mysql => "MySQL",
-            Self::MariaDb => "MariaDB",
-            Self::Redis => "Redis",
-        }
-    }
     pub fn image(self) -> egui::Image<'static> {
         egui::Image::new(match self {
             Self::Postgres => egui::include_image!("../assets/icons/databases/postgresql.svg"),
@@ -530,10 +518,16 @@ impl DatabaseEngine {
             Self::Redis => egui::include_image!("../assets/icons/databases/redis.svg"),
         })
     }
-    pub fn tile(self, ui: &mut egui::Ui, selected: bool) -> egui::Response {
+}
+
+impl crate::connector_catalog::Connector {
+    /// The size of a welcome-screen tile.
+    pub const TILE_SIZE: egui::Vec2 = egui::vec2(148.0, 102.0);
+    /// A welcome-screen tile: the logo on its badge over `label`, the short name
+    /// that screen gives the product.
+    pub fn tile(self, ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
         egui_extras::install_image_loaders(ui.ctx());
-        let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(108.0, 112.0), egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(Self::TILE_SIZE, egui::Sense::click());
         let visuals = ui.style().interact_selectable(&response, selected);
         ui.painter().rect(
             rect,
@@ -550,18 +544,18 @@ impl DatabaseEngine {
             },
             egui::StrokeKind::Inside,
         );
-        let center = egui::pos2(rect.center().x, rect.top() + 39.0);
+        let center = egui::pos2(rect.center().x, rect.top() + 38.0);
         ui.painter()
-            .circle_filled(center, 28.0, egui::Color32::from_rgb(244, 241, 234));
-        self.image().paint_at(
+            .circle_filled(center, 20.0, egui::Color32::from_rgb(244, 241, 234));
+        self.paint_logo(
             ui,
-            egui::Rect::from_center_size(center, egui::vec2(43.0, 43.0)),
+            egui::Rect::from_center_size(center, egui::vec2(30.0, 30.0)),
         );
         ui.painter().text(
-            egui::pos2(rect.center().x, rect.bottom() - 23.0),
+            egui::pos2(rect.center().x, rect.bottom() - 25.0),
             egui::Align2::CENTER_CENTER,
-            self.name(),
-            egui::FontId::proportional(14.0),
+            label,
+            egui::FontId::proportional(13.0),
             ui.visuals().text_color(),
         );
         response.widget_info(|| {
@@ -569,14 +563,11 @@ impl DatabaseEngine {
                 egui::WidgetType::SelectableLabel,
                 ui.is_enabled(),
                 selected,
-                self.name(),
+                label,
             )
         });
         response
     }
-}
-
-impl crate::connector_catalog::Connector {
     /// One bundled image identity for picker, profile header and saved rows.
     pub fn image(self) -> egui::Image<'static> {
         if let Some(existing) = self.legacy_engine() {

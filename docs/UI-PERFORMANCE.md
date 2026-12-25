@@ -2780,3 +2780,271 @@ warmup, sample count and idle interval. CPU p50/p95/p99/max were
 and `target/join-hover.log`. Native 2× captures with duplicate ID headings
 were inspected at 1280×760 dark and 760×760 light. Input-to-present latency,
 refresh rates, GPU, multi-window and multi-monitor behavior were not measured.
+
+### One-window shell workloads (2026-12-24)
+
+`--connection-shell` records candidate-only workloads for the strip of open
+connections, the connection switcher and whole frames of the one window. The
+base has no such window, so these are absolute CPU layout/tessellation costs
+written to `connection-shell-new-workload.json`, never comparative passes.
+`connection_shell_frame_benchmark` uses 20 warmups and 160 measured frames per
+case, 1× scale, and a synthetic 30-second idle before frame 100.
+
+| Case | Fixture |
+| --- | --- |
+| `shell/strip/<open>-open/<saved>-saved` | Tiles built and drawn at 1280×820 with 2 open / 30 saved and 12 open / 210 saved (20 groups); pointer over a different tile and a wheel scroll each frame |
+| `shell/switcher/<open>-open/<saved>-saved` | The same lists with the switcher open; one arrow key per frame keeps the selected row in view |
+| `shell/window/<n>-connections/idle` | Whole window at 1400×900 with 1 and 8 in-memory SQLite connections: one drawn, the rest polled off screen |
+| `shell/window/8-connections/switch` | The same eight, a different one on screen each frame |
+
+Fixtures are disposable in-memory databases and synthetic saved profiles; no
+saved connection or user database is read. The measured absolute timings are in
+"Measured results" under "One-window layout: the three workloads in one run"
+below. Native presentation, refresh rates, GPU and multi-monitor behavior are
+outside this workload.
+
+### Workspace tab strip and all-tabs list (2026-12-24)
+
+`--workspace-tabs` compares only the table workspace with many open tabs. The shared
+`workspace_tabs_benchmark.rs` fixture is injected into the baseline and uses only what
+a revision without the scrolling strip also has. Cases: 8 and 300 kept, loaded, empty
+table tabs at 1280×760 logical points, at rest and switching to another tab every
+fourth frame (`tabs/strip/{8,300}/{idle,switch}`), with 20 warmup and 160 measured
+frames and a synthetic 30-second idle jump at frame 100. A baseline that predates the
+scrolling strip draws all 300 tabs at their shrunken width, and the candidate draws
+only the tabs in view: the same workspace and input on both sides, not the same pixels.
+
+The all-tabs list has no baseline equivalent. `workspace_tab_list_frame_benchmark`
+(`tabs/list/300`: the list opened from the count button, wheel-scrolled up and back,
+including the first frame after idle) runs on the candidate only and is written to
+`tab-list-new-workload.json` as absolute timings, not as a comparison.
+
+The measured results are in "Measured results" under "One-window layout: the three
+workloads in one run" below: the strip with 300 tabs is clearly faster, and the
+8-tab cases are inconclusive. The machine was in use during the runs, so a run on an
+idle machine is still owed. The toolbar (connection bar and Settings button) is
+already covered by `--connection-activity`. These are CPU layout and tessellation
+measurements, not input-to-present latency.
+
+### Saved-connection list as a column (2026-12-24)
+
+The connection manager's saved-connection list became a full-height column with
+the form centred beside it. No driver, protocol or network path changed. On the
+per-frame path the list's display order and its search matches are now kept in
+`ListView` and worked out again only when the saved connections, the list options
+or the search text change; before, both were rebuilt on every frame. A row
+scrolled out of view keeps its place and its logo's texture access (see the
+clipping experiment above) and skips the address string and its text layout.
+The list is still not virtualized: every saved connection is given its row and
+its logo on each frame, on screen or not. An imported
+connections file is parsed on the worker that reads it; adding its entries on
+the UI thread is linear in the saved and imported connections.
+
+The new `--connection-list` workload measures it. The results are in "Measured
+results" under "One-window layout: the three workloads in one run" below: the
+list is clearly faster with 200 and 2,000 saved connections, and the three
+20-connection cases are inconclusive.
+
+```sh
+python3 scripts/ui-performance.py --base <base-commit> --connection-list --output target/connection-list-performance
+```
+
+`connection_list_frame_benchmark` (`src/connection_list_benchmark.rs`, copied
+unchanged into the baseline) draws the manager at 1280×820 logical points with
+20, 200 and 2,000 saved SQLite connections in ten groups, every eleventh one
+ungrouped, in three phases: idle, wheel scrolling over the list (40 points a
+frame, reversing every 20 frames), and a new search text every sixth frame.
+Nine cases, `connections/list/{count}/{phase}`, each 20 warmup and 160 measured
+frames with a simulated 30-second idle gap, default headless scale. The fixture
+uses only what the manager had before this change, so the same input reaches the
+centred layout and the column layout; the pointer sits where both draw the list.
+These are CPU layout and tessellation figures. Sorting by name or by recent use
+and the list options menu did not exist in the baseline and are not covered.
+`--native-clicks` (`click/connections`) and `--postgres-connections` exercise
+the same view and should be run with it.
+
+Headless tests cover the column at 2560, 1920, 1400, 1360, 960, 760, 500 and 440
+points wide, with and without the strip of open connections, in both themes with
+long names, and that the import and export notice requests no repaint once shown. Native
+screenshots, input-to-present latency, refresh rates, multiple monitors and
+mixed-DPI behaviour were not checked.
+
+### One-window layout: the three workloads in one run (2026-12-24)
+
+`--connection-shell`, `--workspace-tabs` and `--connection-list` can be given
+together, so each revision is built once:
+
+```sh
+python3 scripts/ui-performance.py --base <base-commit> --connection-shell --workspace-tabs --connection-list --output target/one-window-performance
+```
+
+`--workspace-tabs` and `--connection-list` each replace the default suite; given
+together the run compares both, `tabs/strip/*` and `connections/list/*`, 13 cases.
+`--connection-shell` and the all-tabs list stay candidate-only and keep their own
+result files. The run stops with an error if a case of any of the three is missing.
+A "compare only" flag handled after them (`--query-protection`, `--redis-tls`,
+`--matrix-connector`, `--connection-activity`, `--postgres-connections`,
+`--structure`) still replaces them, as it replaces every earlier one, so those
+need a run of their own.
+
+#### Measured results (2026-12-24)
+
+Candidate `ecacf7ddc500305c705d1917995e49939de91bce` against base
+`74926d933b5b423f2852dfc50a7b641505bbda94`, measured between 2026-12-24 23:05 and
+2026-12-25 02:00 (+08:00) with a clean working tree. Machine: AMD Ryzen 5 3400G
+(4 cores / 8 threads, 3.7 GHz max, boost on, `schedutil` governor), 30 GiB of
+memory with about 13 GiB of swap in use throughout, Ubuntu 26.04.1 LTS, Linux
+7.0.0-48-generic x86_64, glibc 2.43, GNOME on Wayland. Toolchain: rustc 1.100.1
+(20ddd0171 2026-11-25), LLVM 23.1.5, cargo 1.100.1, Python 3.14.4. Profile:
+`release` test build (`cargo test --locked --release --lib --no-run`; thin LTO,
+one codegen unit), default headless scale, 1.0 pixels per point. `mise` was not
+installed; a shim on `PATH` ran each command with the rustup toolchain at the
+version `mise.toml` pins, and the script was not edited.
+
+Every script run was five alternating pairs, serial. Because five pairs could not
+see through the noise below, the two test binaries each script run built were
+measured again with more pairs (15, 40, 100 or 200) through the script's own
+`measure`, `parse_output` and `compare`: the same benchmarks, expected cases and
+threshold, with the base binary run from the candidate checkout. Warm-up and
+measured frames per case: 20 / 160 for the tab strip (1280×760), the
+saved-connection list (1280×820), the shell strip and switcher (1280×820), the
+whole window (1400×900), the toolbar (500, 760 and 1280 wide, 760 high), the
+connection form (1100×760 and 780×600), clicks (1400×900) and the query editor
+(1280, 760 and 500 wide, 760 high); 20 / 160 for grid scrolling (500 rows × 120
+columns at 1200×800, 26 wheel-event samples for mouse input); 20 / 100 for
+workspace selection (500 rows, 12 and 120 columns) and the sidebar (20, 200 and
+2,000 objects), both at 1440×900. All but the three default workloads jump 30
+seconds of synthetic idle before frame 100.
+
+**The machine was not idle, so most of this is inconclusive, not a pass.** A
+desktop session was in use for the whole period: one browser process held 110–120%
+of a core and about a quarter of the CPU was busy in all. No other cargo, rustc or
+benchmark process ran during a measurement. The same binary's per-run p50 moved by
+2× or more between runs (25 to 76 microseconds for `click/editor`), so the script's
+noise rule trips on almost every microsecond-scale case. No threshold or fixture
+was changed.
+
+Comparable cases, 40 pairs with the binaries of the five-pair script run (median of
+per-run CPU milliseconds, p50 / p95 / p99 / max). The last column is the p95 change
+in that five-pair run and in a 15-pair batch:
+
+| Case | Base | Candidate | p95 result | 5 · 15 pairs |
+| --- | --- | --- | --- | --- |
+| `connections/list/20/idle` | 0.1753 / 0.2765 / 0.3634 / 0.4091 | 0.1615 / 0.2382 / 0.3035 / 0.3247 | -13.9% · inconclusive | -8.6% · +5.5% |
+| `connections/list/20/scroll` | 0.1861 / 0.2574 / 0.3235 / 0.3922 | 0.1761 / 0.2465 / 0.3166 / 0.3578 | -4.2% · inconclusive | -5.0% · +3.2% |
+| `connections/list/20/search` | 0.0636 / 0.2359 / 0.3277 / 0.3919 | 0.0608 / 0.2043 / 0.2473 / 0.3024 | -13.4% · inconclusive | -13.5% · -8.1% |
+| `connections/list/200/idle` | 0.7888 / 1.2562 / 1.4068 / 1.4619 | 0.4982 / 0.7651 / 0.8839 / 0.9724 | -39.1% · inconclusive | -26.6% · -32.1% |
+| `connections/list/200/scroll` | 0.7773 / 1.2399 / 1.4634 / 1.5293 | 0.5311 / 0.8165 / 1.0253 / 1.0941 | -34.2% · inconclusive | -24.9% · -31.0% |
+| `connections/list/200/search` | 0.4272 / 1.1480 / 1.5737 / 1.6772 | 0.2908 / 0.6621 / 0.8364 / 0.9102 | -42.3% · inconclusive | -39.3% · -42.6% |
+| `connections/list/2000/idle` | 9.4073 / 12.1475 / 14.4046 / 15.3838 | 4.9605 / 6.6463 / 8.2671 / 9.0967 | -45.3% · pass | -41.8% · -44.4% |
+| `connections/list/2000/scroll` | 9.4434 / 11.9262 / 14.4195 / 15.7973 | 4.8358 / 6.5787 / 8.1618 / 9.3761 | -44.8% · pass | -46.3% · -42.9% |
+| `connections/list/2000/search` | 1.3625 / 11.4562 / 14.5394 / 15.8635 | 0.6402 / 5.5606 / 6.6413 / 7.1091 | -51.5% · pass | -48.1% · -49.3% |
+| `tabs/strip/300/idle` | 0.7531 / 1.2361 / 1.4578 / 1.6029 | 0.0730 / 0.1002 / 0.1182 / 0.1260 | -91.9% · inconclusive | -93.1% · -91.9% |
+| `tabs/strip/300/switch` | 0.7288 / 1.2199 / 1.4244 / 1.5280 | 0.0957 / 0.1344 / 0.1561 / 0.1612 | -89.0% · inconclusive | -90.7% · -89.7% |
+| `tabs/strip/8/idle` | 0.0654 / 0.0931 / 0.1114 / 0.1402 | 0.0668 / 0.0990 / 0.1257 / 0.1410 | +6.3% · inconclusive | -39.1% · -2.0% |
+| `tabs/strip/8/switch` | 0.0662 / 0.0912 / 0.1049 / 0.1128 | 0.0679 / 0.0940 / 0.1116 / 0.1214 | +3.1% · inconclusive | +6.7% · -1.7% |
+
+The list with 200 and 2,000 saved connections and the strip with 300 tabs are
+clearly faster in every batch, whatever the noise; the script still marks the
+200-connection and 300-tab cases inconclusive because its noise rule trips. The
+20-connection and 8-tab cases are inconclusive: their p95 changed sign between
+batches. The 2,000-connection list still costs 6.6463 ms at p95 at rest and
+6.5787 ms scrolling on the candidate; the list is still not virtualized. In the 40-pair batch the first frame of
+the 300-tab strip fell from 2.7721 to 1.1662 ms at rest and from 2.1663 to
+1.0101 ms switching, and the first frame after idle from 0.6945 to 0.0728 ms and
+from 0.6819 to 0.1025 ms. With 8 tabs the first frame rose from 2.1668 to
+2.8161 ms at rest (+30%; the first frame of the first case in a process also
+carries one-time start-up work) and from 1.1150 to 1.1637 ms switching (+4%); the
+first frame after idle rose 2% in both.
+
+Candidate-only cases from the same 40 runs, 160 samples each. These are absolute
+costs with no baseline, not comparative passes:
+
+| Case | p50 / p95 / p99 / max, median of runs | Worst run maximum |
+| --- | --- | ---: |
+| `shell/strip/2-open/30-saved` | 0.0177 / 0.0316 / 0.0445 / 0.0573 | 0.2220 |
+| `shell/strip/12-open/210-saved` | 0.0459 / 0.0591 / 0.0727 / 0.0800 | 0.3270 |
+| `shell/switcher/2-open/30-saved` | 0.1359 / 0.2108 / 0.3031 / 1.1309 | 4.0890 |
+| `shell/switcher/12-open/210-saved` | 0.2309 / 0.3538 / 0.4717 / 0.5392 | 2.8285 |
+| `shell/window/1-connections/idle` | 0.8504 / 1.3340 / 1.5828 / 1.7147 | 2.3364 |
+| `shell/window/8-connections/idle` | 0.8937 / 1.4441 / 1.6615 / 1.7866 | 3.2704 |
+| `shell/window/8-connections/switch` | 1.0485 / 1.5623 / 1.7349 / 1.8619 | 3.3940 |
+| `tabs/list/300` | 0.1137 / 0.1568 / 0.1835 / 0.2054 | 0.4430 |
+
+The other suites were run separately against the same base, each as a five-pair
+script run and then repeated with the same binaries:
+
+- **Default suite with `--grid-selection --cell-editor --query-editor`**, 29 cases
+  at 100 pairs: 6 passed and 23 were inconclusive, with p95 changes from -4.9% to
+  +9.5%. One five-pair script run classed `grid/vertical mouse/wheel_layout` as a
+  regression (+21.9%, 1.0884 to 1.3265 ms, 4 of 5 pairs slower). It did not
+  reproduce with the same two binaries at 40 pairs (+0.4%) or 100 pairs (+6.0%,
+  1.1983 to 1.2699 ms, inconclusive); the other five batches of this case read
+  +15.1%, +1.8%, +5.2%, +16.8% and +0.7%. The case times `data_grid` in a central
+  panel. `src/app.rs` changes on this branch, but the fixture function and the span
+  from `fn data_grid` to the end of `data_grid_body` are the same text on both
+  commits. Following direct calls out of it reaches 205 functions in 27 files; 202
+  are the same text, and the three that differ (`dispatch_authorized`,
+  `remember_table_tab` and one new match arm in `icons::paint`) are not run by a
+  scrolling frame of this fixture. Calls through trait objects and methods of field
+  types were not followed. The compiled code is not the same: several structs have
+  new fields, and with one codegen unit under thin LTO unchanged functions can be
+  inlined and laid out differently, so a few percent either way cannot be ruled
+  out. The twelve grid scrolling metrics read -0.9% to +6.6% at 100 pairs, and the
+  verdict stays inconclusive. `sidebar/20` read +9.5% at 100 pairs
+  (0.1133 to 0.1241 ms) and between -13.0% and +114.3% in the other batches. Its
+  p50 rose in every batch of 15 pairs or more, by 0.0030 to 0.0067 ms (0.0756 to
+  0.0823 ms at 100 pairs): a small, consistent cost. The branch adds a hide control
+  to the sidebar header, which is the likely source; that was not isolated.
+- **Toolbar, `--connection-activity`**, 20 cases at 200 pairs: all inconclusive.
+  Eighteen read lower at p95 (to -27.1%) and two higher:
+  `connection/transaction/760/true/true` at +1.7% and
+  `connection/transaction/500/false/true` at +15.6% (0.0378 to 0.0437 ms), which
+  read -15.0%, -12.4%, +7.1% and -13.0% in the four smaller batches, so it is not
+  repeatable. The median first frame after idle rose from 0.0532 to 0.0791 ms for
+  `connection/transaction/760/false/true` and from 0.0554 to 0.0815 ms for
+  `760/true/true` (medians over 200 runs); these single frames are not classed by
+  the script. This is a difference in what is drawn, not wasted work.
+  `src/transaction_indicator.rs` is identical on both commits and shows the
+  elapsed time only in a capsule at least 300 points wide. With the buttons that
+  moved to the Settings menu gone from the toolbar, the capsule at 760 has about
+  411 points on the candidate against about 196 on the base (worked out from the
+  code, not measured), so the candidate draws the full title, the connection label
+  and the time where the base draws short labels and no time. While busy the time
+  text changes and is laid out again, and frame 100 is such a frame on the
+  candidate at 760 and not on the base: its ratio to the same run's p50 is 1.53
+  and 1.51 on the candidate and 1.00 on the base, as it is 1.37 on the base and
+  1.51 and 1.50 on the candidate at 1280 busy, where both draw the time. The +49%
+  and +47% overstate the size, because the candidate's 760 cases sat in slow runs
+  more often: in the 20 quietest runs of each side the frame is 43.6 to 47.8
+  microseconds in light (+10%) and 43.6 to 47.0 in dark (+8%). Steady frames at
+  760 busy stay cheaper on the candidate in the quietest runs (p50 30.0, p95 43.1
+  microseconds against the base's 43.7 and 58.8). Unproven: why frame 100 costs
+  about 18 microseconds more than a median frame when an ordinary change of the
+  time costs 1 to 5. The likely cause, from reading the vendored `epaint` and not
+  confirmed by a run, is that the fixture's time grows from four characters to
+  five on that frame and needs glyph bitmaps that are not cached yet.
+- **Connection form, `--postgres-connections`**, 4 cases at 200 pairs: +0.7% to
+  +4.9%, all inconclusive; the smaller batches ranged from -23.8% to +15.5%.
+- **Clicks, `--native-clicks`**, 200 pairs: `click/connections` -7.4% (0.3003 to
+  0.2779 ms) and `click/editor` -6.9% (0.0511 to 0.0476 ms), both inconclusive.
+  `click/editor` read +9.4%, +13.2% and +23.4% in batches of 5, 40 and 40 pairs.
+- **`--pending-rows` cannot complete on either revision.** The candidate-only
+  `pending_row_reopen_frame_benchmark` panics at `src/insert_row_benchmark.rs:55`
+  (the double-click does not reopen the row), and it panics the same way on the
+  base binary: an existing fixture failure, not a change in this branch. The
+  script stopped without a result file. Measured directly from that run's
+  binaries at 40 pairs, `grid/pending/idle` read -7.6% and `grid/pending/editing`
+  -2.6%, both inconclusive, and the candidate-only `grid/pending/navigation` was
+  0.2120 / 0.3321 / 0.4008 / 0.4534 ms.
+
+No comparable case shows a repeatable p95 increase above 10%. That is the limit
+of the claim: most microsecond-scale cases are **inconclusive, not passes**, and
+this is not an overall performance pass. Raw samples, logs and per-batch tables
+are kept with the run outside the repository.
+
+Not measured: native input-to-present timing, frame intervals and missed frames;
+60 and 120 Hz; GPU and compositor; multiple monitors, mixed DPI, monitor
+disconnect and reconnect; window moving, snapping and tiling; macOS and Windows.
+These are CPU layout and tessellation figures from a headless egui context on one
+Linux machine. The app was not run.

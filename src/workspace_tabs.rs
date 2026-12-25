@@ -1,0 +1,2103 @@
+//! The workspace tab strip: its order, pinned tabs, the tab menu and the all-tabs list.
+//! "Pinned" here is about tabs. Pinned query results are `result_pins`, a different feature.
+//!
+//! The strip is drawn every frame and can hold hundreds of tabs, so a frame does only
+//! what the tabs in view need: one pass over the tab lists into a buffer kept between
+//! frames, then widgets, titles and text layout for the visible tabs alone.
+use super::*;
+
+/// One tab of the strip, by id: closing a tab moves the positions of the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum StripTab {
+    Table(u64),
+    Query(u64),
+}
+
+#[derive(Clone, Copy)]
+enum StripAction {
+    Activate,
+    Keep,
+    TogglePin,
+    Close,
+    CloseOthers,
+    CloseRight,
+    CloseAll,
+}
+
+/// A strip tab and where it lives: its position in `table_tabs` or in `tabs`.
+#[derive(Clone, Copy)]
+struct StripSlot {
+    tab: StripTab,
+    index: usize,
+}
+
+/// A pinned tab is as wide as its title; measured when the title changes, not every frame.
+struct PinnedWidth {
+    tab: StripTab,
+    title: String,
+    width: f32,
+}
+
+/// The strip's order for one frame, in buffers kept between frames so that listing
+/// the tabs allocates nothing once the buffers have grown.
+#[derive(Default)]
+pub(super) struct StripOrder {
+    slots: Vec<StripSlot>,
+    /// How many of `slots`, from the start, are pinned.
+    pinned: usize,
+    pinned_widths: Vec<PinnedWidth>,
+    /// What the pinned widths were measured with: display scale and font.
+    measured_with: Option<(f32, egui::FontFamily)>,
+    /// Scratch for the title being drawn.
+    title: String,
+    /// Where the tab showing is in `slots`: looked up again only once it is not there.
+    showing_at: Option<usize>,
+    /// How far the tab showing reached out of view on the last frame; nothing when it was
+    /// in full view. `None` once the strip has been scrolled away from it by hand.
+    showing_out: Option<f32>,
+}
+
+/// What decides where the tab showing stands in the strip. While none of it changes,
+/// the strip is left where it was scrolled to.
+#[derive(Clone, Copy, PartialEq)]
+struct StripLayout {
+    showing: (bool, u64),
+    showing_pinned: bool,
+    tabs: usize,
+    pinned: usize,
+    fixed: usize,
+    scrolling_width: f32,
+    unpinned_from: f32,
+    tab_width: f32,
+}
+
+/// What a tab's menu needs to know about the strip; no pass over the tabs.
+#[derive(Clone, Copy)]
+struct StripMenu {
+    pinned: bool,
+    idle: bool,
+    others: bool,
+    right: bool,
+    any: bool,
+}
+
+const WORKSPACE_TAB_HEIGHT: f32 = 28.0;
+
+fn workspace_tab_count_width(count: usize) -> f32 {
+    // Eight points for each digit of the count.
+    36.0 + 8.0 * (count.max(1).ilog10() + 1) as f32
+}
+
+/// Pinned tabs stay at the left end of the strip while the tabs after them scroll, as
+/// far as the strip has room to spare: the scrolling part keeps half the strip, and never
+/// less than two tabs of the narrowest width. Given the pinned tabs' widths in strip
+/// order, returns how many of them stay there, counted from the first, and the width
+/// they take with the spacing after each. One that does not fit scrolls, and so does
+/// every tab after it.
+fn workspace_tab_fixed_pins(
+    widths: impl Iterator<Item = f32>,
+    strip_width: f32,
+    spacing: f32,
+) -> (usize, f32) {
+    let scrolling = (strip_width / 2.0).max(2.0 * WORKSPACE_TAB_MIN_WIDTH + spacing);
+    // The divider after the pinned tabs comes out of the same room.
+    let room = strip_width - scrolling - (1.0 + spacing);
+    let (mut fixed, mut taken) = (0, 0.0);
+    for width in widths {
+        if taken + width + spacing > room {
+            break;
+        }
+        fixed += 1;
+        taken += width + spacing;
+    }
+    (fixed, taken)
+}
+
+/// Thin line between the pinned tabs and the rest, down the middle of `line`.
+fn workspace_tab_divider(ui: &egui::Ui, line: egui::Rect) {
+    ui.painter().vline(
+        line.center().x,
+        line.shrink2(egui::vec2(0.0, 6.0)).y_range(),
+        ui.visuals().widgets.noninteractive.bg_stroke,
+    );
+}
+
+/// Opens the list of every tab; the strip itself only shows the ones that fit.
+fn workspace_tab_count_button(ui: &mut egui::Ui, count: usize) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(workspace_tab_count_width(count), WORKSPACE_TAB_HEIGHT),
+        egui::Sense::click(),
+    );
+    paint_workspace_tab_insets(
+        ui,
+        rect,
+        &response,
+        &count.to_string(),
+        false,
+        false,
+        (10.0, 24.0),
+    );
+    crate::icons::paint(
+        ui.painter(),
+        egui::pos2(rect.right() - 15.0, rect.center().y),
+        "chevron-down",
+        12.0,
+        ui.visuals().weak_text_color(),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            format!("All tabs ({count})"),
+        )
+    });
+    response.on_hover_text("All tabs")
+}
+
+/// One row of the all-tabs list: the strip's pin and preview marks on one line, with
+/// the full title on hover when it is cut short. `pin_column` is `None` while nothing
+/// is pinned, so the list keeps no empty column.
+fn workspace_tab_list_row(
+    ui: &mut egui::Ui,
+    height: f32,
+    title: &str,
+    selected: bool,
+    pin_column: Option<bool>,
+    preview: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::click(),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            title,
+        )
+    });
+    let visuals = ui.style().interact_selectable(&response, selected);
+    if selected || response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
+    }
+    let mut left = rect.left() + 8.0;
+    if let Some(pinned) = pin_column {
+        if pinned {
+            crate::icons::paint(
+                ui.painter(),
+                egui::pos2(left + 6.0, rect.center().y),
+                "pin",
+                12.0,
+                visuals.text_color(),
+            );
+        }
+        left += 18.0;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        title.to_owned(),
+        egui::TextStyle::Button.resolve(ui.style()),
+        visuals.text_color(),
+    );
+    for section in &mut job.sections {
+        section.format.italics = preview;
+    }
+    job.wrap.max_width = (rect.right() - 8.0 - left).max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let elided = galley.elided;
+    ui.painter().galley(
+        egui::pos2(left, rect.center().y - galley.size().y / 2.0),
+        galley,
+        visuals.text_color(),
+    );
+    if elided {
+        response.on_hover_text(title)
+    } else {
+        response
+    }
+}
+
+/// The tab's right-click menu. An item that cannot act says why on hover.
+fn workspace_tab_menu(ui: &mut egui::Ui, menu: StripMenu) -> Option<StripAction> {
+    // Nothing closes while a request is running; the close buttons are hidden then too.
+    let reason = |otherwise: &'static str| {
+        if menu.idle {
+            otherwise
+        } else {
+            "Wait for the running request to finish"
+        }
+    };
+    let mut action = None;
+    // A fixed width: the Close row's shortcut is pushed to the right edge of whatever
+    // width is on offer, and a menu offers most of the window.
+    ui.set_width(200.0);
+    if ui
+        .button(if menu.pinned { "Unpin tab" } else { "Pin tab" })
+        .clicked()
+    {
+        action = Some(StripAction::TogglePin);
+    }
+    if ui
+        .add_enabled(
+            menu.idle,
+            crate::icons::shortcut_menu_item("Close", false, "W"),
+        )
+        .on_disabled_hover_text(reason(""))
+        .clicked()
+    {
+        action = Some(StripAction::Close);
+    }
+    if ui
+        .add_enabled(menu.idle && menu.others, egui::Button::new("Close others"))
+        .on_disabled_hover_text(reason("No other tab can be closed; pinned tabs stay open"))
+        .clicked()
+    {
+        action = Some(StripAction::CloseOthers);
+    }
+    if ui
+        .add_enabled(
+            menu.idle && menu.right,
+            egui::Button::new("Close tabs to the right"),
+        )
+        .on_disabled_hover_text(reason("No tab to the right can be closed"))
+        .clicked()
+    {
+        action = Some(StripAction::CloseRight);
+    }
+    ui.separator();
+    if ui
+        .add_enabled(menu.idle && menu.any, egui::Button::new("Close all"))
+        .on_disabled_hover_text(reason("Only pinned tabs are open; unpin a tab to close it"))
+        .clicked()
+    {
+        action = Some(StripAction::CloseAll);
+    }
+    if action.is_some() {
+        ui.close();
+    }
+    action
+}
+
+/// A key for one workspace's strip, unlike any other workspace's in this run.
+pub(super) fn next_strip_key() -> u64 {
+    static NEXT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A tab keeps one widget id wherever it is drawn. Only the tabs in view are drawn, so
+/// an id taken from the drawing order would pass from tab to tab as the strip scrolls.
+fn workspace_tab_id(ctx: &egui::Context, key: u64, tab: StripTab) -> egui::Id {
+    egui::Id::new((ctx.viewport_id(), key, "workspace-tab", tab))
+}
+
+impl Rustable {
+    /// Strip order: pinned tabs first; in each group table workspaces precede SQL editors.
+    /// Returns how many are pinned.
+    fn fill_strip_slots(&self, slots: &mut Vec<StripSlot>) -> usize {
+        slots.clear();
+        let mut pinned_count = 0;
+        for pinned in [true, false] {
+            slots.extend(
+                self.table_tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, table)| table.tab_pinned == pinned)
+                    .map(|(index, table)| StripSlot {
+                        tab: StripTab::Table(table.id),
+                        index,
+                    }),
+            );
+            slots.extend(
+                self.tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tab)| tab.open && tab.tab_pinned == pinned)
+                    .map(|(index, tab)| StripSlot {
+                        tab: StripTab::Query(tab.id),
+                        index,
+                    }),
+            );
+            if pinned {
+                pinned_count = slots.len();
+            }
+        }
+        pinned_count
+    }
+
+    /// The tab's title, written over `title`.
+    fn write_strip_title(&self, slot: StripSlot, title: &mut String) {
+        use std::fmt::Write as _;
+        title.clear();
+        match slot.tab {
+            StripTab::Table(_) => title.push_str(&self.table_tabs[slot.index].title),
+            StripTab::Query(_) => {
+                let tab = &self.tabs[slot.index];
+                if tab.dirty {
+                    title.push_str("• ");
+                }
+                match &tab.source_name {
+                    Some(name) => title.push_str(name),
+                    None => {
+                        let _ = write!(title, "SQL Query {}", slot.index + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A table that the next table opened would replace.
+    fn strip_slot_preview(&self, slot: StripSlot) -> bool {
+        matches!(slot.tab, StripTab::Table(_)) && !self.table_tabs[slot.index].kept
+    }
+
+    /// Bring the pinned widths in line with this frame's pinned tabs. A title is
+    /// measured again only when it, the font or the display scale changed.
+    fn measure_pinned_tabs(&self, ui: &egui::Ui, order: &mut StripOrder) {
+        let measured_with = (
+            ui.ctx().pixels_per_point(),
+            egui::TextStyle::Button.resolve(ui.style()).family,
+        );
+        if order.measured_with.as_ref() != Some(&measured_with) {
+            order.pinned_widths.clear();
+            order.measured_with = Some(measured_with);
+        }
+        order.pinned_widths.truncate(order.pinned);
+        for position in 0..order.pinned {
+            let slot = order.slots[position];
+            self.write_strip_title(slot, &mut order.title);
+            match order.pinned_widths.get_mut(position) {
+                Some(measured) if measured.tab == slot.tab && measured.title == order.title => {}
+                Some(measured) => {
+                    measured.tab = slot.tab;
+                    measured.title.clone_from(&order.title);
+                    measured.width = workspace_tab_pinned_width(ui, &order.title);
+                }
+                None => order.pinned_widths.push(PinnedWidth {
+                    tab: slot.tab,
+                    title: order.title.clone(),
+                    width: workspace_tab_pinned_width(ui, &order.title),
+                }),
+            }
+        }
+    }
+
+    pub(super) fn strip_tabs(&self) -> Vec<StripTab> {
+        let mut slots = Vec::with_capacity(self.table_tabs.len() + self.tabs.len());
+        self.fill_strip_slots(&mut slots);
+        slots.into_iter().map(|slot| slot.tab).collect()
+    }
+
+    /// The tab whose contents fill the workspace.
+    pub(super) fn showing_strip_tab(&self) -> Option<StripTab> {
+        if self.view == View::Query {
+            self.tabs
+                .get(self.tab)
+                .filter(|tab| tab.open)
+                .map(|tab| StripTab::Query(tab.id))
+        } else {
+            self.active_table_tab.map(StripTab::Table)
+        }
+    }
+
+    pub(super) fn activate_strip_tab(&mut self, tab: StripTab) {
+        match tab {
+            StripTab::Table(id) => self.activate_table_tab_id(id),
+            StripTab::Query(id) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+                    self.activate_query(index);
+                }
+            }
+        }
+    }
+
+    fn strip_tab_pinned(&self, tab: StripTab) -> bool {
+        match tab {
+            StripTab::Table(id) => self
+                .table_tabs
+                .iter()
+                .any(|table| table.id == id && table.tab_pinned),
+            StripTab::Query(id) => self.tabs.iter().any(|tab| tab.id == id && tab.tab_pinned),
+        }
+    }
+
+    fn set_strip_tab_pinned(&mut self, tab: StripTab, pinned: bool) {
+        match tab {
+            StripTab::Table(id) => {
+                if let Some(table) = self.table_tabs.iter_mut().find(|table| table.id == id) {
+                    table.tab_pinned = pinned;
+                    // A pinned preview must not be replaced by the next table opened.
+                    table.kept |= pinned;
+                }
+            }
+            StripTab::Query(id) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                    tab.tab_pinned = pinned;
+                }
+            }
+        }
+    }
+
+    fn close_strip_tab(&mut self, tab: StripTab) {
+        match tab {
+            StripTab::Table(id) => self.close_table_tab_id(id),
+            StripTab::Query(id) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+                    self.close_tab(index);
+                }
+            }
+        }
+    }
+
+    /// Close several tabs, each under the rules for closing one: a table with unsaved
+    /// changes asks first and stays open meanwhile, and nothing closes while a request
+    /// is running. `keep` is the tab the menu was opened on; it is shown if the tab on
+    /// screen was among those closed.
+    fn close_strip_tabs(&mut self, close: &[StripTab], keep: Option<StripTab>) {
+        if self.pending.is_some() {
+            return;
+        }
+        let showing = self.showing_strip_tab();
+        let loaded = self.active_table_tab.map(StripTab::Table);
+        // Closing the loaded table can request the rows of the table that takes its place,
+        // and a request in flight blocks every later close. So it goes last.
+        for tab in close.iter().copied().filter(|tab| Some(*tab) != loaded) {
+            self.close_strip_tab(tab);
+        }
+        if let Some(StripTab::Table(id)) = loaded.filter(|tab| close.contains(tab)) {
+            let successor = match keep {
+                Some(StripTab::Table(id)) => Some(id),
+                _ => None,
+            };
+            self.close_table_tab_preferring(id, successor);
+        }
+        if let Some(keep) = keep
+            && showing.is_some_and(|tab| !self.strip_tabs().contains(&tab))
+            && self.showing_strip_tab() != Some(keep)
+        {
+            self.activate_strip_tab(keep);
+        }
+    }
+
+    fn apply_strip_action(&mut self, tab: StripTab, action: StripAction) {
+        match action {
+            StripAction::Activate => self.activate_strip_tab(tab),
+            StripAction::Keep => {
+                if let StripTab::Table(id) = tab
+                    && let Some(table) = self.table_tabs.iter_mut().find(|table| table.id == id)
+                {
+                    table.kept = true;
+                }
+            }
+            StripAction::TogglePin => self.set_strip_tab_pinned(tab, !self.strip_tab_pinned(tab)),
+            StripAction::Close => self.close_strip_tab(tab),
+            StripAction::CloseOthers | StripAction::CloseRight | StripAction::CloseAll => {
+                let strip = self.strip_tabs();
+                let (from, keep) = match action {
+                    StripAction::CloseAll => (0, None),
+                    StripAction::CloseOthers => (0, Some(tab)),
+                    _ => (
+                        strip
+                            .iter()
+                            .position(|other| *other == tab)
+                            .map_or(strip.len(), |index| index + 1),
+                        Some(tab),
+                    ),
+                };
+                let close: Vec<_> = strip[from..]
+                    .iter()
+                    .copied()
+                    .filter(|other| Some(*other) != keep && !self.strip_tab_pinned(*other))
+                    .collect();
+                self.close_strip_tabs(&close, keep);
+            }
+        }
+    }
+
+    pub(super) fn workspace_tab_strip(&mut self, ui: &mut egui::Ui) {
+        let active = (
+            self.view == View::Query,
+            if self.view == View::Query {
+                self.tabs[self.tab].id
+            } else {
+                self.active_table_tab.unwrap_or(0)
+            },
+        );
+        // Connections share the window, so the viewport alone does not tell their
+        // strips apart: each keeps its own scroll offset and showing-tab marker.
+        let key = self.tab_strip_key;
+        let visible_tab_id = egui::Id::new((ui.ctx().viewport_id(), key, "visible-workspace-tab"));
+        let tab_fill = if crate::solarized::is_active(ui.visuals()) {
+            ui.visuals().faint_bg_color
+        } else if ui.visuals().dark_mode {
+            Color32::from_rgb(48, 48, 48)
+        } else {
+            Color32::from_rgb(226, 228, 231)
+        };
+        // Taken out for the frame, so the tabs can be read while it is filled and used.
+        let mut order = std::mem::take(&mut self.tab_strip_order);
+        order.pinned = self.fill_strip_slots(&mut order.slots);
+        let mut action = None;
+        let mut new_tab = false;
+        egui::Frame::new()
+            .fill(tab_fill)
+            .inner_margin(egui::Margin::symmetric(4, 4))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                self.measure_pinned_tabs(ui, &mut order);
+                let StripOrder {
+                    slots,
+                    pinned,
+                    pinned_widths,
+                    title,
+                    showing_at,
+                    showing_out,
+                    ..
+                } = &mut order;
+                let (count, pinned) = (slots.len(), *pinned);
+                let unpinned = count - pinned;
+                let showing = self.showing_strip_tab();
+                // An ordinary frame finds the tab showing where it was in the strip; the
+                // pass over the tabs is for the frame on which it is not.
+                if showing_at.and_then(|at| slots.get(at)).map(|slot| slot.tab) != showing {
+                    *showing_at = showing
+                        .and_then(|showing| slots.iter().position(|slot| slot.tab == showing));
+                }
+                let showing_at = *showing_at;
+                let closable = self.pending.is_none();
+                let spacing = ui.spacing().item_spacing.x;
+                ui.horizontal(|ui| {
+                    // The all-tabs and new-tab controls stay at the right end while tabs scroll.
+                    let controls = 24.0
+                        + spacing
+                        + if count == 0 {
+                            0.0
+                        } else {
+                            workspace_tab_count_width(count) + spacing
+                        };
+                    let strip_width =
+                        (ui.available_width() - controls).max(WORKSPACE_TAB_MIN_WIDTH);
+                    let divider = pinned > 0 && unpinned > 0;
+                    // The pinned tabs that stay at the left end, and those that scroll
+                    // with the rest because the strip has no room to keep them there.
+                    let (fixed, fixed_total) = workspace_tab_fixed_pins(
+                        pinned_widths.iter().map(|measured| measured.width),
+                        strip_width,
+                        spacing,
+                    );
+                    let (fixed_widths, scrolled_widths) = pinned_widths.split_at(fixed);
+                    let scrolled_total = scrolled_widths
+                        .iter()
+                        .map(|measured| measured.width + spacing)
+                        .sum::<f32>();
+                    // The divider follows the last pinned tab, wherever that one is.
+                    let divider_width = if divider { 1.0 + spacing } else { 0.0 };
+                    let (fixed_taken, taken) = if fixed == pinned {
+                        (fixed_total + divider_width, 0.0)
+                    } else {
+                        (fixed_total, scrolled_total + divider_width)
+                    };
+                    // `taken` is where the unpinned tabs start in the scrolling part.
+                    let tab_width =
+                        workspace_tab_width(strip_width - fixed_taken - taken, unpinned, spacing);
+                    let step = tab_width + spacing;
+                    let content_width = if count == fixed {
+                        0.0
+                    } else {
+                        taken + unpinned as f32 * step - spacing
+                    };
+                    // The tab showing is brought into view when another tab shows and
+                    // when it is itself pinned or unpinned. When the strip is laid out
+                    // anew around it (another tab closed, pinned or unpinned, a pinned
+                    // title changed, another width) it is kept in view if it was in view.
+                    let layout = StripLayout {
+                        showing: active,
+                        showing_pinned: showing_at.is_some_and(|at| at < pinned),
+                        tabs: count,
+                        pinned,
+                        fixed,
+                        scrolling_width: strip_width - fixed_taken,
+                        unpinned_from: taken,
+                        tab_width,
+                    };
+                    let (reveal_showing, laid_out_anew) = ui.ctx().data_mut(|data| {
+                        let previous = data.get_temp::<StripLayout>(visible_tab_id);
+                        data.insert_temp(visible_tab_id, layout);
+                        (
+                            previous.is_none_or(|previous| {
+                                (previous.showing, previous.showing_pinned)
+                                    != (layout.showing, layout.showing_pinned)
+                            }),
+                            previous != Some(layout),
+                        )
+                    });
+                    let menu = |position: usize| StripMenu {
+                        pinned: position < pinned,
+                        idle: closable,
+                        others: unpinned > usize::from(position >= pinned),
+                        // Every unpinned tab is to the right of every pinned one.
+                        right: if position < pinned {
+                            unpinned > 0
+                        } else {
+                            position + 1 < count
+                        },
+                        any: unpinned > 0,
+                    };
+                    let mut draw = |ui: &mut egui::Ui, position: usize, rect: egui::Rect| {
+                        let slot = slots[position];
+                        self.write_strip_title(slot, title);
+                        let tab_pinned = position < pinned;
+                        let response = ui.interact(
+                            rect,
+                            workspace_tab_id(ui.ctx(), key, slot.tab),
+                            egui::Sense::click(),
+                        );
+                        let (response, closed) = workspace_tab(
+                            ui,
+                            response,
+                            title,
+                            showing == Some(slot.tab),
+                            closable,
+                            self.strip_slot_preview(slot),
+                            tab_pinned,
+                        );
+                        response.context_menu(|ui| {
+                            if let Some(chosen) = workspace_tab_menu(ui, menu(position)) {
+                                action = Some((slot.tab, chosen));
+                            }
+                        });
+                        // A pinned tab closes only from its menu or the shortcut.
+                        if closed
+                            || (!tab_pinned && response.clicked_by(egui::PointerButton::Middle))
+                        {
+                            action = Some((slot.tab, StripAction::Close));
+                        } else if let StripTab::Table(id) = slot.tab
+                            && same_target_double_click(&response, egui::Id::new(("table-tab", id)))
+                        {
+                            action = Some((slot.tab, StripAction::Keep));
+                        } else if response.clicked() {
+                            action = Some((slot.tab, StripAction::Activate));
+                        }
+                    };
+                    if fixed > 0 {
+                        let (zone, _) = ui.allocate_exact_size(
+                            egui::vec2(fixed_taken - spacing, WORKSPACE_TAB_HEIGHT),
+                            egui::Sense::hover(),
+                        );
+                        let place = |x: f32, width: f32| {
+                            egui::Rect::from_min_size(
+                                zone.min + egui::vec2(x, 0.0),
+                                egui::vec2(width, WORKSPACE_TAB_HEIGHT),
+                            )
+                        };
+                        let mut x = 0.0;
+                        for (position, measured) in fixed_widths.iter().enumerate() {
+                            draw(ui, position, place(x, measured.width));
+                            x += measured.width + spacing;
+                        }
+                        if divider && fixed == pinned {
+                            workspace_tab_divider(ui, place(x, 1.0));
+                        }
+                        if fixed == count {
+                            // Nothing scrolls: no second gap before the controls.
+                            ui.add_space(-spacing);
+                        }
+                    }
+                    egui::ScrollArea::horizontal()
+                        .id_salt(("workspace-tabs", key))
+                        .max_width(strip_width - fixed_taken)
+                        // Never animate a scrollbar into the strip: its height moves
+                        // the entire workspace below it when tabs barely overflow.
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show_viewport(ui, |ui, viewport| {
+                            // Every tab has its place in the strip, whether or not it is
+                            // drawn; `viewport` is the part of the strip that is in view.
+                            let (strip, _) = ui.allocate_exact_size(
+                                egui::vec2(content_width, WORKSPACE_TAB_HEIGHT),
+                                egui::Sense::hover(),
+                            );
+                            let place = |x: f32, width: f32| {
+                                egui::Rect::from_min_size(
+                                    strip.min + egui::vec2(x, 0.0),
+                                    egui::vec2(width, WORKSPACE_TAB_HEIGHT),
+                                )
+                            };
+                            let in_view = |x: f32, width: f32| {
+                                x + width > viewport.min.x && x < viewport.max.x
+                            };
+                            let (mut x, mut showing_x) = (0.0, 0.0);
+                            for (index, measured) in scrolled_widths.iter().enumerate() {
+                                if showing_at == Some(fixed + index) {
+                                    showing_x = x;
+                                }
+                                if in_view(x, measured.width) {
+                                    draw(ui, fixed + index, place(x, measured.width));
+                                }
+                                x += measured.width + spacing;
+                            }
+                            if divider && fixed < pinned && in_view(scrolled_total, 1.0) {
+                                workspace_tab_divider(ui, place(scrolled_total, 1.0));
+                            }
+                            let first = ((viewport.min.x - taken) / step).floor().max(0.0) as usize;
+                            let end = ((viewport.max.x - taken) / step).ceil().max(0.0) as usize;
+                            for index in first.min(unpinned)..end.min(unpinned) {
+                                draw(
+                                    ui,
+                                    pinned + index,
+                                    place(taken + index as f32 * step, tab_width),
+                                );
+                            }
+                            // The tab showing may be out of view and so not drawn: its
+                            // place in the scrolling part is known all the same. A pinned
+                            // tab at the left end is not in this part, and is in view.
+                            let showing_place = showing_at.filter(|at| *at >= fixed).map(|at| {
+                                if at < pinned {
+                                    (showing_x, scrolled_widths[at - fixed].width)
+                                } else {
+                                    (taken + (at - pinned) as f32 * step, tab_width)
+                                }
+                            });
+                            // How far it reaches out of view. The scroll area counts its
+                            // clip margin as in view, and places tabs on whole pixels.
+                            let margin = ui.visuals().clip_rect_margin + 0.5;
+                            let out = showing_place.map_or(0.0, |(x, width)| {
+                                ((viewport.min.x - x).max(x + width - viewport.max.x) - margin)
+                                    .max(0.0)
+                            });
+                            let reveal = reveal_showing || (laid_out_anew && showing_out.is_some());
+                            if reveal && let Some((x, width)) = showing_place {
+                                ui.scroll_to_rect(place(x, width), None);
+                            }
+                            // The strip is still with the tab showing while that tab is in
+                            // view or on its way there. Scrolled away by hand it is neither.
+                            *showing_out = (reveal
+                                || out == 0.0
+                                || showing_out.is_some_and(|before| out < before))
+                            .then_some(out);
+                        });
+                    if count > 0 {
+                        let all_tabs = workspace_tab_count_button(ui, count);
+                        egui::Popup::menu(&all_tabs)
+                            // A click on the list's scroll bar must not dismiss it.
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                ui.set_min_width(220.0);
+                                ui.set_max_width(320.0);
+                                crate::controls::section_label(ui, format!("Open tabs ({count})"));
+                                // Rows scroll out of view under this line, clear of the
+                                // heading: the list draws a little past its top edge.
+                                ui.separator();
+                                let row_height = ui.spacing().interact_size.y;
+                                let row_step = row_height + ui.spacing().item_spacing.y;
+                                let mut list = egui::ScrollArea::vertical().max_height(320.0);
+                                // A long list opens with the tab that is showing in the middle.
+                                if all_tabs.clicked()
+                                    && let Some(position) = showing.and_then(|showing| {
+                                        slots.iter().position(|slot| slot.tab == showing)
+                                    })
+                                {
+                                    list = list.vertical_scroll_offset(
+                                        ((position as f32 + 0.5) * row_step - 160.0).max(0.0),
+                                    );
+                                }
+                                // Rows out of view are skipped, not laid out.
+                                list.show_rows(ui, row_height, count, |ui, rows| {
+                                    for position in rows {
+                                        let slot = slots[position];
+                                        self.write_strip_title(slot, title);
+                                        let row = workspace_tab_list_row(
+                                            ui,
+                                            row_height,
+                                            title,
+                                            showing == Some(slot.tab),
+                                            (pinned > 0).then_some(position < pinned),
+                                            self.strip_slot_preview(slot),
+                                        );
+                                        if divider && position == pinned {
+                                            // The strip's divider, in the gap above the row.
+                                            ui.painter().hline(
+                                                row.rect.x_range(),
+                                                row.rect.top() - ui.spacing().item_spacing.y / 2.0,
+                                                ui.visuals().widgets.noninteractive.bg_stroke,
+                                            );
+                                        }
+                                        if row.clicked() {
+                                            action = Some((slot.tab, StripAction::Activate));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            });
+                    }
+                    let add = ui
+                        .add(crate::icons::widget("plus"))
+                        .on_hover_text("New query tab");
+                    add.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            ui.is_enabled(),
+                            "New query tab",
+                        )
+                    });
+                    new_tab = add.clicked();
+                });
+            });
+        self.tab_strip_order = order;
+        if new_tab {
+            self.new_tab();
+        }
+        if let Some((tab, action)) = action {
+            self.apply_strip_action(tab, action);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::Storage;
+
+    #[derive(Default)]
+    struct MemoryStorage(std::collections::HashMap<String, String>);
+    impl eframe::Storage for MemoryStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+        fn flush(&mut self) {}
+    }
+
+    /// The strip alone, in a 1000-point-wide window, with a clock so clicks stay single.
+    struct Strip {
+        ctx: egui::Context,
+        app: Rustable,
+        time: f64,
+        width: f32,
+    }
+
+    fn strip() -> Strip {
+        let ctx = egui::Context::default();
+        let mut app = Rustable::with_optional_connection(&ctx, Preferences::default(), None, None);
+        app.pending = None;
+        Strip {
+            ctx,
+            app,
+            time: 0.0,
+            width: 1000.0,
+        }
+    }
+
+    fn flatten<'a>(shape: &'a egui::Shape, found: &mut Vec<&'a egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| flatten(shape, found)),
+            shape => found.push(shape),
+        }
+    }
+
+    fn painted(output: &egui::FullOutput) -> Vec<&egui::Shape> {
+        let mut found = Vec::new();
+        for clipped in &output.shapes {
+            flatten(&clipped.shape, &mut found);
+        }
+        found
+    }
+
+    /// Tab-shaped backgrounds in the strip with the title painted on each, left to right.
+    /// The all-tabs button is one of them, titled with its count. Tabs scrolled out of
+    /// the strip paint nothing and are absent. A tab paints its background and then its
+    /// title; where a tab is does not say which title is its own, as tabs scroll under
+    /// the pinned tabs and the controls.
+    fn painted_tabs(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        let shapes = painted(output);
+        let mut tabs: Vec<_> = shapes
+            .windows(2)
+            .filter_map(|pair| match pair {
+                [egui::Shape::Rect(tab), egui::Shape::Text(text)]
+                    if (tab.rect.height() - 28.0).abs() < 0.5 && tab.rect.bottom() < 50.0 =>
+                {
+                    Some((text.galley.text().to_owned(), tab.rect))
+                }
+                _ => None,
+            })
+            .collect();
+        tabs.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+        tabs
+    }
+
+    fn titles(output: &egui::FullOutput) -> Vec<String> {
+        painted_tabs(output)
+            .into_iter()
+            .map(|(title, _)| title)
+            .filter(|title| title.parse::<usize>().is_err())
+            .collect()
+    }
+
+    fn tab_rect(output: &egui::FullOutput, title: &str) -> Option<egui::Rect> {
+        painted_tabs(output)
+            .into_iter()
+            .find(|(painted, _)| painted == title)
+            .map(|(_, rect)| rect)
+    }
+
+    /// The tab and the part of the window it was painted in: a tab that reaches out of
+    /// that part is cut off there. The tabs that scroll are painted in the scrolling
+    /// part of the strip.
+    fn tab_and_clip(output: &egui::FullOutput, title: &str) -> Option<(egui::Rect, egui::Rect)> {
+        let tab = tab_rect(output, title)?;
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape) if shape.rect == tab => Some((tab, clipped.clip_rect)),
+                _ => None,
+            })
+    }
+
+    /// A point inside the text, below the strip when `below_strip`: menus and the
+    /// all-tabs list open there, and a title is painted in both places.
+    fn text_point(
+        output: &egui::FullOutput,
+        needle: &str,
+        below_strip: bool,
+    ) -> Option<egui::Pos2> {
+        painted(output).into_iter().find_map(|shape| match shape {
+            egui::Shape::Text(text)
+                if text.galley.text() == needle && (!below_strip || text.pos.y > 36.0) =>
+            {
+                Some(text.pos + egui::vec2(4.0, 4.0))
+            }
+            _ => None,
+        })
+    }
+
+    impl Strip {
+        /// A kept table tab that is already loaded, so showing it requests nothing.
+        fn table(&mut self, name: &str) -> StripTab {
+            self.app.prepare_table(name.into());
+            self.app.table_loaded = true;
+            self.app.keep_table_tab(name);
+            StripTab::Table(self.app.active_table_tab.unwrap())
+        }
+
+        fn query(&mut self) -> StripTab {
+            self.app.new_tab();
+            StripTab::Query(self.app.tabs[self.app.tab].id)
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.time += 0.05;
+            let app = &mut self.app;
+            self.ctx.run(
+                egui::RawInput {
+                    time: Some(self.time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(self.width, 500.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        // As `workspace` does before drawing the strip.
+                        app.remember_table_tab();
+                        app.workspace_tab_strip(ui);
+                    });
+                },
+            )
+        }
+
+        /// Frames until scrolling has settled.
+        fn settled(&mut self) -> egui::FullOutput {
+            for _ in 0..40 {
+                self.frame(vec![]);
+            }
+            self.frame(vec![])
+        }
+
+        fn click(&mut self, pos: egui::Pos2, button: egui::PointerButton) -> egui::FullOutput {
+            // Far enough from the last click that the two never make a double-click.
+            self.time += 2.0;
+            for pressed in [true, false] {
+                self.frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            self.frame(vec![])
+        }
+
+        /// Right-click the tab and choose `item` from its menu.
+        fn menu(&mut self, title: &str, item: &str) {
+            let output = self.frame(vec![]);
+            let tab = tab_rect(&output, title).unwrap_or_else(|| panic!("no tab {title}"));
+            let output = self.click(tab.center(), egui::PointerButton::Secondary);
+            let item =
+                text_point(&output, item, false).unwrap_or_else(|| panic!("no menu item {item}"));
+            self.click(item, egui::PointerButton::Primary);
+        }
+
+        fn titles(&mut self) -> Vec<String> {
+            titles(&self.frame(vec![]))
+        }
+
+        fn stage_insert(&mut self, table: &str) {
+            self.app.changes.push(Change::InsertRow {
+                id: 100,
+                table: table.into(),
+                fields: vec![],
+            });
+            self.app.record_changes();
+        }
+    }
+
+    #[test]
+    fn tabs_share_the_strip_until_they_would_be_narrower_than_readable() {
+        assert_eq!(workspace_tab_width(1000.0, 2, 8.0), 492.0);
+        assert!((workspace_tab_width(1000.0, 7, 8.0) - (1000.0 / 7.0 - 8.0)).abs() < 0.001);
+        assert_eq!(workspace_tab_width(1000.0, 8, 8.0), WORKSPACE_TAB_MIN_WIDTH);
+        assert_eq!(
+            workspace_tab_width(1000.0, 200, 8.0),
+            WORKSPACE_TAB_MIN_WIDTH
+        );
+        assert_eq!(workspace_tab_width(0.0, 0, 8.0), WORKSPACE_TAB_MIN_WIDTH);
+    }
+
+    /// The title as painted on its strip tab: the tab, where the text starts and ends,
+    /// and the characters shown, which end in an ellipsis when the title was cut short.
+    fn painted_title(output: &egui::FullOutput, title: &str) -> (egui::Rect, f32, f32, String) {
+        let tab = tab_rect(output, title).unwrap_or_else(|| panic!("no tab {title}"));
+        painted(output)
+            .into_iter()
+            .find_map(|shape| match shape {
+                egui::Shape::Text(text)
+                    if text.galley.text() == title && tab.contains(text.pos) =>
+                {
+                    let shown = text.galley.rows[0].glyphs.iter().map(|glyph| glyph.chr);
+                    Some((
+                        tab,
+                        text.pos.x,
+                        text.pos.x + text.galley.size().x,
+                        shown.collect(),
+                    ))
+                }
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_title_runs_from_the_tabs_padding_to_its_close_control() {
+        let mut strip = strip();
+        for index in 0..12 {
+            strip.table(&format!("table_{index:02}"));
+        }
+        let names = [
+            "password_resets",
+            "shipment_items",
+            "invoice_lines",
+            "feature_flags",
+            "audit_entries",
+            "orders",
+        ];
+        let tabs = names.map(|name| strip.table(name));
+        // In the weight of the tab showing and of the others.
+        for showing in [tabs[5], tabs[0]] {
+            strip.app.activate_strip_tab(showing);
+            let output = strip.settled();
+            let (mut centred, mut beside_close, mut cut) = (0, 0, 0);
+            for name in names {
+                let (tab, left, right, shown) = painted_title(&output, name);
+                assert!((tab.width() - WORKSPACE_TAB_MIN_WIDTH).abs() < 0.5);
+                // Never over the padding or under the close control.
+                let (start, end) = (tab.left() + 12.0, tab.right() - 30.0);
+                assert!(left >= start - 0.01 && right <= end + 0.01, "{name}");
+                let middle = (left + right) / 2.0;
+                if shown.ends_with('…') {
+                    // Cut short, it starts at the padding.
+                    assert!(name.starts_with(shown.trim_end_matches('…')), "{shown}");
+                    assert!((left - start).abs() < 0.01, "{name} {left} in {tab:?}");
+                    cut += 1;
+                } else if (middle - tab.center().x).abs() < 0.01 {
+                    assert_eq!(shown, name);
+                    centred += 1;
+                } else {
+                    // Whole, but too long to be centred: it ends at the close control.
+                    assert_eq!(shown, name);
+                    assert!((right - end).abs() < 0.01, "{name} {right} in {tab:?}");
+                    beside_close += 1;
+                }
+            }
+            assert!(centred > 0 && beside_close > 0 && cut > 0);
+            // At the narrowest width a long name still shows most of itself.
+            let (.., shown) = painted_title(&output, "password_resets");
+            assert!(
+                shown.ends_with('…') && shown.chars().count() > 10,
+                "{shown}"
+            );
+            assert_eq!(painted_title(&output, "orders").3, "orders");
+        }
+
+        // A single wide tab keeps its title centred.
+        let mut strip = self::strip();
+        strip.table("password_resets");
+        let (tab, left, right, shown) = painted_title(&strip.settled(), "password_resets");
+        assert_eq!(shown, "password_resets");
+        assert!(tab.width() > 800.0);
+        assert!(((left + right) / 2.0 - tab.center().x).abs() < 0.01);
+
+        // A pinned tab at its widest: the name starts after the pin and is cut short.
+        let name = "a_table_with_a_really_long_name_for_a_tab";
+        let pinned = strip.table(name);
+        strip.app.set_strip_tab_pinned(pinned, true);
+        let (tab, left, right, shown) = painted_title(&strip.settled(), name);
+        assert_eq!(tab.width(), WORKSPACE_TAB_PINNED_MAX_WIDTH);
+        assert!((left - (tab.left() + WORKSPACE_TAB_PINNED_INSETS.0)).abs() < 0.01);
+        assert!(right <= tab.right() - WORKSPACE_TAB_PINNED_INSETS.1);
+        assert!(
+            shown.ends_with('…') && shown.chars().count() > 15,
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn many_tabs_keep_their_width_and_the_strip_scrolls_to_the_one_showing() {
+        let mut strip = strip();
+        let names: Vec<_> = (0..30).map(|index| format!("table_{index:02}")).collect();
+        let tabs: Vec<_> = names.iter().map(|name| strip.table(name)).collect();
+        let output = strip.settled();
+        let painted = painted_tabs(&output);
+        let (count, all_tabs) = painted.last().unwrap();
+        assert_eq!(count, "30");
+        assert!(all_tabs.right() < 1000.0);
+        let tabs_painted: Vec<_> = painted[..painted.len() - 1].to_vec();
+        assert!(tabs_painted.len() >= 6, "{tabs_painted:?}");
+        for (title, rect) in &tabs_painted {
+            assert!(names.contains(title), "{title}");
+            assert!(
+                (rect.width() - WORKSPACE_TAB_MIN_WIDTH).abs() < 0.5,
+                "{title}"
+            );
+        }
+        // The last table opened is showing: it is fully inside the strip, left of the
+        // all-tabs button, and the first tabs are scrolled out.
+        let showing = tab_rect(&output, "table_29").unwrap();
+        assert!(showing.left() >= 0.0 && showing.right() <= all_tabs.left());
+        assert!(tab_rect(&output, "table_00").is_none());
+
+        strip.app.activate_strip_tab(tabs[0]);
+        assert!(strip.app.pending.is_none());
+        let output = strip.settled();
+        let showing = tab_rect(&output, "table_00").unwrap();
+        assert!(showing.left() >= 0.0 && showing.right() <= all_tabs.left());
+        assert!(tab_rect(&output, "table_29").is_none());
+        // The controls at the right end did not move with the tabs.
+        assert_eq!(painted_tabs(&output).last().unwrap().1, *all_tabs);
+    }
+
+    /// The tab is painted whole in the strip, clear of the controls at its end.
+    fn assert_in_full_view(output: &egui::FullOutput, title: &str) {
+        let (tab, clip) =
+            tab_and_clip(output, title).unwrap_or_else(|| panic!("{title} is not drawn"));
+        let all_tabs = painted_tabs(output).last().unwrap().1;
+        assert!(
+            clip.contains_rect(tab),
+            "{title} at {tab:?} is cut off at {clip:?}"
+        );
+        assert!(tab.right() < all_tabs.left(), "{title} at {tab:?}");
+    }
+
+    /// Shows `from`, then the first tab that this leaves cut off at an edge of the
+    /// scrolling part, which brings that tab to the edge. Returns its position.
+    fn show_a_tab_at_the_edge(
+        strip: &mut Strip,
+        from: StripTab,
+        tabs: &[StripTab],
+        names: &[String],
+    ) -> usize {
+        strip.app.activate_strip_tab(from);
+        let output = strip.settled();
+        let index = names
+            .iter()
+            .position(|name| {
+                tab_and_clip(&output, name).is_some_and(|(tab, clip)| !clip.contains_rect(tab))
+            })
+            .expect("a tab cut off at the edge");
+        strip.app.activate_strip_tab(tabs[index]);
+        assert_in_full_view(&strip.settled(), &names[index]);
+        index
+    }
+
+    #[test]
+    fn the_tab_showing_stays_in_full_view_however_the_strip_changes() {
+        let mut strip = strip();
+        let names: Vec<_> = (0..30).map(|index| format!("table_{index:02}")).collect();
+        let tabs: Vec<_> = names.iter().map(|name| strip.table(name)).collect();
+        strip.settled();
+
+        // Pinning a tab takes room from the scrolling part, at its left end.
+        let showing = show_a_tab_at_the_edge(&mut strip, tabs[0], &tabs, &names);
+        strip
+            .app
+            .apply_strip_action(tabs[20], StripAction::TogglePin);
+        assert_in_full_view(&strip.settled(), &names[showing]);
+
+        // Unpinning one puts it back among the tabs that scroll, here before the tab
+        // showing.
+        strip
+            .app
+            .apply_strip_action(tabs[1], StripAction::TogglePin);
+        let showing = show_a_tab_at_the_edge(&mut strip, tabs[0], &tabs, &names);
+        strip
+            .app
+            .apply_strip_action(tabs[1], StripAction::TogglePin);
+        assert!(!strip.app.strip_tab_pinned(tabs[1]) && strip.app.strip_tab_pinned(tabs[20]));
+        assert_in_full_view(&strip.settled(), &names[showing]);
+
+        // Closing a tab before it moves it towards the start.
+        let showing = show_a_tab_at_the_edge(&mut strip, tabs[29], &tabs, &names);
+        strip.app.apply_strip_action(tabs[5], StripAction::Close);
+        assert_eq!(strip.app.strip_tabs().len(), 29);
+        assert_in_full_view(&strip.settled(), &names[showing]);
+
+        // A narrower window, then a wider one.
+        let showing = show_a_tab_at_the_edge(&mut strip, tabs[0], &tabs, &names);
+        for width in [760.0, 1200.0, 640.0] {
+            strip.width = width;
+            assert_in_full_view(&strip.settled(), &names[showing]);
+        }
+
+        // A tab opened shows, at the end of the strip.
+        strip.table("opened_last");
+        assert_in_full_view(&strip.settled(), "opened_last");
+
+        // On a frame that changes none of this, the strip stays where it is.
+        let output = strip.frame(vec![]);
+        let place = tab_rect(&output, "opened_last");
+        assert_eq!(tab_rect(&strip.frame(vec![]), "opened_last"), place);
+    }
+
+    #[test]
+    fn a_strip_scrolled_away_from_the_tab_showing_stays_there_until_that_tab_changes() {
+        let mut strip = strip();
+        let names: Vec<_> = (0..30).map(|index| format!("table_{index:02}")).collect();
+        let tabs: Vec<_> = names.iter().map(|name| strip.table(name)).collect();
+        strip.app.activate_strip_tab(tabs[0]);
+        let output = strip.settled();
+        // Scrolled along by hand, to close a run of tabs further on.
+        let over = egui::pos2(200.0, tab_rect(&output, "table_00").unwrap().center().y);
+        let scroll_away = |strip: &mut Strip| {
+            strip.frame(vec![
+                egui::Event::PointerMoved(over),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(-1500.0, 0.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            strip.settled()
+        };
+        let output = scroll_away(&mut strip);
+        assert!(tab_rect(&output, "table_00").is_none());
+        let shown = titles(&output);
+        let (stays, closes) = (&shown[1], &shown[3]);
+        let place = tab_rect(&output, stays);
+        // Closing a tab there leaves the strip there: the tabs before the one closed
+        // are where they were, and the tab showing is still out of view.
+        let close = tab_rect(&output, closes).unwrap();
+        strip.click(
+            egui::pos2(close.right() - 19.0, close.center().y),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(strip.app.strip_tabs().len(), 29);
+        assert_eq!(strip.app.showing_strip_tab(), Some(tabs[0]));
+        let output = strip.settled();
+        assert!(tab_rect(&output, closes).is_none());
+        assert_eq!(tab_rect(&output, stays), place);
+        assert!(tab_rect(&output, "table_00").is_none());
+        // So does another width, and pinning another tab.
+        strip.width = 900.0;
+        let output = strip.settled();
+        assert_eq!(tab_rect(&output, stays), place);
+        assert!(tab_rect(&output, "table_00").is_none());
+        strip
+            .app
+            .apply_strip_action(tabs[29], StripAction::TogglePin);
+        let output = strip.settled();
+        assert!(tab_rect(&output, stays).is_some());
+        assert!(tab_rect(&output, "table_00").is_none());
+
+        // Scrolled back to it by hand, the tab showing is kept in view again.
+        strip.frame(vec![
+            egui::Event::PointerMoved(over),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(3000.0, 0.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert_in_full_view(&strip.settled(), "table_00");
+        strip.width = 1000.0;
+        assert_in_full_view(&strip.settled(), "table_00");
+
+        // Out of view, it comes back when it is itself pinned or unpinned: in a strip
+        // this narrow a pinned tab scrolls with the rest.
+        strip.width = 400.0;
+        strip.settled();
+        scroll_away(&mut strip);
+        strip
+            .app
+            .apply_strip_action(tabs[0], StripAction::TogglePin);
+        assert_in_full_view(&strip.settled(), "table_00");
+        scroll_away(&mut strip);
+        strip
+            .app
+            .apply_strip_action(tabs[0], StripAction::TogglePin);
+        assert_in_full_view(&strip.settled(), "table_00");
+        // And when another tab shows.
+        let output = scroll_away(&mut strip);
+        assert!(tab_rect(&output, "table_00").is_none());
+        strip.app.activate_strip_tab(tabs[2]);
+        assert_in_full_view(&strip.settled(), "table_02");
+    }
+
+    #[test]
+    fn each_workspace_in_a_window_keeps_its_own_strip_scroll() {
+        let mut first = strip();
+        for index in 0..30 {
+            first.table(&format!("table_{index:02}"));
+        }
+        let output = first.settled();
+        let showing = tab_rect(&output, "table_29").unwrap();
+        // A second connection drawn in the same window, showing its first tab.
+        let mut second = strip();
+        second.ctx = first.ctx.clone();
+        second.time = first.time;
+        let tabs: Vec<_> = (0..30)
+            .map(|index| second.table(&format!("other_{index:02}")))
+            .collect();
+        second.app.activate_strip_tab(tabs[0]);
+        let output = second.settled();
+        assert!(tab_rect(&output, "other_00").is_some());
+        assert!(tab_rect(&output, "other_29").is_none());
+        // Back on the first, its strip is where it was left on the very next frame:
+        // nothing is scrolled again.
+        first.time = second.time;
+        let output = first.frame(vec![]);
+        assert_eq!(tab_rect(&output, "table_29"), Some(showing));
+        assert!(tab_rect(&output, "table_00").is_none());
+        assert_eq!(tab_rect(&first.settled(), "table_29"), Some(showing));
+        // And the second kept its own place meanwhile.
+        second.time = first.time;
+        let output = second.frame(vec![]);
+        assert!(tab_rect(&output, "other_00").is_some());
+        assert!(tab_rect(&output, "other_29").is_none());
+    }
+
+    #[test]
+    fn the_all_tabs_button_lists_every_tab_and_switches_to_the_one_chosen() {
+        let mut strip = strip();
+        let names: Vec<_> = (0..12).map(|index| format!("table_{index:02}")).collect();
+        let tabs: Vec<_> = names.iter().map(|name| strip.table(name)).collect();
+        let output = strip.settled();
+        assert!(tab_rect(&output, "table_00").is_none());
+        let all_tabs = tab_rect(&output, "12").unwrap();
+        let output = strip.click(all_tabs.center(), egui::PointerButton::Primary);
+        for name in &names {
+            assert!(text_point(&output, name, true).is_some(), "{name}");
+        }
+        let row = text_point(&output, "table_00", true).unwrap();
+        strip.click(row, egui::PointerButton::Primary);
+        assert_eq!(strip.app.showing_strip_tab(), Some(tabs[0]));
+        let output = strip.settled();
+        assert!(tab_rect(&output, "table_00").is_some());
+        // The list closed with the choice.
+        assert!(text_point(&output, "table_11", true).is_none());
+    }
+
+    #[test]
+    fn a_long_all_tabs_list_opens_at_the_tab_showing() {
+        let mut strip = strip();
+        for index in 0..40 {
+            strip.table(&format!("table_{index:02}"));
+        }
+        let output = strip.settled();
+        let all_tabs = tab_rect(&output, "40").unwrap();
+        strip.click(all_tabs.center(), egui::PointerButton::Primary);
+        let output = strip.settled();
+        assert!(text_point(&output, "table_39", true).is_some());
+        assert!(text_point(&output, "table_00", true).is_none());
+        // It is a list of bounded height, not forty rows down the window.
+        assert!(text_point(&output, "table_20", true).is_none());
+    }
+
+    #[test]
+    fn the_all_tabs_list_is_cut_off_clear_of_its_heading() {
+        let mut strip = strip();
+        for index in 0..40 {
+            strip.table(&format!("table_{index:02}"));
+        }
+        let output = strip.settled();
+        let all_tabs = tab_rect(&output, "40").unwrap();
+        strip.click(all_tabs.center(), egui::PointerButton::Primary);
+        let output = strip.settled();
+        // Where the heading's text ends, and where rows scrolled up out of the list
+        // stop being drawn.
+        let (mut heading, mut rows) = (None, None);
+        for clipped in &output.shapes {
+            let mut shapes = Vec::new();
+            flatten(&clipped.shape, &mut shapes);
+            for shape in shapes {
+                let egui::Shape::Text(text) = shape else {
+                    continue;
+                };
+                match text.galley.text() {
+                    "Open tabs (40)" => {
+                        // The heading is a section label, at the size shared with the lists.
+                        assert_eq!(
+                            text.galley.job.sections[0].format.font_id.size,
+                            crate::controls::SECTION_LABEL_SIZE
+                        );
+                        heading = Some(text.pos.y + text.galley.size().y);
+                    }
+                    "table_39" if text.pos.y > 36.0 => rows = Some(clipped.clip_rect.top()),
+                    _ => {}
+                }
+            }
+        }
+        let (heading, rows) = (heading.unwrap(), rows.unwrap());
+        // A row half out of view must not run into the heading above the list.
+        assert!(rows - heading >= 6.0, "{} between them", rows - heading);
+    }
+
+    #[test]
+    fn a_few_tabs_fill_the_strip_with_the_controls_at_its_right_end() {
+        let mut strip = strip();
+        strip.table("alpha");
+        strip.table("beta");
+        let output = strip.settled();
+        let painted = painted_tabs(&output);
+        assert_eq!(
+            painted
+                .iter()
+                .map(|(title, _)| title.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "beta", "2"]
+        );
+        assert_eq!(painted[0].1.width(), painted[1].1.width());
+        assert!(painted[0].1.width() > 400.0);
+        assert!(painted[1].1.right() < painted[2].1.left());
+        assert!(painted[2].1.right() < 1000.0 - 24.0);
+        // No tabs: no count, only the new-tab control.
+        let mut strip = self::strip();
+        assert!(painted_tabs(&strip.settled()).is_empty());
+    }
+
+    #[test]
+    fn pinned_tabs_come_first_fit_their_title_and_have_no_close_control() {
+        let mut strip = strip();
+        let alpha = strip.table("alpha");
+        let beta = strip.table("beta");
+        let gamma = strip.table("gamma");
+        let query = strip.query();
+        assert_eq!(strip.titles(), ["alpha", "beta", "gamma", "SQL Query 1"]);
+        strip.menu("gamma", "Pin tab");
+        strip.menu("SQL Query 1", "Pin tab");
+        assert_eq!(strip.titles(), ["gamma", "SQL Query 1", "alpha", "beta"]);
+        assert_eq!(strip.app.strip_tabs(), [gamma, query, alpha, beta]);
+        assert!(strip.app.strip_tab_pinned(gamma) && strip.app.strip_tab_pinned(query));
+        assert!(!strip.app.strip_tab_pinned(alpha));
+        let output = strip.settled();
+        let pinned = tab_rect(&output, "gamma").unwrap();
+        let ordinary = tab_rect(&output, "beta").unwrap();
+        assert!(pinned.width() < WORKSPACE_TAB_MIN_WIDTH, "{pinned:?}");
+        assert!(pinned.width() > WORKSPACE_TAB_PINNED_INSETS.0 + 20.0);
+        assert!(ordinary.width() >= WORKSPACE_TAB_MIN_WIDTH);
+
+        // Where an ordinary tab has its close control, a pinned tab only switches.
+        let close_control = |rect: egui::Rect| egui::pos2(rect.right() - 19.0, rect.center().y);
+        strip.click(close_control(pinned), egui::PointerButton::Primary);
+        assert_eq!(strip.app.showing_strip_tab(), Some(gamma));
+        strip.click(pinned.center(), egui::PointerButton::Middle);
+        assert_eq!(strip.titles(), ["gamma", "SQL Query 1", "alpha", "beta"]);
+        strip.click(close_control(ordinary), egui::PointerButton::Primary);
+        assert_eq!(strip.titles(), ["gamma", "SQL Query 1", "alpha"]);
+
+        // Tab shortcuts walk the strip in the order shown.
+        strip.app.navigate_workspace_tab(true);
+        assert_eq!(strip.app.showing_strip_tab(), Some(query));
+        strip.app.navigate_workspace_tab(true);
+        assert_eq!(strip.app.showing_strip_tab(), Some(alpha));
+        strip.app.navigate_workspace_tab(true);
+        assert_eq!(strip.app.showing_strip_tab(), Some(gamma));
+
+        strip.menu("gamma", "Unpin tab");
+        assert_eq!(strip.titles(), ["SQL Query 1", "alpha", "gamma"]);
+        assert!(!strip.app.strip_tab_pinned(gamma));
+    }
+
+    #[test]
+    fn pinned_tabs_stay_put_only_in_the_room_the_scrolling_tabs_can_spare() {
+        let fixed =
+            |widths: &[f32], strip| workspace_tab_fixed_pins(widths.iter().copied(), strip, 8.0);
+        // The scrolling tabs keep half of a wide strip, and the divider has its place.
+        assert_eq!(fixed(&[100.0; 3], 1000.0), (3, 324.0));
+        assert_eq!(fixed(&[100.0; 10], 1000.0), (4, 432.0));
+        // One that does not fit scrolls, with every tab after it however narrow.
+        assert_eq!(fixed(&[100.0, 400.0, 50.0], 1000.0), (1, 108.0));
+        // In a narrow strip they keep two tabs of the narrowest width.
+        assert_eq!(fixed(&[100.0, 100.0], 400.0), (1, 108.0));
+        assert_eq!(fixed(&[100.0], 300.0), (0, 0.0));
+        assert_eq!(fixed(&[], 1000.0), (0, 0.0));
+    }
+
+    #[test]
+    fn pinned_tabs_stay_at_the_left_end_while_the_rest_scroll() {
+        let mut strip = strip();
+        let tabs: Vec<_> = (0..30)
+            .map(|index| strip.table(&format!("table_{index:02}")))
+            .collect();
+        strip.app.set_strip_tab_pinned(tabs[3], true);
+        strip.app.set_strip_tab_pinned(tabs[20], true);
+        // The last tab is showing, so the strip is scrolled to its end.
+        let output = strip.settled();
+        let first = tab_rect(&output, "table_03").unwrap();
+        let second = tab_rect(&output, "table_20").unwrap();
+        let all_tabs = tab_rect(&output, "30").unwrap();
+        assert!(first.left() < 20.0 && first.right() < second.left());
+        assert!(
+            first.width() < WORKSPACE_TAB_MIN_WIDTH && second.width() < WORKSPACE_TAB_MIN_WIDTH
+        );
+        // The other tabs scroll in what is left, between the pinned tabs and the controls.
+        let (showing, scrolling) = tab_and_clip(&output, "table_29").unwrap();
+        assert!(scrolling.left() > second.right() && scrolling.right() < all_tabs.left());
+        assert!(
+            scrolling.contains_rect(showing),
+            "{showing:?} in {scrolling:?}"
+        );
+        assert_eq!(
+            (showing.top(), showing.bottom()),
+            (first.top(), first.bottom())
+        );
+        assert!(tab_rect(&output, "table_00").is_none());
+        // A divider stands between the two groups.
+        let dividers = painted(&output)
+            .into_iter()
+            .filter(|shape| match shape {
+                egui::Shape::LineSegment { points, .. } => {
+                    points[0].x == points[1].x
+                        && points[0].x > second.right()
+                        && points[0].x < scrolling.left()
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(dividers, 1);
+
+        // Scrolled to the other end, the pinned tabs have not moved.
+        strip.app.activate_strip_tab(tabs[0]);
+        let output = strip.settled();
+        assert_eq!(tab_rect(&output, "table_03"), Some(first));
+        assert_eq!(tab_rect(&output, "table_20"), Some(second));
+        let (showing, clip) = tab_and_clip(&output, "table_00").unwrap();
+        assert_eq!(clip, scrolling);
+        assert!(
+            scrolling.contains_rect(showing),
+            "{showing:?} in {scrolling:?}"
+        );
+        assert!(tab_rect(&output, "table_29").is_none());
+        // Only the tabs in view were drawn, the pinned ones among them.
+        assert_eq!(drawn(&strip, &tabs), titles(&output).len());
+        assert!(strip.drew(tabs[3]) && strip.drew(tabs[20]) && !strip.drew(tabs[29]));
+
+        // A pinned tab is in view as it is: showing it scrolls nothing, and it takes
+        // clicks where it stands.
+        strip.app.activate_strip_tab(tabs[20]);
+        let output = strip.settled();
+        assert_eq!(tab_rect(&output, "table_20"), Some(second));
+        assert_eq!(tab_rect(&output, "table_00"), Some(showing));
+        strip.click(first.center(), egui::PointerButton::Primary);
+        assert_eq!(strip.app.showing_strip_tab(), Some(tabs[3]));
+    }
+
+    #[test]
+    fn pinned_tabs_that_would_crowd_the_strip_scroll_with_the_rest() {
+        let mut strip = strip();
+        let names: Vec<_> = (0..30).map(|index| format!("table_{index:02}")).collect();
+        let tabs: Vec<_> = names.iter().map(|name| strip.table(name)).collect();
+        for tab in &tabs[..12] {
+            strip.app.set_strip_tab_pinned(*tab, true);
+        }
+        let output = strip.settled();
+        let all_tabs = tab_rect(&output, "30").unwrap();
+        let (showing, scrolling) = tab_and_clip(&output, "table_29").unwrap();
+        assert!(
+            scrolling.contains_rect(showing),
+            "{showing:?} in {scrolling:?}"
+        );
+        // The first pinned tabs stay at the left end. The scrolling tabs keep half the
+        // strip, so the pinned tabs after those scroll, and are out of view here.
+        let fixed: Vec<_> = names[..12]
+            .iter()
+            .map_while(|name| tab_rect(&output, name))
+            .collect();
+        assert!((2..12).contains(&fixed.len()), "{fixed:?}");
+        let strip_width = all_tabs.left() - fixed[0].left();
+        assert!(scrolling.width() >= strip_width / 2.0);
+        assert!(fixed.last().unwrap().right() < scrolling.left());
+        for name in &names[fixed.len()..12] {
+            assert!(tab_rect(&output, name).is_none(), "{name}");
+        }
+
+        // Showing a pinned tab that scrolls brings it into view, clear of the ones that
+        // stay, which do not move.
+        strip.app.activate_strip_tab(tabs[11]);
+        let output = strip.settled();
+        let (showing, clip) = tab_and_clip(&output, "table_11").unwrap();
+        assert_eq!(clip, scrolling);
+        assert!(
+            scrolling.contains_rect(showing),
+            "{showing:?} in {scrolling:?}"
+        );
+        assert!(showing.width() < WORKSPACE_TAB_MIN_WIDTH);
+        for (name, rect) in names.iter().zip(&fixed) {
+            assert_eq!(tab_rect(&output, name), Some(*rect));
+        }
+        assert_eq!(drawn(&strip, &tabs), titles(&output).len());
+
+        // A strip too narrow to spare room keeps no pinned tab in place: they all
+        // scroll, and the tab showing has two tabs' width to be seen in.
+        strip.width = 400.0;
+        strip.app.activate_strip_tab(tabs[29]);
+        let output = strip.settled();
+        let (showing, scrolling) = tab_and_clip(&output, "table_29").unwrap();
+        assert!(
+            scrolling.contains_rect(showing),
+            "{showing:?} in {scrolling:?}"
+        );
+        assert!(scrolling.width() >= 2.0 * WORKSPACE_TAB_MIN_WIDTH);
+        assert!(scrolling.right() < tab_rect(&output, "30").unwrap().left());
+        assert!(tab_rect(&output, "table_00").is_none());
+    }
+
+    #[test]
+    fn pinning_a_preview_keeps_it_when_another_table_is_opened() {
+        let mut strip = strip();
+        strip.app.prepare_table("preview".into());
+        strip.app.table_loaded = true;
+        strip.frame(vec![]);
+        assert!(!strip.app.table_tabs[0].kept);
+        strip.menu("preview", "Pin tab");
+        strip.app.prepare_table("other".into());
+        strip.app.table_loaded = true;
+        assert_eq!(strip.titles(), ["preview", "other"]);
+        assert!(strip.app.table_tabs[0].kept && strip.app.table_tabs[0].tab_pinned);
+        // Still pinned after the frames that re-record the showing table.
+        strip
+            .app
+            .activate_strip_tab(StripTab::Table(strip.app.table_tabs[0].id));
+        strip.settled();
+        assert!(strip.app.table_tabs[0].tab_pinned);
+    }
+
+    #[test]
+    fn the_tab_menu_is_as_wide_as_its_items_not_the_window() {
+        let mut strip = strip();
+        strip.table("alpha");
+        strip.table("beta");
+        let output = strip.frame(vec![]);
+        let tab = tab_rect(&output, "alpha").unwrap();
+        strip.click(tab.center(), egui::PointerButton::Secondary);
+        let output = strip.settled();
+        // The shortcut ends the Close row at the menu's right edge.
+        let (left, right) = painted(&output)
+            .into_iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Text(text) => Some(text),
+                _ => None,
+            })
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(left, right), text| {
+                let label = text.galley.text();
+                if label == "Close" {
+                    (text.pos.x, right)
+                } else if label == "W" || label.ends_with("+W") {
+                    (left, text.pos.x + text.galley.size().x)
+                } else {
+                    (left, right)
+                }
+            });
+        assert!(left.is_finite() && right.is_finite(), "{left} {right}");
+        assert!(right - left <= 200.0, "Close row spans {}", right - left);
+    }
+
+    #[test]
+    fn close_from_the_menu_closes_that_tab_even_when_pinned() {
+        let mut strip = strip();
+        strip.table("alpha");
+        strip.table("beta");
+        let gamma = strip.table("gamma");
+        strip.menu("alpha", "Close");
+        assert_eq!(strip.titles(), ["beta", "gamma"]);
+        assert_eq!(strip.app.showing_strip_tab(), Some(gamma));
+        strip.menu("beta", "Pin tab");
+        strip.menu("beta", "Close");
+        assert_eq!(strip.titles(), ["gamma"]);
+    }
+
+    #[test]
+    fn close_others_keeps_the_tab_and_the_pinned_ones_and_shows_the_tab() {
+        let mut strip = strip();
+        let alpha = strip.table("alpha");
+        let beta = strip.table("beta");
+        strip.table("gamma");
+        strip.query();
+        strip.query();
+        strip.menu("alpha", "Pin tab");
+        assert_eq!(
+            strip.titles(),
+            ["alpha", "beta", "gamma", "SQL Query 1", "SQL Query 2"]
+        );
+        // The second editor is showing and is one of the others.
+        strip.menu("beta", "Close others");
+        assert_eq!(strip.titles(), ["alpha", "beta"]);
+        assert_eq!(strip.app.showing_strip_tab(), Some(beta));
+        assert!(strip.app.pending.is_none());
+        assert_eq!(strip.app.strip_tabs(), [alpha, beta]);
+        assert_eq!(strip.app.browse.table, "beta");
+    }
+
+    #[test]
+    fn close_others_from_an_editor_shows_that_editor() {
+        let mut strip = strip();
+        strip.table("alpha");
+        let first = strip.query();
+        strip.query();
+        strip
+            .app
+            .activate_strip_tab(StripTab::Table(strip.app.table_tabs[0].id));
+        strip.menu("SQL Query 1", "Close others");
+        assert_eq!(strip.titles(), ["SQL Query 1"]);
+        assert_eq!(strip.app.showing_strip_tab(), Some(first));
+        assert!(strip.app.table_tabs.is_empty());
+    }
+
+    #[test]
+    fn close_tabs_to_the_right_spares_the_tab_those_before_it_and_pinned_tabs() {
+        let mut strip = strip();
+        let alpha = strip.table("alpha");
+        strip.table("beta");
+        strip.table("gamma");
+        strip.table("delta");
+        strip.query();
+        strip.menu("delta", "Pin tab");
+        strip.app.activate_strip_tab(alpha);
+        assert_eq!(
+            strip.titles(),
+            ["delta", "alpha", "beta", "gamma", "SQL Query 1"]
+        );
+        strip.menu("beta", "Close tabs to the right");
+        assert_eq!(strip.titles(), ["delta", "alpha", "beta"]);
+        // The tab showing was left of the menu's tab, so it still shows.
+        assert_eq!(strip.app.showing_strip_tab(), Some(alpha));
+        // From a pinned tab, every unpinned tab is to the right.
+        strip.menu("delta", "Close tabs to the right");
+        assert_eq!(strip.titles(), ["delta"]);
+    }
+
+    #[test]
+    fn close_all_leaves_only_the_pinned_tabs() {
+        let mut strip = strip();
+        strip.table("alpha");
+        let beta = strip.table("beta");
+        strip.table("gamma");
+        strip.query();
+        let pinned_query = strip.query();
+        strip.menu("beta", "Pin tab");
+        strip.menu("SQL Query 2", "Pin tab");
+        strip.menu("gamma", "Close all");
+        assert_eq!(strip.titles(), ["beta", "SQL Query 1"]);
+        assert_eq!(strip.app.strip_tabs(), [beta, pinned_query]);
+        assert!(strip.app.pending.is_none());
+        // With nothing pinned the strip empties.
+        strip.menu("beta", "Unpin tab");
+        strip.menu("SQL Query 1", "Unpin tab");
+        strip.menu("beta", "Close all");
+        assert!(strip.titles().is_empty());
+        assert!(strip.app.strip_tabs().is_empty());
+    }
+
+    #[test]
+    fn a_table_with_unsaved_changes_stays_open_and_asks_while_the_rest_close() {
+        let mut strip = strip();
+        strip.table("alpha");
+        let beta = strip.table("beta");
+        strip.table("gamma");
+        strip.query();
+        strip.app.activate_strip_tab(beta);
+        strip.stage_insert("beta");
+        strip.menu("beta", "Close all");
+        assert_eq!(strip.titles(), ["beta"]);
+        let StripTab::Table(id) = beta else {
+            unreachable!()
+        };
+        assert_eq!(strip.app.close_table_confirmation, Some(id));
+        assert_eq!(strip.app.changes.len(), 1);
+        assert_eq!(strip.app.showing_strip_tab(), Some(beta));
+
+        // The same for the single Close and for a tab the menu action spares.
+        strip.app.close_table_confirmation = None;
+        strip.table("delta");
+        strip.app.activate_strip_tab(beta);
+        strip.menu("beta", "Close");
+        assert_eq!(strip.titles(), ["beta", "delta"]);
+        assert_eq!(strip.app.close_table_confirmation, Some(id));
+        strip.app.close_table_confirmation = None;
+        strip.menu("delta", "Close others");
+        assert_eq!(strip.titles(), ["beta", "delta"]);
+        assert_eq!(strip.app.close_table_confirmation, Some(id));
+        assert_eq!(strip.app.changes.len(), 1);
+    }
+
+    #[test]
+    fn nothing_closes_while_a_request_is_running() {
+        let mut strip = strip();
+        let alpha = strip.table("alpha");
+        strip.table("beta");
+        strip.query();
+        strip.app.pending = Some(Pending::Table);
+        for item in [
+            "Close",
+            "Close others",
+            "Close tabs to the right",
+            "Close all",
+        ] {
+            strip.menu("alpha", item);
+            assert_eq!(strip.titles(), ["alpha", "beta", "SQL Query 1"], "{item}");
+        }
+        for action in [
+            StripAction::Close,
+            StripAction::CloseOthers,
+            StripAction::CloseRight,
+            StripAction::CloseAll,
+        ] {
+            strip.app.apply_strip_action(alpha, action);
+            assert_eq!(strip.app.strip_tabs().len(), 3);
+        }
+        // Pinning closes nothing and stays available.
+        strip.menu("beta", "Pin tab");
+        assert_eq!(strip.titles(), ["beta", "alpha", "SQL Query 1"]);
+    }
+
+    #[test]
+    fn closing_the_loaded_table_last_lets_the_others_close_when_its_successor_must_load() {
+        let mut strip = strip();
+        let alpha = strip.table("alpha");
+        strip.table("beta");
+        let gamma = strip.table("gamma");
+        strip.app.activate_strip_tab(alpha);
+        // gamma has no rows cached, as after a schema change: showing it sends a request,
+        // and beta could not close behind that request.
+        strip
+            .app
+            .invalidate_context_table_snapshots(&["gamma".into()]);
+        strip
+            .app
+            .apply_strip_action(gamma, StripAction::CloseOthers);
+        assert_eq!(strip.app.strip_tabs(), [gamma]);
+        assert_eq!(strip.app.showing_strip_tab(), Some(gamma));
+        assert_eq!(strip.app.browse.table, "gamma");
+    }
+
+    /// How many of the tabs were made into widgets by the last frame.
+    fn drawn(strip: &Strip, tabs: &[StripTab]) -> usize {
+        tabs.iter().filter(|tab| strip.drew(**tab)).count()
+    }
+
+    impl Strip {
+        fn drew(&self, tab: StripTab) -> bool {
+            self.ctx
+                .read_response(workspace_tab_id(&self.ctx, self.app.tab_strip_key, tab))
+                .is_some()
+        }
+
+        /// Texts painted below the strip, where the all-tabs list opens.
+        fn listed(&mut self) -> Vec<String> {
+            let output = self.frame(vec![]);
+            painted(&output)
+                .into_iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::Text(text) if text.pos.y > 36.0 => {
+                        Some(text.galley.text().to_owned())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn hundreds_of_tabs_cost_a_frame_only_the_tabs_in_view() {
+        let mut strip = strip();
+        let tabs: Vec<_> = (0..300)
+            .map(|index| strip.table(&format!("table_{index:03}")))
+            .collect();
+        let output = strip.settled();
+        // The strip is 1000 points wide and a tab at least 128: a handful are in view,
+        // and only those were laid out, given hover text, a close control and a menu.
+        let in_view = titles(&output).len();
+        assert!((6..=9).contains(&in_view), "{in_view}");
+        assert_eq!(drawn(&strip, &tabs), in_view);
+        assert!(strip.drew(tabs[299]) && !strip.drew(tabs[0]) && !strip.drew(tabs[150]));
+
+        // The order is rebuilt in the same buffer: no allocation that grows with the tabs.
+        let order = &strip.app.tab_strip_order;
+        let (buffer, capacity) = (order.slots.as_ptr(), order.slots.capacity());
+        assert_eq!(order.slots.len(), 300);
+        strip.frame(vec![]);
+        let order = &strip.app.tab_strip_order;
+        assert_eq!(
+            (order.slots.as_ptr(), order.slots.capacity()),
+            (buffer, capacity)
+        );
+
+        // A tab that was out of view takes clicks and its menu once it is in view.
+        strip.app.activate_strip_tab(tabs[150]);
+        let output = strip.settled();
+        assert!(strip.drew(tabs[150]) && !strip.drew(tabs[299]));
+        assert_eq!(drawn(&strip, &tabs), titles(&output).len());
+        let neighbour = tab_rect(&output, "table_151").unwrap();
+        strip.click(neighbour.center(), egui::PointerButton::Primary);
+        assert_eq!(strip.app.showing_strip_tab(), Some(tabs[151]));
+        strip.menu("table_152", "Close");
+        assert_eq!(strip.app.strip_tabs().len(), 299);
+        assert!(!strip.app.strip_tabs().contains(&tabs[152]));
+        // Its neighbours closed up around it.
+        let output = strip.settled();
+        let (before, after) = (
+            tab_rect(&output, "table_151").unwrap(),
+            tab_rect(&output, "table_153").unwrap(),
+        );
+        assert!(before.right() < after.left() && after.left() - before.right() < 12.0);
+    }
+
+    #[test]
+    fn the_all_tabs_list_lays_out_only_the_rows_in_view() {
+        let mut strip = strip();
+        let tabs: Vec<_> = (0..300)
+            .map(|index| strip.table(&format!("table_{index:03}")))
+            .collect();
+        strip.app.set_strip_tab_pinned(tabs[7], true);
+        strip.app.activate_strip_tab(tabs[150]);
+        let output = strip.settled();
+        let all_tabs = tab_rect(&output, "300").unwrap();
+        strip.click(all_tabs.center(), egui::PointerButton::Primary);
+        strip.settled();
+        let listed = strip.listed();
+        // A heading with the count, then the rows around the tab that is showing.
+        assert!(listed.contains(&"Open tabs (300)".to_owned()), "{listed:?}");
+        let rows: Vec<_> = listed
+            .iter()
+            .filter(|text| text.starts_with("table_"))
+            .collect();
+        assert!((8..=16).contains(&rows.len()), "{rows:?}");
+        assert!(rows.contains(&&"table_150".to_owned()), "{rows:?}");
+        assert!(
+            !rows.contains(&&"table_007".to_owned()) && !rows.contains(&&"table_299".to_owned())
+        );
+
+        // Choosing a row switches to its tab and closes the list.
+        let output = strip.frame(vec![]);
+        let row = text_point(&output, "table_152", true).unwrap();
+        strip.click(row, egui::PointerButton::Primary);
+        assert_eq!(strip.app.showing_strip_tab(), Some(tabs[152]));
+        assert!(!strip.listed().contains(&"Open tabs (300)".to_owned()));
+    }
+
+    #[test]
+    fn the_all_tabs_list_starts_with_the_pinned_tabs() {
+        let mut strip = strip();
+        let tabs: Vec<_> = (0..6)
+            .map(|index| strip.table(&format!("table_{index:03}")))
+            .collect();
+        strip.app.set_strip_tab_pinned(tabs[4], true);
+        let output = strip.settled();
+        let all_tabs = tab_rect(&output, "6").unwrap();
+        let output = strip.click(all_tabs.center(), egui::PointerButton::Primary);
+        let row = |name: &str| text_point(&output, name, true).unwrap();
+        assert!(row("table_004").y < row("table_000").y);
+        assert!(row("table_000").y < row("table_005").y);
+        // Titles share one edge, after the column that holds the pin.
+        assert_eq!(row("table_004").x, row("table_000").x);
+    }
+
+    #[test]
+    fn a_pinned_tab_is_measured_again_when_its_title_changes() {
+        let mut strip = strip();
+        let query = strip.query();
+        strip.table("alpha");
+        strip.app.set_strip_tab_pinned(query, true);
+        let output = strip.settled();
+        let short = tab_rect(&output, "SQL Query 1").unwrap();
+        let alpha = tab_rect(&output, "alpha").unwrap();
+        let index = strip.app.tabs.iter().position(|tab| tab.open).unwrap();
+        strip.app.tabs[index].source_name = Some("quarterly totals.sql".into());
+        let output = strip.settled();
+        let long = tab_rect(&output, "quarterly totals.sql").unwrap();
+        assert!(long.width() > short.width() + 20.0, "{short:?} {long:?}");
+        // The tabs after it start where it now ends.
+        assert!(tab_rect(&output, "alpha").unwrap().left() > alpha.left() + 20.0);
+        // Unpinned, it is an ordinary tab again and nothing stays measured.
+        strip.app.set_strip_tab_pinned(query, false);
+        strip.settled();
+        assert!(strip.app.tab_strip_order.pinned_widths.is_empty());
+    }
+
+    #[test]
+    fn a_pinned_editor_is_restored_pinned_and_older_files_load_unpinned() {
+        let mut strip = strip();
+        let query = strip.query();
+        strip.app.set_strip_tab_pinned(query, true);
+        let mut storage = MemoryStorage::default();
+        eframe::App::save(&mut strip.app, &mut storage);
+        let prefs: Preferences = eframe::get_value(&storage, "workspace").unwrap();
+        assert!(prefs.documents[0].tab_pinned);
+        let mut restored = Rustable::with_optional_connection(&strip.ctx, prefs, None, None);
+        assert!(restored.tabs[0].open && restored.tabs[0].tab_pinned);
+        assert_eq!(
+            restored
+                .strip_tabs()
+                .into_iter()
+                .filter(|tab| restored.strip_tab_pinned(*tab))
+                .count(),
+            1
+        );
+
+        // Closing unpins, and an unpinned editor writes the file as before.
+        restored.pending = None;
+        restored.close_tab(0);
+        assert!(!restored.tabs[0].tab_pinned);
+        eframe::App::save(&mut restored, &mut storage);
+        assert!(
+            !storage
+                .get_string("workspace")
+                .unwrap()
+                .contains("tab_pinned")
+        );
+
+        storage.set_string("workspace", "(documents:[(sql:\"SELECT 7;\")])".into());
+        let prefs: Preferences = eframe::get_value(&storage, "workspace").unwrap();
+        assert!(!prefs.documents[0].tab_pinned);
+        let legacy = Rustable::with_optional_connection(&strip.ctx, prefs, None, None);
+        assert_eq!(legacy.tabs[0].sql, "SELECT 7;");
+        assert!(!legacy.tabs[0].tab_pinned);
+    }
+}

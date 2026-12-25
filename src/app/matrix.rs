@@ -2,8 +2,6 @@
 use super::*;
 use serde_json::{Value as Json, json};
 
-pub(super) const TOOLBAR_BUTTON_WIDTH: f32 = 32.0;
-
 impl Rustable {
     #[cfg(feature = "qa")]
     pub(crate) fn matrix_capture_ready(&self) -> bool {
@@ -341,48 +339,65 @@ impl Rustable {
         })
     }
 
-    pub(super) fn matrix_toolbar(&mut self, ui: &mut egui::Ui) {
-        let Some(bridge) = &self.matrix else { return };
+    /// The AI items of the toolbar's Settings menu. Returns false, drawing
+    /// nothing, where this workspace has no AI control.
+    pub(super) fn matrix_menu_section(&mut self, ui: &mut egui::Ui) -> bool {
+        let Some(bridge) = &self.matrix else {
+            return false;
+        };
         let enabled = bridge.enabled;
-        let demo = bridge.demo;
-        let response = ui
-            .add(
-                egui::Button::new(egui::RichText::new("AI").strong())
-                    .selected(enabled)
-                    .min_size(egui::vec2(TOOLBAR_BUTTON_WIDTH, 28.0)),
-            )
-            .on_hover_text(if enabled {
-                "AI controls · access enabled"
-            } else {
-                "AI controls · access paused"
-            });
-        egui::Popup::menu(&response).show(|ui| {
-            ui.set_min_width(220.0);
-            ui.strong(if demo { "AI workspace · demo" } else { "AI workspace" });
-            ui.label(if enabled { "Ready for AI requests" } else { "You have control" });
-            ui.weak(if self.safe_mode_active() { "Safe mode on" } else { "Connection allows writes" });
-            ui.separator();
-            if self.matrix_connection_button(ui) { ui.close(); }
-            if enabled {
-                if ui.button("Pause AI access").clicked() { self.pause_matrix(false); ui.close(); }
-            } else if ui.add_enabled(self.matrix_enable_blocker().is_none(),egui::Button::new("Enable AI control"))
-                .on_hover_text("Allow the connected MCP client to read and edit SQL tabs and run SQL using this connection’s privileges. Safe mode and confirmations still apply.").clicked() {
+        ui.weak(if bridge.demo { "AI · demo" } else { "AI" });
+        // Turning AI control off is always allowed; only turning it on can be blocked.
+        let blocker = if enabled {
+            None
+        } else {
+            self.matrix_enable_blocker()
+        };
+        let mut on = enabled;
+        let toggle = ui
+            .add_enabled(blocker.is_none(), egui::Checkbox::new(&mut on, "Enable AI control"))
+            .on_hover_text("Allow the connected MCP client to read and edit SQL tabs and run SQL using this connection’s privileges. Safe mode and confirmations still apply.");
+        let toggle = match blocker {
+            Some(reason) => toggle.on_disabled_hover_text(reason),
+            None => toggle,
+        };
+        if toggle.changed() {
+            if on {
                 self.enable_matrix();
+            } else {
+                self.pause_matrix(false);
+            }
+            ui.close();
+        }
+        if self.matrix_connection_button(ui) {
+            ui.close();
+        }
+        if let Some(edit) = self.matrix.as_ref().and_then(|b| b.edit.as_ref()) {
+            let id = edit.id;
+            let can_undo = !edit.conflict && self.pending.is_none();
+            ui.separator();
+            ui.weak(if edit.conflict {
+                "Your changes preserved"
+            } else if edit.finished {
+                "Last AI edit complete"
+            } else {
+                "Last AI edit stopped"
+            });
+            if ui
+                .add_enabled(can_undo, egui::Button::new("Undo AI edit"))
+                .clicked()
+            {
+                let mut bridge = self.matrix.take().unwrap();
+                let _ = self.continue_matrix_edit(
+                    &mut bridge,
+                    "revert_query_edit",
+                    &json!({"edit_id":id}),
+                );
+                self.matrix = Some(bridge);
                 ui.close();
             }
-            if let Some(edit)=self.matrix.as_ref().and_then(|b|b.edit.as_ref()) {
-                let id=edit.id;
-                let can_undo=!edit.conflict && self.pending.is_none();
-                ui.separator();
-                ui.weak(if edit.conflict { "Your changes preserved" } else if edit.finished { "Last AI edit complete" } else { "Last AI edit stopped" });
-                if ui.add_enabled(can_undo,egui::Button::new("Undo AI edit")).clicked() {
-                    let mut bridge=self.matrix.take().unwrap();
-                    let _=self.continue_matrix_edit(&mut bridge,"revert_query_edit",&json!({"edit_id":id}));
-                    self.matrix=Some(bridge);
-                    ui.close();
-                }
-            }
-        });
+        }
+        true
     }
 
     fn matrix_working_input(&mut self, ctx: &egui::Context) {
@@ -830,21 +845,45 @@ mod tests {
                         .add_group("Saved databases".into())
                         .unwrap();
                 }
-                for frame in 0..4 {
+                // Both keep the entry in the menu of their Settings button.
+                let frames = 7;
+                for frame in 0..frames {
+                    let mut events = vec![];
+                    if (3..5).contains(&frame) {
+                        let pos = ctx
+                            .data(|data| {
+                                data.get_temp::<egui::Rect>(egui::Id::new(
+                                    "connection-settings-button",
+                                ))
+                            })
+                            .expect("Settings button is shown")
+                            .center();
+                        events = vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed: frame == 3,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ];
+                    }
                     let output = ctx.run(
                         egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(
                                 egui::Pos2::ZERO,
                                 egui::vec2(width, 560.0),
                             )),
-                            time: Some(frame as f64),
+                            // Quick enough for the press and release to be one click.
+                            time: Some(frame as f64 * 0.1),
+                            events,
                             ..Default::default()
                         },
                         |ctx| {
                             app.render_launcher(ctx);
                         },
                     );
-                    if frame == 3 {
+                    if frame == frames - 1 {
                         let rect = output
                             .shapes
                             .iter()

@@ -92,6 +92,19 @@ def compare(base_runs, head_runs):
     return result
 
 
+def one_window_suite(workspace_tabs, connection_list):
+    """Comparisons added with the one-window layout. Either flag alone replaces the
+    default suite; given together, both are compared in the same run."""
+    benchmarks, expected = (), set()
+    if workspace_tabs:
+        benchmarks += ('workspace_tab_strip_frame_benchmark',)
+        expected.update(f'tabs/strip/{count}/{mode}' for count in (8, 300) for mode in ('idle', 'switch'))
+    if connection_list:
+        benchmarks += ('connection_list_frame_benchmark',)
+        expected.update(f'connections/list/{count}/{phase}' for count in (20, 200, 2000) for phase in ('idle', 'scroll', 'search'))
+    return benchmarks, expected
+
+
 def run(command, cwd, **kwargs):
     return subprocess.run(command, cwd=cwd, check=True, text=True, **kwargs)
 
@@ -153,6 +166,7 @@ def main():
     parser.add_argument('--structure', action='store_true', help='Compare only identical Structure content/search/scroll workloads on both revisions')
     parser.add_argument('--csv-preview', action='store_true', help='Include identical CSV mapping/scrolling workloads on both revisions')
     parser.add_argument('--native-clicks', action='store_true', help='Compare shared editor and connection-list click input, including after idle')
+    parser.add_argument('--connection-list', action='store_true', help='Compare only the saved-connection list idle, scrolling and searching with 20, 200 and 2,000 connections; combines with --workspace-tabs')
     parser.add_argument('--query-protection', action='store_true', help='Compare query confirmation, password entry and protection settings')
     parser.add_argument('--pending-rows', action='store_true', help='Compare pending-row rendering and reediting with the identical fixture')
     parser.add_argument('--grid-selection', action='store_true', help='Compare Select All and row-tail-click CPU with identical grid input')
@@ -173,7 +187,9 @@ def main():
     parser.add_argument('--postgres-connections', action='store_true', help='Compare only the PostgreSQL connection form at two sizes')
     parser.add_argument('--connection-activity', action='store_true', help='Compare only idle and busy connection toolbar CPU rendering')
     parser.add_argument('--matrix-connector', action='store_true', help='Compare the MCP setup dialog including copy feedback and idle resume')
+    parser.add_argument('--workspace-tabs', action='store_true', help='Compare only the workspace with 8 and 300 open tabs, idle and switching; also records the candidate-only all-tabs list; combines with --connection-list')
     parser.add_argument('--redis-tls', action='store_true', help='Compare existing standalone, Cluster, Sentinel and expanded Redis security forms')
+    parser.add_argument('--connection-shell', action='store_true', help='Also record the one-window strip, switcher and connection-switching workloads on the candidate')
     parser.add_argument('--base', required=True, help='Git revision to compare against')
     parser.add_argument('--output', default='target/ui-performance')
     parser.add_argument('--runs', type=int, default=5)
@@ -186,6 +202,10 @@ def main():
         BENCHMARKS = ('shared_click_frame_benchmark',)
         EXPECTED.clear()
         EXPECTED.update(('click/editor', 'click/connections'))
+    if args.workspace_tabs or args.connection_list:
+        BENCHMARKS, expected = one_window_suite(args.workspace_tabs, args.connection_list)
+        EXPECTED.clear()
+        EXPECTED.update(expected)
     if args.query_protection:
         BENCHMARKS = ('protection_interaction_frame_benchmark',)
         EXPECTED.clear()
@@ -326,6 +346,15 @@ def main():
                     source.write_text(text.replace('include!("redis_connection_benchmark.rs");', 'include!("redis_connection_benchmark.rs");\n    include!("click_benchmark.rs");', 1))
                 metadata['native_click_fixture'] = fixture.read_text()
                 (logs / 'environment.json').write_text(json.dumps(metadata, indent=2))
+            if args.connection_list:
+                fixture = root / 'src' / 'connection_list_benchmark.rs'
+                shutil.copy2(fixture, base_path / 'src' / fixture.name)
+                source = base_path / 'src' / 'connections.rs'
+                text = source.read_text()
+                if 'include!("connection_list_benchmark.rs");' not in text:
+                    source.write_text(text.replace('include!("redis_connection_benchmark.rs");', 'include!("redis_connection_benchmark.rs");\n    include!("connection_list_benchmark.rs");', 1))
+                metadata['connection_list_fixture'] = fixture.read_text()
+                (logs / 'environment.json').write_text(json.dumps(metadata, indent=2))
             if args.connection_activity:
                 fixture = root / 'src' / 'connection_activity_benchmark.rs'
                 fixture_text = fixture.read_text()
@@ -341,6 +370,16 @@ def main():
                 if 'include!("connection_activity_benchmark.rs");' not in text:
                     source.write_text(text.replace('mod interaction_tests {', 'mod interaction_tests {\n    include!("connection_activity_benchmark.rs");', 1))
                 metadata['connection_activity_fixture'] = fixture.read_text()
+                (logs / 'environment.json').write_text(json.dumps(metadata, indent=2))
+            if args.workspace_tabs:
+                fixture = root / 'src' / 'workspace_tabs_benchmark.rs'
+                shutil.copy2(fixture, base_path / 'src' / fixture.name)
+                source = base_path / 'src' / 'app.rs'
+                text = source.read_text()
+                if 'include!("workspace_tabs_benchmark.rs");' not in text:
+                    source.write_text(text.replace('mod interaction_tests {', 'mod interaction_tests {\n    include!("workspace_tabs_benchmark.rs");', 1))
+                metadata['workspace_tabs_fixture'] = fixture.read_text()
+                metadata['workspace_tabs_scope'] = 'Identical fixture on both revisions: the whole table workspace with 8 or 300 kept, loaded, empty table tabs at 1280x760, idle and switching to another tab every fourth frame. 20 warmups/160 samples, synthetic 30-second idle jump. A base without the scrolling strip draws all 300 tabs at their shrunken width. CPU layout+tessellation, not presentation.'
                 (logs / 'environment.json').write_text(json.dumps(metadata, indent=2))
             if args.pending_rows:
                 fixture = root / 'src' / 'insert_row_benchmark.rs'
@@ -520,6 +559,19 @@ def main():
                         raise ValueError('missing forwarded TLS workloads')
                     absolute.append(parsed)
                 (logs / 'forwarded-tls-new-workload.json').write_text(json.dumps(dict(scope='Candidate-only unverified TLS and local-forward scrolling/after-idle workloads; no equivalent baseline controls', runs=absolute), indent=2))
+            if args.workspace_tabs:
+                # The all-tabs list does not exist in a base without the scrolling
+                # strip. Record absolute release costs, not a comparison.
+                absolute = []
+                for index in range(args.runs):
+                    result = run([str(head_binary), 'workspace_tab_list_frame_benchmark', '--ignored', '--nocapture', '--test-threads=1'], root, capture_output=True)
+                    output = result.stdout + result.stderr
+                    (logs / f'head-tab-list-{index}.log').write_text(output)
+                    parsed = parse_output(output)
+                    if set(parsed) != {'tabs/list/300'}:
+                        raise ValueError('missing all-tabs list workload')
+                    absolute.append(parsed)
+                (logs / 'tab-list-new-workload.json').write_text(json.dumps(dict(scope='Candidate-only all-tabs list with 300 tabs: opening, wheel scrolling and the first frame after idle; no pre-existing feature comparison', runs=absolute), indent=2))
             if args.redis_editing:
                 # This interaction did not exist in the base. Record absolute
                 # release costs, not a misleading comparison with one old row.
@@ -555,6 +607,21 @@ def main():
                         raise ValueError('missing pending-row keyboard workload')
                     absolute.append(parsed)
                 (logs / 'pending-navigation-new-workload.json').write_text(json.dumps(dict(scope='Candidate-only pending-row arrows, Enter, Escape and first navigation after idle; baseline cannot complete this interaction', runs=absolute), indent=2))
+            if args.connection_shell:
+                # One window with a strip and a switcher does not exist before the
+                # one-window layout. Record absolute costs, not a comparison.
+                expected = {f'shell/{view}/{size}' for view in ('strip', 'switcher') for size in ('2-open/30-saved', '12-open/210-saved')}
+                expected |= {'shell/window/1-connections/idle', 'shell/window/8-connections/idle', 'shell/window/8-connections/switch'}
+                absolute = []
+                for index in range(args.runs):
+                    result = run([str(head_binary), 'connection_shell_frame_benchmark', '--ignored', '--nocapture', '--test-threads=1'], root, capture_output=True)
+                    output = result.stdout + result.stderr
+                    (logs / f'head-connection-shell-{index}.log').write_text(output)
+                    parsed = parse_output(output)
+                    if set(parsed) != expected:
+                        raise ValueError('missing connection shell workloads')
+                    absolute.append(parsed)
+                (logs / 'connection-shell-new-workload.json').write_text(json.dumps(dict(scope='Candidate-only connection strip, switcher and whole-window frames with one and eight in-memory connections, including the first frame after a 30-second idle; no equivalent baseline interaction', runs=absolute), indent=2))
             comparisons = compare(base_runs, head_runs)
             report = dict(environment=metadata, base_runs=base_runs, head_runs=head_runs, comparisons=comparisons)
             (logs / 'results.json').write_text(json.dumps(report, indent=2))

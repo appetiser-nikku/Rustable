@@ -1,6 +1,8 @@
 # Importing TablePlus connections
 
-In the native connection manager, choose **Import from TablePlus…**, select a
+In the native connection manager, open **New** at the bottom of the connection
+list and choose **Import… → From TablePlus…**. With no saved connections yet, the
+welcome screen has the same entry under **Import…**. Select a
 `.tableplusconnection` file, and enter its export password. Review the connections
 and notices, select the entries to keep, then choose **Import selected**.
 Nothing connects automatically. The current connection form is preserved.

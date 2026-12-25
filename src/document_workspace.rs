@@ -217,7 +217,9 @@ impl Workspace {
             self.error = Some("Connection worker unavailable. Reconnect to continue.".into());
         }
     }
-    fn poll(&mut self) {
+    /// Read worker replies. `show()` calls this; so does the window for a
+    /// workspace that is not on screen. It never asks for another frame.
+    pub(crate) fn poll(&mut self) {
         // At most one result is admitted per frame; the worker queue is bounded too.
         let Some(worker) = self.worker.as_ref() else {
             return;

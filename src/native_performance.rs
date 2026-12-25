@@ -48,11 +48,12 @@ impl Profile {
             .extend(tabs.iter().map(|(_, grid)| Arc::downgrade(grid)));
         let id = egui::ViewportId::from_hash_of(("native-profile", self.sessions.next_id));
         self.sessions.next_id += 1;
+        // The newest fixture is the one on screen, as a newly opened connection is.
+        self.sessions.active = Some(id);
         self.sessions.windows.push(SessionWindow {
             id,
             title: "Disposable performance fixture".into(),
-            size_key: None,
-            initial_size: [1280.0, 820.0],
+            profile: None,
             request: None,
             app: Some(Box::new(Rustable::native_profile_workspace(ctx, tabs))),
             parked: Vec::new(),
@@ -78,7 +79,7 @@ impl eframe::App for Profile {
                         self.leases
                             .extend(tabs.iter().map(|(_, grid)| Arc::downgrade(grid)));
                         window.app.as_mut().unwrap().native_profile_load(tabs);
-                        ctx.request_repaint_of(window.id);
+                        ctx.request_repaint();
                     } else {
                         self.add_window(ctx, tabs);
                     }
@@ -89,7 +90,7 @@ impl eframe::App for Profile {
                         .extend(tabs.iter().map(|(_, grid)| Arc::downgrade(grid)));
                     let window = self.sessions.windows.first_mut().unwrap();
                     window.app.as_mut().unwrap().native_profile_load(tabs);
-                    ctx.request_repaint_of(window.id);
+                    ctx.request_repaint();
                 }
                 "close-tabs" | "close-last" => {
                     let window = self.sessions.windows.first_mut().unwrap();
@@ -98,7 +99,7 @@ impl eframe::App for Profile {
                         .as_mut()
                         .unwrap()
                         .native_profile_close_tabs(usize::from(command.name == "close-tabs"));
-                    ctx.request_repaint_of(window.id);
+                    ctx.request_repaint();
                 }
                 "three-windows" => {
                     for tabs in command.tabs {
@@ -209,13 +210,17 @@ pub(crate) fn run() -> eframe::Result {
                 next_id: 1,
                 #[cfg(unix)]
                 matrix: None,
-                launcher_hidden: false,
+                active: None,
+                manager_open: false,
+                strip_icons_only: false,
+                switcher: None,
+                opening: None,
+                close_source: None,
                 quitting: false,
                 close_confirmation: None,
                 native_menu_installed: false,
-                migrate_launcher_size: false,
+                fit_window: false,
                 update_save_error: None,
-                window_sizes: Default::default(),
             };
             Ok(Box::new(Profile {
                 sessions,

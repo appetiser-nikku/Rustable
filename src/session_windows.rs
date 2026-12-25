@@ -1,4 +1,9 @@
-//! Native session windows. Only the root owns saved connection metadata/storage.
+//! Open connections share the one native window. Only the root owns saved
+//! connection metadata/storage.
+#[path = "connection_strip.rs"]
+mod connection_strip;
+#[path = "connection_switcher.rs"]
+mod connection_switcher;
 #[cfg(unix)]
 #[path = "matrix_windows.rs"]
 mod matrix_windows;
@@ -7,7 +12,11 @@ use eframe::egui;
 use std::path::PathBuf;
 
 const LAUNCHER_SIZE_MIGRATION: &str = "native-launcher-size-v1";
-pub const LAUNCHER_SIZE: egui::Vec2 = egui::vec2(960.0, 860.0);
+const STRIP_ICONS_ONLY: &str = "connection-strip-icons-only";
+/// The window's size the first time it opens. It holds the workspaces now, not
+/// only the launcher it is named after.
+pub const LAUNCHER_SIZE: egui::Vec2 = egui::vec2(1280.0, 820.0);
+pub const MIN_WINDOW_SIZE: egui::Vec2 = egui::vec2(960.0, 640.0);
 
 pub enum WindowConnection {
     #[cfg(any(feature = "qa", test))]
@@ -81,12 +90,41 @@ enum CloseAction {
     Quit,
     Window(egui::ViewportId),
     Database(egui::ViewportId, usize),
+    Reconnect(egui::ViewportId),
 }
 
+/// Who asked the window to close. The request itself arrives one frame later and
+/// looks the same as the user closing the app.
 #[derive(Clone, Copy)]
-struct CloseConfirmation {
-    action: CloseAction,
-    host: egui::ViewportId,
+enum CloseSource {
+    Connection(egui::ViewportId),
+    Manager,
+}
+
+/// A saved connection on its way to opening; its saved password loads off-thread.
+#[derive(Clone, Copy)]
+struct Opening {
+    profile: crate::connection_profiles::ProfileId,
+    /// Reconnect: the open connection whose place the new session takes.
+    replace: Option<egui::ViewportId>,
+}
+
+fn close_commands(ctx: &egui::Context) -> usize {
+    ctx.viewport(|viewport| {
+        viewport
+            .commands
+            .iter()
+            .filter(|command| matches!(command, egui::ViewportCommand::Close))
+            .count()
+    })
+}
+
+fn surrender_focus(ctx: &egui::Context) {
+    ctx.memory_mut(|memory| {
+        if let Some(id) = memory.focused() {
+            memory.surrender_focus(id);
+        }
+    });
 }
 
 pub(crate) fn close_confirmation_open(ctx: &egui::Context) -> bool {
@@ -96,6 +134,21 @@ pub(crate) fn close_confirmation_open(ctx: &egui::Context) -> bool {
         data.get_temp::<bool>(key).unwrap_or(false)
             || data.get_temp::<bool>(table_key).unwrap_or(false)
     })
+}
+
+/// The width a workspace has to lay itself out in: the window's, less the strip
+/// of open connections. Where nothing hosts the workspace it is the window's own.
+pub(crate) fn workspace_width(ctx: &egui::Context) -> f32 {
+    let key = egui::Id::new((ctx.viewport_id(), "workspace-width"));
+    ctx.data(|data| data.get_temp::<f32>(key))
+        .unwrap_or_else(|| ctx.content_rect().width())
+}
+
+/// Call once the strip is drawn, before any workspace or the manager.
+fn set_workspace_width(ctx: &egui::Context) {
+    let key = egui::Id::new((ctx.viewport_id(), "workspace-width"));
+    let width = ctx.available_rect().width();
+    ctx.data_mut(|data| data.insert_temp(key, width));
 }
 
 fn set_close_confirmation_open(ctx: &egui::Context, open: bool) {
@@ -111,9 +164,10 @@ fn close_confirmation(
     discard_confirmation(
         ctx,
         match action {
-            CloseAction::Quit => "Discard changes in all windows and quit?",
-            CloseAction::Window(_) => "Discard changes and close this window?",
+            CloseAction::Quit => "Discard changes in all connections and quit?",
+            CloseAction::Window(_) => "Discard changes and close this connection?",
             CloseAction::Database(_, _) => "Discard changes and close this database?",
+            CloseAction::Reconnect(_) => "Discard changes and reconnect?",
         },
         work_blocked,
     )
@@ -179,11 +233,13 @@ pub(crate) fn discard_confirmation(
     answer
 }
 
+/// One open connection. It no longer has a native window of its own; `id` is only
+/// its stable key.
 struct SessionWindow {
     id: egui::ViewportId,
     title: String,
-    size_key: Option<String>,
-    initial_size: [f32; 2],
+    /// The saved profile it was asked for, known before the connection is made.
+    profile: Option<crate::connection_profiles::ProfileId>,
     request: Option<WindowRequest>,
     app: Option<Box<Rustable>>,
     parked: Vec<Box<Rustable>>,
@@ -193,29 +249,36 @@ struct SessionWindow {
 }
 
 impl SessionWindow {
-    fn viewport_builder(&self) -> egui::ViewportBuilder {
-        // Keep the creation size stable. Feeding observed sizes back into this
-        // builder emits InnerSize commands and can fight native resize/DPI events.
-        crate::with_desktop_app_id(
-            egui::ViewportBuilder::default()
-                .with_title("Rustable")
-                .with_inner_size(self.initial_size)
-                .with_min_inner_size([960.0, 640.0]),
-        )
+    /// Known while connecting and after a failure too, so the tile sits in its
+    /// group from the start and can still be edited.
+    fn profile_id(&self) -> Option<crate::connection_profiles::ProfileId> {
+        self.app
+            .as_ref()
+            .and_then(|app| app.workspace_profile_id())
+            .or(self.profile)
     }
 
-    fn remember_size(
-        &self,
-        size: egui::Vec2,
-        saved: &mut std::collections::HashMap<String, [f32; 2]>,
-    ) {
-        if size.is_finite()
-            && size.x >= 960.0
-            && size.y >= 640.0
-            && let Some(key) = &self.size_key
-        {
-            saved.insert(key.clone(), [size.x, size.y]);
-        }
+    /// The workspace says when its connect failed. The specialized browsers connect
+    /// on their own and have no such message.
+    fn failed(&self) -> bool {
+        self.request.is_none()
+            && self.app.as_ref().is_some_and(|app| {
+                app.connection_unreachable()
+                    || (!app.has_query_tabs() && !app.has_connection() && !app.close_work_blocked())
+            })
+    }
+
+    /// Failed with nothing running: a new request may take its place.
+    fn replaceable(&self) -> bool {
+        self.failed() && !self.close_blocked()
+    }
+
+    fn apps(&self) -> impl Iterator<Item = &Rustable> {
+        self.app.iter().chain(self.parked.iter()).map(Box::as_ref)
+    }
+
+    fn close_blocked(&self) -> bool {
+        self.request.is_some() || self.apps().any(Rustable::close_blocked)
     }
 
     fn switch_workspace(&mut self, index: usize) {
@@ -281,13 +344,21 @@ pub struct SessionWindows {
     root: Rustable,
     windows: Vec<SessionWindow>,
     next_id: u64,
-    launcher_hidden: bool,
+    /// The connection whose workspace fills the window, or returns to it when the
+    /// manager steps aside. `None` only while no connection is open.
+    active: Option<egui::ViewportId>,
+    /// The manager has the main area although connections are open.
+    manager_open: bool,
+    strip_icons_only: bool,
+    switcher: Option<connection_switcher::Switcher>,
+    opening: Option<Opening>,
+    close_source: Option<CloseSource>,
     quitting: bool,
-    close_confirmation: Option<CloseConfirmation>,
+    close_confirmation: Option<CloseAction>,
     native_menu_installed: bool,
-    migrate_launcher_size: bool,
+    /// Once per launch, on the first frame.
+    fit_window: bool,
     update_save_error: Option<String>,
-    window_sizes: std::collections::HashMap<String, [f32; 2]>,
 }
 impl SessionWindows {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -298,59 +369,466 @@ impl SessionWindows {
             matrix: None,
             #[cfg(not(target_arch = "wasm32"))]
             crash_prompt: crate::crash_log::CrashPrompt::load(),
-            window_sizes: cc
+            strip_icons_only: cc
                 .storage
-                .and_then(|storage| eframe::get_value(storage, "connection-window-sizes"))
+                .and_then(|storage| eframe::get_value(storage, STRIP_ICONS_ONLY))
                 .unwrap_or_default(),
             root: Rustable::new(cc),
             windows: Vec::new(),
             next_id: 1,
-            launcher_hidden: false,
+            active: None,
+            manager_open: false,
+            switcher: None,
+            opening: None,
+            close_source: None,
             quitting: false,
             close_confirmation: None,
             native_menu_installed: false,
             update_save_error: None,
-            migrate_launcher_size: cc.storage.is_none_or(|storage| {
-                storage.get_string(LAUNCHER_SIZE_MIGRATION).as_deref() != Some("done")
-            }),
+            fit_window: true,
         }
     }
-    fn collect_requests(&mut self) -> Option<egui::ViewportId> {
+
+    /// The connection on screen, unless the manager has the main area.
+    fn showing(&self) -> Option<egui::ViewportId> {
+        if self.manager_open {
+            return None;
+        }
+        self.active.filter(|id| {
+            self.windows
+                .iter()
+                .any(|window| window.id == *id && !window.closed)
+        })
+    }
+
+    /// Only the workspace on screen stays under AI control, as with parked databases.
+    fn leave_showing(&mut self, ctx: &egui::Context) {
+        let showing = self.showing();
+        #[allow(unused_variables)]
+        if let Some(app) = self
+            .windows
+            .iter_mut()
+            .find(|window| Some(window.id) == showing)
+            .and_then(|window| window.app.as_mut())
+        {
+            surrender_focus(ctx);
+            #[cfg(unix)]
+            app.pause_matrix(false);
+        }
+    }
+
+    fn activate(&mut self, ctx: &egui::Context, id: egui::ViewportId) {
+        if self.showing() != Some(id) {
+            self.leave_showing(ctx);
+        }
+        self.active = Some(id);
+        self.manager_open = false;
+        ctx.request_repaint();
+    }
+
+    /// Show the manager in the main area; the strip stays, and a tile leads back.
+    fn open_manager(&mut self, ctx: &egui::Context) {
+        self.leave_showing(ctx);
+        self.manager_open = true;
+        self.root.open_connection_manager();
+        ctx.request_repaint();
+    }
+
+    /// Open connections in the strip's order, which follows the manager list's.
+    fn tiles(&mut self) -> Vec<connection_strip::Tile> {
+        let order = self.root.connection_list_sections();
+        connection_strip::tiles(&self.windows, self.root.saved_connections(), &order)
+    }
+
+    fn open_switcher(&mut self) {
+        if self.switcher.is_some() || self.close_confirmation.is_some() {
+            return;
+        }
+        let selected = self
+            .tiles()
+            .iter()
+            .position(|tile| Some(tile.id) == self.active)
+            .unwrap_or(0);
+        self.switcher = Some(connection_switcher::Switcher::new(selected));
+    }
+
+    fn settle_active(&mut self) {
+        if !self
+            .windows
+            .iter()
+            .any(|window| Some(window.id) == self.active)
+        {
+            self.active = self.tiles().first().map(|tile| tile.id);
+        }
+        if self.windows.is_empty() {
+            self.manager_open = false;
+        }
+    }
+
+    /// What the strip draws of each connection's progress: how many are connected
+    /// and how many are still working.
+    fn strip_progress(&self) -> (usize, usize) {
+        self.windows
+            .iter()
+            .filter_map(|window| window.app.as_ref())
+            .fold((0, 0), |(connected, busy), app| {
+                (
+                    connected + usize::from(app.has_connection()),
+                    busy + usize::from(app.close_work_blocked()),
+                )
+            })
+    }
+
+    /// Every connection starts as soon as it is asked for, on screen or not.
+    fn start_requests(&mut self, ctx: &egui::Context) {
+        for window in &mut self.windows {
+            if let Some(request) = window.request.take() {
+                window.app = Some(Box::new(self.root.new_window(ctx, request)));
+            }
+        }
+    }
+
+    /// Where a new connection goes so that its group's tiles follow the saved list.
+    fn insert_index(&self, profile: Option<crate::connection_profiles::ProfileId>) -> usize {
+        let saved = self.root.saved_connections();
+        let place = |id: Option<crate::connection_profiles::ProfileId>| {
+            let index = saved
+                .profiles
+                .iter()
+                .position(|profile| Some(profile.id) == id)?;
+            Some((saved.profiles[index].group, index))
+        };
+        let Some((group, order)) = place(profile) else {
+            return self.windows.len();
+        };
+        self.windows
+            .iter()
+            .position(|window| match place(window.profile_id()) {
+                Some((other_group, other_order)) => other_group == group && other_order > order,
+                None => group.is_none(),
+            })
+            .unwrap_or(self.windows.len())
+    }
+
+    fn collect_requests(
+        &mut self,
+        mut replace: Option<(crate::connection_profiles::ProfileId, egui::ViewportId)>,
+    ) -> Option<egui::ViewportId> {
         let requests = self.root.take_window_requests();
         let mut opened = None;
         for request in requests {
+            let profile = request.identity.as_ref().map(|identity| identity.id);
+            let reconnect = replace
+                .take_if(|(expected, _)| Some(*expected) == profile)
+                .map(|(_, id)| id);
+            // A saved connection has one tile. Asking for it again shows that tile,
+            // also while it is still connecting. One that failed takes the new
+            // request instead, so settings edited since then apply.
+            let existing = profile
+                .and_then(|profile| {
+                    self.windows
+                        .iter()
+                        .find(|window| !window.closed && window.profile_id() == Some(profile))
+                })
+                .map(|window| (window.id, window.replaceable()));
+            let take_over = reconnect.or(existing.and_then(|(id, failed)| failed.then_some(id)));
+            if let Some(id) = take_over {
+                // The tile and its place are kept. SQL drafts pass through the root,
+                // as they do when a connection is closed and opened again.
+                if let Some(window) = self
+                    .windows
+                    .iter_mut()
+                    .find(|window| window.id == id && !window.closed && !window.close_blocked())
+                {
+                    for app in window.app.take().into_iter().chain(window.parked.drain(..)) {
+                        self.root.archive_window(*app);
+                    }
+                    window.active_slot = 0;
+                    window.connected = false;
+                    window.title = request.title.clone();
+                    window.profile = profile;
+                    window.request = Some(request);
+                    opened = Some(id);
+                }
+                continue;
+            }
+            if let Some((id, _)) = existing {
+                opened = Some(id);
+                continue;
+            }
             let id = egui::ViewportId::from_hash_of(("database-session", self.next_id));
             self.next_id += 1;
             opened = Some(id);
-            self.windows.push(SessionWindow {
-                id,
-                initial_size: request
-                    .draft_scope()
-                    .and_then(|key| self.window_sizes.get(&key).copied())
-                    .unwrap_or([1280.0, 820.0]),
-                size_key: request.draft_scope(),
-                title: request.title.clone(),
-                request: Some(request),
-                app: None,
-                parked: Vec::new(),
-                active_slot: 0,
-                closed: false,
-                connected: false,
-            });
+            let index = self.insert_index(profile);
+            self.windows.insert(
+                index,
+                SessionWindow {
+                    id,
+                    title: request.title.clone(),
+                    profile,
+                    request: Some(request),
+                    app: None,
+                    parked: Vec::new(),
+                    active_slot: 0,
+                    closed: false,
+                    connected: false,
+                },
+            );
         }
         opened
     }
-    fn hand_off_launcher(&mut self, ctx: &egui::Context) {
-        // Immediate child viewports redirect redraws through the root viewport.
-        // On Windows a hidden root cannot receive the WM_PAINT needed to drive
-        // those frames, leaving the child frozen before worker replies are polled.
-        // Keep the launcher visible behind the focused session on Windows until
-        // session windows have independent (deferred) render callbacks.
-        self.launcher_hidden = !cfg!(target_os = "windows");
-        ctx.send_viewport_cmd_to(
-            egui::ViewportId::ROOT,
-            egui::ViewportCommand::Visible(!self.launcher_hidden),
-        );
+
+    /// Open a saved connection without going through the manager. When the root
+    /// cannot (an unsaved form, a removed profile) the manager comes up to say why.
+    fn begin_opening(
+        &mut self,
+        ctx: &egui::Context,
+        profile: crate::connection_profiles::ProfileId,
+        replace: Option<egui::ViewportId>,
+    ) {
+        match self.root.select_saved_connection(profile) {
+            Ok(()) => self.opening = Some(Opening { profile, replace }),
+            Err(_) => self.open_manager(ctx),
+        }
+    }
+
+    /// Ask the root for the connection until its password has loaded and the
+    /// request is queued. Returns the connection a reconnect replaces.
+    fn drive_opening(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<(crate::connection_profiles::ProfileId, egui::ViewportId)> {
+        let opening = self.opening.take()?;
+        match self.root.open_selected_connection(opening.profile) {
+            Ok(true) => return opening.replace.map(|id| (opening.profile, id)),
+            Ok(false) => {
+                self.opening = Some(opening);
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            // The manager says why: a password that could not be read, invalid settings.
+            Err(_) => self.open_manager(ctx),
+        }
+        None
+    }
+
+    /// Close each connection that can close. The first that cannot comes on screen
+    /// with the usual confirmation; any others that cannot stay open.
+    fn request_close(&mut self, ctx: &egui::Context, ids: &[egui::ViewportId]) {
+        let mut blocked = None;
+        for window in &mut self.windows {
+            if !ids.contains(&window.id) {
+                continue;
+            }
+            if window.close_blocked() {
+                blocked.get_or_insert(window.id);
+            } else {
+                window.closed = true;
+            }
+        }
+        if let Some(id) = blocked
+            && self.close_confirmation.is_none()
+        {
+            self.activate(ctx, id);
+            self.close_confirmation = Some(CloseAction::Window(id));
+        }
+    }
+
+    /// Open the saved connection again in the same place, from its profile as it
+    /// is saved now. There is no in-place reconnect yet, so this follows the rules
+    /// for closing. A failed connection with no saved profile has nothing to open
+    /// again: its workspace sends the same connect.
+    fn request_reconnect(&mut self, ctx: &egui::Context, id: egui::ViewportId) {
+        let Some(window) = self.windows.iter_mut().find(|window| window.id == id) else {
+            return;
+        };
+        let blocked = window.close_blocked();
+        let saved = self.root.saved_connections();
+        let profile = window
+            .profile_id()
+            .filter(|profile| saved.profile(*profile).is_some());
+        match profile {
+            Some(profile) if !blocked => self.begin_opening(ctx, profile, Some(id)),
+            Some(_) => {
+                if self.close_confirmation.is_none() {
+                    self.activate(ctx, id);
+                    self.close_confirmation = Some(CloseAction::Reconnect(id));
+                }
+            }
+            None => {
+                if let Some(app) = window
+                    .app
+                    .as_mut()
+                    .filter(|app| !blocked && app.connection_unreachable())
+                {
+                    app.retry_connect();
+                }
+                self.activate(ctx, id);
+            }
+        }
+    }
+
+    /// Show the manager on this connection's saved profile.
+    fn edit_connection(&mut self, ctx: &egui::Context, id: egui::ViewportId) {
+        let profile = self
+            .windows
+            .iter()
+            .find(|window| window.id == id)
+            .and_then(SessionWindow::profile_id);
+        self.root.select_manager_profile(profile);
+        self.open_manager(ctx);
+    }
+
+    /// Archive and drop closed connections. If the one on screen went, its neighbour
+    /// on the strip takes over; with none left the manager does.
+    fn remove_closed(&mut self, ctx: &egui::Context) -> bool {
+        if !self.windows.iter().any(|window| window.closed) {
+            return false;
+        }
+        let order = self.tiles();
+        if let Some(position) = order.iter().position(|tile| Some(tile.id) == self.active)
+            && self.windows[order[position].index].closed
+        {
+            self.active = order[position + 1..]
+                .iter()
+                .chain(order[..position].iter().rev())
+                .find(|tile| !self.windows[tile.index].closed)
+                .map(|tile| tile.id);
+            surrender_focus(ctx);
+        }
+        for window in self.windows.iter_mut().filter(|window| window.closed) {
+            if let Some(app) = window.app.take() {
+                self.root.archive_window(*app);
+            }
+            for app in window.parked.drain(..) {
+                self.root.archive_window(*app);
+            }
+        }
+        self.windows.retain(|window| !window.closed);
+        if self.windows.is_empty() {
+            self.manager_open = false;
+            self.root.open_connection_manager();
+        }
+        ctx.request_repaint();
+        true
+    }
+
+    fn strip_frame(&mut self, ctx: &egui::Context) {
+        if self.windows.is_empty() {
+            return;
+        }
+        let tiles = self.tiles();
+        let showing = self.showing();
+        #[cfg(unix)]
+        let locked = self
+            .windows
+            .iter()
+            .find(|window| Some(window.id) == showing)
+            .and_then(|window| window.app.as_ref())
+            .is_some_and(|app| app.matrix_interaction_locked());
+        #[cfg(not(unix))]
+        let locked = false;
+        let Some(action) =
+            connection_strip::show(ctx, &tiles, showing, self.strip_icons_only, locked)
+        else {
+            return;
+        };
+        use connection_strip::Action;
+        match action {
+            Action::Activate(id) => self.activate(ctx, id),
+            Action::Switcher => self.open_switcher(),
+            Action::NewQuery(id) => {
+                self.activate(ctx, id);
+                if let Some(app) = self
+                    .windows
+                    .iter_mut()
+                    .find(|window| window.id == id)
+                    .and_then(|window| window.app.as_mut())
+                {
+                    app.open_new_query();
+                }
+            }
+            Action::Reconnect(id) => self.request_reconnect(ctx, id),
+            Action::Edit(id) => self.edit_connection(ctx, id),
+            Action::Move(from, to) => self.windows.swap(from, to),
+            Action::Close(id) => self.request_close(ctx, &[id]),
+            Action::CloseOthers(id) => {
+                let others: Vec<_> = tiles
+                    .iter()
+                    .map(|tile| tile.id)
+                    .filter(|other| *other != id)
+                    .collect();
+                self.request_close(ctx, &others);
+            }
+            Action::CloseGroup(group) => {
+                let members: Vec<_> = tiles
+                    .iter()
+                    .filter(|tile| tile.group == Some(group))
+                    .map(|tile| tile.id)
+                    .collect();
+                self.request_close(ctx, &members);
+            }
+            Action::IconsOnly(icons_only) => self.strip_icons_only = icons_only,
+        }
+    }
+
+    fn switcher_frame(&mut self, ctx: &egui::Context) {
+        let Some(mut switcher) = self.switcher.take() else {
+            return;
+        };
+        if self.close_confirmation.is_some() {
+            return;
+        }
+        let order = self.root.connection_list_sections();
+        let open: Vec<_> = self
+            .tiles()
+            .into_iter()
+            .map(|tile| connection_switcher::OpenConnection {
+                id: tile.id,
+                profile: self.windows[tile.index].profile_id(),
+                active: Some(tile.id) == self.active,
+                name: tile.name,
+            })
+            .collect();
+        // Under the connection bar, which starts where the strip ends.
+        let anchor = ctx.available_rect().left_top() + egui::vec2(12.0, 52.0);
+        use connection_switcher::Action;
+        match switcher.show(ctx, anchor, &open, self.root.saved_connections(), &order) {
+            None => self.switcher = Some(switcher),
+            Some(Action::Dismiss) => {}
+            Some(Action::Activate(id)) => self.activate(ctx, id),
+            Some(Action::Close(id)) => {
+                self.request_close(ctx, &[id]);
+                if self.close_confirmation.is_none() {
+                    self.switcher = Some(switcher);
+                }
+            }
+            Some(Action::Open(profile)) => {
+                // One that failed is asked for again and takes the new request.
+                let open = self
+                    .windows
+                    .iter()
+                    .find(|window| !window.closed && window.profile_id() == Some(profile))
+                    .filter(|window| !window.replaceable())
+                    .map(|window| window.id);
+                match open {
+                    Some(id) => self.activate(ctx, id),
+                    None => self.begin_opening(ctx, profile, None),
+                }
+            }
+            Some(Action::New) => {
+                self.open_manager(ctx);
+                self.root.start_new_connection();
+            }
+            Some(Action::Manage) => {
+                let profile = self
+                    .windows
+                    .iter()
+                    .find(|window| Some(window.id) == self.active)
+                    .and_then(SessionWindow::profile_id);
+                self.root.select_manager_profile(profile);
+                self.open_manager(ctx);
+            }
+        }
     }
 
     fn close_work_blocked(&self, action: CloseAction) -> bool {
@@ -361,7 +839,9 @@ impl SessionWindows {
             .iter()
             .filter(|window| match action {
                 CloseAction::Quit => true,
-                CloseAction::Window(id) | CloseAction::Database(id, _) => window.id == id,
+                CloseAction::Window(id)
+                | CloseAction::Database(id, _)
+                | CloseAction::Reconnect(id) => window.id == id,
             })
             .any(|window| {
                 if window.request.is_some() {
@@ -394,6 +874,7 @@ impl SessionWindows {
         if action == CloseAction::Quit {
             self.root.discard_for_close();
         }
+        let mut reconnect = None;
         for window in &mut self.windows {
             match action {
                 CloseAction::Quit => {
@@ -406,6 +887,12 @@ impl SessionWindows {
                         app.discard_for_close();
                     }
                     window.closed = true;
+                }
+                CloseAction::Reconnect(id) if id == window.id => {
+                    for app in window.app.iter_mut().chain(window.parked.iter_mut()) {
+                        app.discard_for_close();
+                    }
+                    reconnect = window.profile_id().map(|profile| (profile, id));
                 }
                 CloseAction::Database(id, slot) if id == window.id => {
                     let index = slot.saturating_sub(usize::from(slot > window.active_slot));
@@ -424,57 +911,97 @@ impl SessionWindows {
                 _ => {}
             }
         }
+        if let Some((profile, id)) = reconnect {
+            self.begin_opening(ctx, profile, Some(id));
+        }
         if action == CloseAction::Quit {
             self.quitting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
-
-    fn show_launcher(&mut self, ctx: &egui::Context) {
-        self.launcher_hidden = false;
-        self.root.open_connection_manager();
-        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
-    }
 }
 impl eframe::App for SessionWindows {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // AppKit termination is synchronous. Fail closed while UI state changes;
-        // publish readiness only after all immediate child windows have updated.
+        // publish readiness only after every connection has updated.
         crate::native_menu::set_blocked(true);
-        if std::mem::take(&mut self.migrate_launcher_size) {
-            let size = launcher_size(ctx.input(|input| input.viewport().monitor_size));
-            // Eframe restores the former database workspace's geometry before
-            // this first frame. Migrate once, then respect later user resizing.
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
-                egui::vec2(760.0, 560.0).min(size),
-            ));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        if std::mem::take(&mut self.fit_window) {
+            // Eframe has restored the size the user left, or opened at the default.
+            // That size is kept; it is only raised to the minimum where the
+            // platform did not, and the minimum is lowered for a small display.
+            let (inner, monitor) = ctx.input(|input| {
+                let viewport = input.viewport();
+                (
+                    viewport.inner_rect.map(|rect| rect.size()),
+                    viewport.monitor_size,
+                )
+            });
+            let (minimum, size) = window_fit(inner, monitor);
+            if minimum != MIN_WINDOW_SIZE {
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(minimum));
+            }
+            if let Some(size) = size {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            }
         }
         if !self.native_menu_installed {
             self.native_menu_installed = crate::native_menu::install(ctx);
         }
         crate::updates::poll();
         let mut quit_requested = consume_quit(ctx) || crate::native_menu::take_requested();
-        set_close_confirmation_open(
-            ctx,
-            self.close_confirmation
-                .is_some_and(|prompt| prompt.host == egui::ViewportId::ROOT),
-        );
+        egui_extras::install_image_loaders(ctx);
+        self.start_requests(ctx);
+        // A workspace with nothing left to close, and the manager, still ask their
+        // window to close. That is the one window now, so answer for them: close the
+        // connection, or step back from the manager. Anything else is the user
+        // closing the app.
+        let close_source = self.close_source.take();
+        if ctx.input(|input| input.viewport().close_requested()) && !self.quitting {
+            match close_source {
+                Some(CloseSource::Connection(id)) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.request_close(ctx, &[id]);
+                }
+                Some(CloseSource::Manager) if !self.windows.is_empty() => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.manager_open = false;
+                }
+                _ => quit_requested = true,
+            }
+        }
+        let mut closed_window = self.remove_closed(ctx);
+        self.settle_active();
         #[cfg(all(unix, feature = "qa"))]
         if std::env::var_os("RUSTABLE_MATRIX_CONNECTOR_QA").is_some() {
             self.root.open_matrix_connector();
             self.crash_prompt = None;
         }
-        quit_requested |= self.root.render_launcher(ctx);
-        #[cfg(all(unix, feature = "qa"))]
-        if self.matrix.is_some() {
-            crate::matrix::capture_launcher(ctx);
+        // The strip comes before every other panel so it has the window's full height.
+        self.strip_frame(ctx);
+        set_workspace_width(ctx);
+        closed_window |= self.remove_closed(ctx);
+        self.switcher_frame(ctx);
+        closed_window |= self.remove_closed(ctx);
+        let replace = self.drive_opening(ctx);
+        // The switcher owns the keyboard as the confirmation does: no workspace or
+        // manager shortcut may act behind either.
+        set_close_confirmation_open(
+            ctx,
+            self.close_confirmation.is_some() || self.switcher.is_some(),
+        );
+        let showing = self.showing();
+        if showing.is_none() {
+            let closes = close_commands(ctx);
+            quit_requested |= self.root.render_launcher(ctx);
+            if close_commands(ctx) > closes {
+                self.close_source = Some(CloseSource::Manager);
+            }
+            #[cfg(all(unix, feature = "qa"))]
+            if self.matrix.is_some() {
+                crate::matrix::capture_launcher(ctx);
+            }
         }
-        if !self.launcher_hidden {
-            crate::ssh_prompt::show(ctx);
-        }
+        crate::ssh_prompt::show(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         if self
             .crash_prompt
@@ -484,379 +1011,312 @@ impl eframe::App for SessionWindows {
             self.crash_prompt = None;
         }
         let mut shared_changed = self.root.publish_shared_preferences();
-        let opened_window = self.collect_requests();
+        let opened_window = self.collect_requests(replace);
+        self.start_requests(ctx);
         #[cfg(unix)]
         self.poll_matrix(ctx);
-        let had_windows = !self.windows.is_empty();
         let mut closed_database = false;
-        let root_close_requested = ctx.input(|input| input.viewport().close_requested());
-        let mut manager_requested = false;
-        let mut close_answer = None;
-        let confirmation_work_blocked = self
-            .close_confirmation
-            .is_some_and(|prompt| self.close_work_blocked(prompt.action));
+        let mut switcher_requested = false;
+        let mut edit_requested = None;
+        let mut close_requested = None;
+        let strip_progress = self.strip_progress();
         for window in &mut self.windows {
-            ctx.show_viewport_immediate(
-                window.id,
-                window.viewport_builder(),
-                |child_ctx, class| {
-                    if class == egui::ViewportClass::Embedded {
-                        // Native desktop backends support immediate viewports. Never draw
-                        // a second full workspace over the root on an unsupported backend.
-                        self.root
-                            .window_error("This renderer does not support native session windows.");
-                        window.closed = true;
-                        return;
-                    }
-                    set_close_confirmation_open(
-                        child_ctx,
-                        self.close_confirmation
-                            .is_some_and(|prompt| prompt.host == window.id),
-                    );
-                    if let Some(rect) = child_ctx.input(|input| input.viewport().inner_rect) {
-                        window.remember_size(rect.size(), &mut self.window_sizes);
-                    }
-                    for app in &mut window.parked {
-                        app.poll_with_notifications(child_ctx);
-                        self.root.sync_window_preferences(app);
-                        self.root.sync_window_profile(app);
-                        shared_changed |= self.root.merge_window_preferences(app);
-                    }
-                    let requests = window
-                        .app
-                        .as_mut()
-                        .map(|app| app.take_window_requests())
-                        .unwrap_or_default();
-                    for request in requests {
-                        let database = match &request.connection {
-                            WindowConnection::Mysql(config)
-                            | WindowConnection::SingleStore(config) => {
-                                Some(config.database.as_str())
-                            }
-                            WindowConnection::Postgres(config) => Some(config.database.as_str()),
-                            _ => None,
-                        };
-                        if let Some(index) = window
-                            .parked
-                            .iter()
-                            .position(|app| app.workspace_database() == database)
-                        {
-                            window.switch_workspace(index);
-                        } else {
-                            let target = Box::new(self.root.new_window(child_ctx, request));
-                            #[allow(unused_mut)]
-                            match window.app.replace(target) {
-                                // The first pick from a blank-database connection switches
-                                // databases; the temporary connection is not kept open.
-                                Some(previous) if previous.replaced_on_database_pick() => {
-                                    self.root.archive_window(*previous);
-                                }
-                                Some(mut previous) => {
-                                    #[cfg(unix)]
-                                    previous.pause_matrix(false);
-                                    window.parked.insert(window.active_slot, previous);
-                                    window.active_slot = window.parked.len();
-                                }
-                                None => window.active_slot = window.parked.len(),
-                            }
-                        }
-                    }
-                    {
-                        let app = window.app.get_or_insert_with(|| {
-                            Box::new(self.root.new_window(
-                                child_ctx,
-                                window.request.take().expect("new session request"),
-                            ))
-                        });
-                        app.manager_shortcut(child_ctx);
-                        self.root.sync_window_preferences(app);
-                        self.root.sync_window_profile(app);
-                        #[cfg(unix)]
-                        if let Some(bridge) = &self.matrix {
-                            app.offer_matrix_connection(bridge.connector.as_ref());
-                        }
-                        app.begin_workspace_frame(child_ctx);
-                    }
-                    let mut switch = None;
-                    let mut close_database = None;
-                    if !window.parked.is_empty() {
-                        egui::SidePanel::left("database-workspaces")
-                            .exact_width(92.0)
-                            .resizable(false)
-                            .frame(
-                                egui::Frame::new().fill(child_ctx.style().visuals.extreme_bg_color),
-                            )
-                            .show(child_ctx, |ui| {
-                                #[cfg(unix)]
-                                if window
-                                    .app
-                                    .as_ref()
-                                    .is_some_and(|app| app.matrix_interaction_locked())
-                                {
-                                    ui.visuals_mut().disabled_alpha = 0.82;
-                                    ui.disable();
-                                }
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                for slot in 0..=window.parked.len() {
-                                    let active = slot == window.active_slot;
-                                    let parked_index =
-                                        slot.saturating_sub(usize::from(slot > window.active_slot));
-                                    let app = if active {
-                                        window.app.as_deref()
-                                    } else {
-                                        Some(window.parked[parked_index].as_ref())
-                                    };
-                                    if let Some(app) = app {
-                                        let name =
-                                            app.workspace_database().unwrap_or("Connecting…");
-                                        let (rect, response) = ui.allocate_exact_size(
-                                            egui::vec2(ui.available_width(), 90.0),
-                                            egui::Sense::click(),
-                                        );
-                                        if active {
-                                            ui.painter().rect_filled(
-                                                rect,
-                                                0.0,
-                                                ui.visuals().panel_fill,
-                                            );
-                                        } else {
-                                            ui.painter().line_segment(
-                                                [rect.right_top(), rect.right_bottom()],
-                                                ui.visuals().widgets.noninteractive.bg_stroke,
-                                            );
-                                        }
-                                        crate::app::navigator::paint_database_icon(
-                                            ui.painter(),
-                                            rect.center_top() + egui::vec2(0.0, 31.0),
-                                            app.workspace_color(),
-                                            24.0,
-                                        );
-                                        let mut job = egui::text::LayoutJob::simple_singleline(
-                                            name.into(),
-                                            egui::FontId::proportional(12.0),
-                                            ui.visuals().text_color(),
-                                        );
-                                        job.wrap.max_width = rect.width() - 12.0;
-                                        job.wrap.max_rows = 1;
-                                        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-                                        ui.painter().galley(
-                                            egui::pos2(
-                                                rect.center().x - galley.size().x * 0.5,
-                                                rect.top() + 57.0,
-                                            ),
-                                            galley,
-                                            ui.visuals().text_color(),
-                                        );
-                                        response.context_menu(|ui| {
-                                            if ui.button("Close database").clicked() {
-                                                close_database = Some(slot);
-                                                ui.close();
-                                            }
-                                        });
-                                        if response.on_hover_text(name).clicked() && !active {
-                                            switch = Some(parked_index);
-                                        }
-                                    }
-                                }
-                            });
-                    }
-                    if let Some(index) = switch {
-                        window.switch_workspace(index);
-                        child_ctx.memory_mut(|memory| {
-                            if let Some(id) = memory.focused() {
-                                memory.surrender_focus(id);
-                            }
-                        });
-                    }
-                    if let Some(slot) = close_database {
-                        match window.close_workspace(slot) {
-                            Ok(app) => {
-                                self.root.archive_window(*app);
-                                closed_database = true;
-                                shared_changed = true;
-                                child_ctx.memory_mut(|memory| {
-                                    if let Some(id) = memory.focused() {
-                                        memory.surrender_focus(id);
-                                    }
-                                });
-                            }
-                            Err(_) => {
-                                self.close_confirmation = Some(CloseConfirmation {
-                                    action: CloseAction::Database(window.id, slot),
-                                    host: window.id,
-                                });
-                            }
-                        }
-                        if window.closed {
-                            return;
-                        }
-                    }
-                    let parked_blocked = window.parked.iter().any(|app| app.close_blocked());
-                    let app = window.app.get_or_insert_with(|| {
-                        Box::new(self.root.new_window(
-                            child_ctx,
-                            window.request.take().expect("new session request"),
-                        ))
-                    });
-                    quit_requested |= consume_quit(child_ctx);
-                    app.manager_shortcut(child_ctx);
+            if Some(window.id) != showing {
+                // Off screen a connection only keeps up with its worker and the
+                // shared preferences, like a parked database. Nothing here asks for
+                // a frame: a worker wakes the window when it has a reply.
+                for app in window.app.iter_mut().chain(window.parked.iter_mut()) {
+                    app.poll_with_notifications(ctx);
+                    app.poll_specialized();
                     self.root.sync_window_preferences(app);
-                    if self.root.sync_window_profile(app) {
-                        child_ctx.request_repaint();
-                    }
-                    set_close_confirmation_open(
-                        child_ctx,
-                        self.close_confirmation
-                            .is_some_and(|prompt| prompt.host == window.id),
-                    );
-                    app.render_workspace_frame(child_ctx);
-                    #[cfg(all(unix, feature = "qa"))]
-                    if self.matrix.is_some()
-                        && window.id == egui::ViewportId::from_hash_of("matrix-fixture")
-                    {
-                        app.grant_matrix_fixture(child_ctx);
-                    }
-                    if self.launcher_hidden {
-                        crate::ssh_prompt::show(child_ctx);
-                    }
-                    if app.has_connection() && window.title != app.active_connection_name() {
-                        window.title = app.active_connection_name().to_owned();
-                        child_ctx.request_repaint();
-                    }
+                    self.root.sync_window_profile(app);
                     shared_changed |= self.root.merge_window_preferences(app);
-                    if app.take_manager_request() {
-                        self.root.select_manager_profile(app.active_profile_id());
-                        manager_requested = true;
+                }
+                if let Some(app) = &window.app
+                    && app.has_connection()
+                    && window.title != app.active_connection_name()
+                {
+                    window.title = app.active_connection_name().to_owned();
+                    ctx.request_repaint();
+                }
+                continue;
+            }
+            for app in &mut window.parked {
+                app.poll_with_notifications(ctx);
+                self.root.sync_window_preferences(app);
+                self.root.sync_window_profile(app);
+                shared_changed |= self.root.merge_window_preferences(app);
+            }
+            let requests = window
+                .app
+                .as_mut()
+                .map(|app| app.take_window_requests())
+                .unwrap_or_default();
+            for request in requests {
+                let database = match &request.connection {
+                    WindowConnection::Mysql(config) | WindowConnection::SingleStore(config) => {
+                        Some(config.database.as_str())
                     }
-                    if child_ctx.input(|input| input.viewport().close_requested()) {
-                        if app.close_blocked() || parked_blocked {
-                            child_ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                            if self.close_confirmation.is_none() {
-                                self.close_confirmation = Some(CloseConfirmation {
-                                    action: CloseAction::Window(window.id),
-                                    host: window.id,
-                                });
-                            }
-                        } else {
-                            window.closed = true;
+                    WindowConnection::Postgres(config) => Some(config.database.as_str()),
+                    _ => None,
+                };
+                if let Some(index) = window
+                    .parked
+                    .iter()
+                    .position(|app| app.workspace_database() == database)
+                {
+                    window.switch_workspace(index);
+                } else {
+                    let target = Box::new(self.root.new_window(ctx, request));
+                    #[allow(unused_mut)]
+                    match window.app.replace(target) {
+                        // The first pick from a blank-database connection switches
+                        // databases; the temporary connection is not kept open.
+                        Some(previous) if previous.replaced_on_database_pick() => {
+                            self.root.archive_window(*previous);
                         }
+                        Some(mut previous) => {
+                            #[cfg(unix)]
+                            previous.pause_matrix(false);
+                            window.parked.insert(window.active_slot, previous);
+                            window.active_slot = window.parked.len();
+                        }
+                        None => window.active_slot = window.parked.len(),
                     }
-                    let connected = app.has_connection();
-                    window.connection_completed(connected);
-                    if let Some(prompt) = self
-                        .close_confirmation
-                        .filter(|prompt| prompt.host == window.id)
-                    {
-                        let local_work_blocked = window.request.is_some()
-                            || window
-                                .app
-                                .iter()
-                                .chain(window.parked.iter())
-                                .any(|app| app.close_work_blocked());
-                        close_answer = close_confirmation(
-                            child_ctx,
-                            prompt.action,
-                            confirmation_work_blocked || local_work_blocked,
-                        );
+                }
+            }
+            let closes = close_commands(ctx);
+            {
+                let Some(app) = window.app.as_mut() else {
+                    continue;
+                };
+                app.manager_shortcut(ctx);
+                // The specialized browsers have no tabs for the close shortcut to
+                // close first, and left it to their window. macOS sends theirs
+                // through the menu's Close instead.
+                if !app.has_query_tabs()
+                    && self.close_confirmation.is_none()
+                    && self.switcher.is_none()
+                    && ctx.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::COMMAND, egui::Key::W)
+                    })
+                {
+                    close_requested = Some(window.id);
+                }
+                self.root.sync_window_preferences(app);
+                self.root.sync_window_profile(app);
+                #[cfg(unix)]
+                if let Some(bridge) = &self.matrix {
+                    app.offer_matrix_connection(bridge.connector.as_ref());
+                }
+                app.begin_workspace_frame(ctx);
+            }
+            let mut switch = None;
+            let mut close_database = None;
+            if !window.parked.is_empty() {
+                egui::SidePanel::left("database-workspaces")
+                    .exact_width(92.0)
+                    .resizable(false)
+                    .frame(egui::Frame::new().fill(ctx.style().visuals.extreme_bg_color))
+                    .show(ctx, |ui| {
+                        #[cfg(unix)]
+                        if window
+                            .app
+                            .as_ref()
+                            .is_some_and(|app| app.matrix_interaction_locked())
+                        {
+                            ui.visuals_mut().disabled_alpha = 0.82;
+                            ui.disable();
+                        }
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for slot in 0..=window.parked.len() {
+                            let active = slot == window.active_slot;
+                            let parked_index =
+                                slot.saturating_sub(usize::from(slot > window.active_slot));
+                            let app = if active {
+                                window.app.as_deref()
+                            } else {
+                                Some(window.parked[parked_index].as_ref())
+                            };
+                            if let Some(app) = app {
+                                let name = app.workspace_database().unwrap_or("Connecting…");
+                                let (rect, response) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 90.0),
+                                    egui::Sense::click(),
+                                );
+                                if active {
+                                    ui.painter().rect_filled(rect, 0.0, ui.visuals().panel_fill);
+                                } else {
+                                    ui.painter().line_segment(
+                                        [rect.right_top(), rect.right_bottom()],
+                                        ui.visuals().widgets.noninteractive.bg_stroke,
+                                    );
+                                }
+                                crate::app::navigator::paint_database_icon(
+                                    ui.painter(),
+                                    rect.center_top() + egui::vec2(0.0, 31.0),
+                                    app.workspace_color(),
+                                    24.0,
+                                );
+                                let mut job = egui::text::LayoutJob::simple_singleline(
+                                    name.into(),
+                                    egui::FontId::proportional(12.0),
+                                    ui.visuals().text_color(),
+                                );
+                                job.wrap.max_width = rect.width() - 12.0;
+                                job.wrap.max_rows = 1;
+                                let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                                ui.painter().galley(
+                                    egui::pos2(
+                                        rect.center().x - galley.size().x * 0.5,
+                                        rect.top() + 57.0,
+                                    ),
+                                    galley,
+                                    ui.visuals().text_color(),
+                                );
+                                response.context_menu(|ui| {
+                                    if ui.button("Close database").clicked() {
+                                        close_database = Some(slot);
+                                        ui.close();
+                                    }
+                                });
+                                if response.on_hover_text(name).clicked() && !active {
+                                    switch = Some(parked_index);
+                                }
+                            }
+                        }
+                    });
+            }
+            if let Some(index) = switch {
+                window.switch_workspace(index);
+                surrender_focus(ctx);
+            }
+            if let Some(slot) = close_database {
+                match window.close_workspace(slot) {
+                    Ok(app) => {
+                        self.root.archive_window(*app);
+                        closed_database = true;
+                        shared_changed = true;
+                        surrender_focus(ctx);
                     }
-                },
+                    Err(_) => {
+                        self.close_confirmation = Some(CloseAction::Database(window.id, slot));
+                    }
+                }
+                if window.closed {
+                    continue;
+                }
+            }
+            let Some(app) = window.app.as_mut() else {
+                continue;
+            };
+            app.manager_shortcut(ctx);
+            self.root.sync_window_preferences(app);
+            if self.root.sync_window_profile(app) {
+                ctx.request_repaint();
+            }
+            set_close_confirmation_open(
+                ctx,
+                self.close_confirmation.is_some() || self.switcher.is_some(),
             );
+            app.render_workspace_frame(ctx);
+            #[cfg(all(unix, feature = "qa"))]
+            if self.matrix.is_some()
+                && window.id == egui::ViewportId::from_hash_of("matrix-fixture")
+            {
+                app.grant_matrix_fixture(ctx);
+            }
+            if app.has_connection() && window.title != app.active_connection_name() {
+                window.title = app.active_connection_name().to_owned();
+                ctx.request_repaint();
+            }
+            shared_changed |= self.root.merge_window_preferences(app);
+            // The connection bar and the manager shortcut ask for the manager; with
+            // a workspace on screen that means the switcher. "Edit connection…" asks
+            // for both, so it is read first and answered with the manager itself.
+            if app.take_connection_edit_request() {
+                app.take_manager_request();
+                edit_requested = Some(window.id);
+            } else {
+                switcher_requested |= app.take_manager_request();
+            }
+            if close_commands(ctx) > closes {
+                self.close_source = Some(CloseSource::Connection(window.id));
+            }
+            let connected = app.has_connection();
+            window.connection_completed(connected);
+        }
+        if let Some(id) = edit_requested {
+            self.edit_connection(ctx, id);
+        } else if switcher_requested {
+            self.open_switcher();
+        }
+        if let Some(id) = close_requested {
+            self.request_close(ctx, &[id]);
+        }
+        if self.strip_progress() != strip_progress {
+            // The strip was drawn before this frame's replies; show their outcome.
+            ctx.request_repaint();
         }
         if shared_changed {
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            ctx.request_repaint();
             for window in &mut self.windows {
                 if let Some(app) = &mut window.app {
                     self.root.sync_window_preferences(app);
                 }
-                ctx.request_repaint_of(window.id);
             }
         }
-        if let Some(prompt) = self
+        let close_answer = self
             .close_confirmation
-            .filter(|prompt| prompt.host == egui::ViewportId::ROOT)
-        {
-            close_answer = close_confirmation(ctx, prompt.action, confirmation_work_blocked);
-        }
+            .and_then(|action| close_confirmation(ctx, action, self.close_work_blocked(action)));
         if let Some(answer) = close_answer
-            && let Some(prompt) = self.close_confirmation.take()
+            && let Some(action) = self.close_confirmation.take()
         {
             if answer {
-                if self.close_work_blocked(prompt.action) {
-                    self.close_confirmation = Some(prompt);
+                if self.close_work_blocked(action) {
+                    self.close_confirmation = Some(action);
                 } else {
-                    self.confirm_close(prompt.action, ctx);
+                    self.confirm_close(action, ctx);
                 }
             }
-            ctx.request_repaint_of(prompt.host);
+            ctx.request_repaint();
         }
-        for window in self.windows.iter_mut().filter(|window| window.closed) {
-            if let Some(app) = window.app.take() {
-                self.root.archive_window(*app);
-            }
-            for app in window.parked.drain(..) {
-                self.root.archive_window(*app);
-            }
-        }
-        let closed_window = self.windows.iter().any(|window| window.closed);
-        self.windows.retain(|window| !window.closed);
+        closed_window |= self.remove_closed(ctx);
         if (closed_window || closed_database)
             && let Some(storage) = frame.storage_mut()
         {
             self.save(storage);
             storage.flush();
         }
-        let blocked_window = self.windows.iter().position(|window| {
-            window.request.is_some()
-                || window.app.as_ref().is_some_and(|app| app.close_blocked())
-                || window.parked.iter().any(|app| app.close_blocked())
-        });
+        if let Some(id) = opened_window.filter(|_| !self.quitting) {
+            // The new connection owns its progress and errors from here.
+            self.activate(ctx, id);
+        }
+        let blocked_window = self.windows.iter().position(SessionWindow::close_blocked);
         if quit_requested {
             if self.root.close_blocked() || blocked_window.is_some() {
                 self.quitting = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                let host = blocked_window
-                    .map(|index| self.windows[index].id)
-                    .unwrap_or(egui::ViewportId::ROOT);
-                self.close_confirmation = Some(CloseConfirmation {
-                    action: CloseAction::Quit,
-                    host,
-                });
-                if host == egui::ViewportId::ROOT {
-                    manager_requested = true;
+                self.close_confirmation = Some(CloseAction::Quit);
+                self.switcher = None;
+                // Bring what is holding the app open on screen.
+                match blocked_window {
+                    Some(index) => {
+                        let id = self.windows[index].id;
+                        self.activate(ctx, id);
+                    }
+                    None => self.open_manager(ctx),
                 }
-                ctx.send_viewport_cmd_to(host, egui::ViewportCommand::Focus);
-                ctx.request_repaint_of(host);
             } else {
                 self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
-        if root_close_requested && !self.quitting && !self.windows.is_empty() {
-            // The launcher is independently dismissible; closing it must not close
-            // sessions or silently commit/discard their state.
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.hand_off_launcher(ctx);
-            if !self.launcher_hidden
-                && let Some(window) = self.windows.first()
-            {
-                ctx.send_viewport_cmd_to(window.id, egui::ViewportCommand::Focus);
-            }
-        }
-        if let Some(id) = opened_window.filter(|_| !self.quitting && !manager_requested) {
-            // Hand off immediately to the new window, which owns connection
-            // progress and errors. Later connection completion must not re-hide
-            // a launcher explicitly reopened by the user.
-            self.hand_off_launcher(ctx);
-            ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
-        }
-        if manager_requested || ((self.launcher_hidden || had_windows) && self.windows.is_empty()) {
-            self.show_launcher(ctx);
-        }
         let blocked = self.root.close_blocked() || blocked_window.is_some();
         crate::native_menu::set_blocked(blocked);
         if crate::updates::restart_pending() && blocked {
             egui::Window::new("Update ready").collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.label("Finish running work, commit or roll back SQL transactions, and save or discard database edits in all windows.");
+                ui.label("Finish running work, commit or roll back SQL transactions, and save or discard database edits in all connections.");
                 ui.label("Rustable will save your SQL drafts and restart to install the update when ready.");
             });
         }
@@ -875,7 +1335,7 @@ impl eframe::App for SessionWindows {
                 });
         }
         if crate::updates::restart_pending() && !blocked && self.update_save_error.is_none() {
-            // Persist all windows' drafts/preferences before releasing Sparkle's restart.
+            // Persist every connection's drafts/preferences before releasing Sparkle's restart.
             if let Some(storage) = frame.storage_mut() {
                 self.save(storage);
                 match storage.flush_and_wait() {
@@ -892,10 +1352,10 @@ impl eframe::App for SessionWindows {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        eframe::set_value(storage, "connection-window-sizes", &self.window_sizes);
-        if !self.migrate_launcher_size {
-            storage.set_string(LAUNCHER_SIZE_MIGRATION, "done".into());
-        }
+        eframe::set_value(storage, STRIP_ICONS_ONLY, &self.strip_icons_only);
+        // Builds from before the one window resize it to the launcher's size once
+        // unless this is set. Nothing here reads it any more.
+        storage.set_string(LAUNCHER_SIZE_MIGRATION, "done".into());
         // Child documents join the recovery pool, never overwrite root profiles or
         // execute automatically after restart. Password-bearing requests are excluded.
         for window in &mut self.windows {
@@ -926,24 +1386,32 @@ fn consume_quit(ctx: &egui::Context) -> bool {
     })
 }
 
-fn launcher_size(monitor: Option<egui::Vec2>) -> egui::Vec2 {
-    monitor
+/// The smallest size the window may have on this display, and the size to grow to
+/// when it is below that. The window is never asked to be smaller than it is.
+fn window_fit(
+    inner: Option<egui::Vec2>,
+    monitor: Option<egui::Vec2>,
+) -> (egui::Vec2, Option<egui::Vec2>) {
+    let minimum = monitor
         .filter(|size| size.is_finite() && size.x > 160.0 && size.y > 160.0)
-        .map_or(LAUNCHER_SIZE, |size| {
-            LAUNCHER_SIZE.min(size - egui::vec2(48.0, 100.0))
-        })
+        .map_or(MIN_WINDOW_SIZE, |size| {
+            MIN_WINDOW_SIZE.min(size - egui::vec2(48.0, 100.0))
+        });
+    let size = inner
+        .filter(|size| size.is_finite() && (size.x < minimum.x || size.y < minimum.y))
+        .map(|size| size.max(minimum));
+    (minimum, size)
 }
 
 #[cfg(test)]
 mod launcher_tests {
     use super::*;
 
-    fn test_window() -> SessionWindow {
+    pub(super) fn test_window() -> SessionWindow {
         SessionWindow {
             id: egui::ViewportId::from_hash_of("test-session"),
             title: "Test".into(),
-            size_key: None,
-            initial_size: [1280.0, 820.0],
+            profile: None,
             request: None,
             app: None,
             parked: Vec::new(),
@@ -963,13 +1431,17 @@ mod launcher_tests {
             root: Rustable::new(&cc),
             windows: vec![],
             next_id: 1,
-            launcher_hidden: false,
+            active: None,
+            manager_open: false,
+            strip_icons_only: false,
+            switcher: None,
+            opening: None,
+            close_source: None,
             quitting: false,
             close_confirmation: None,
             native_menu_installed: false,
-            migrate_launcher_size: false,
+            fit_window: false,
             update_save_error: None,
-            window_sizes: Default::default(),
         }
     }
 
@@ -1001,6 +1473,155 @@ mod launcher_tests {
             }
             samples.sort_by(f64::total_cmp);
             crate::ui_benchmark::report(&format!("close/confirmation/{blocked}"), &samples);
+        }
+    }
+
+    /// `groups` groups of ten saved SQLite profiles, and ten more with no group.
+    fn save_many(manager: &mut SessionWindows, groups: usize) {
+        use crate::connection_profiles::{ConnectionKind, Profile};
+        let saved = manager.root.saved_connections_mut();
+        for group in 0..=groups {
+            let id = (group < groups).then(|| saved.add_group(format!("Project {group}")).unwrap());
+            for index in 0..10 {
+                let mut profile = Profile::draft(
+                    format!("Project {group} database {index}"),
+                    ConnectionKind::SQLite {
+                        path: format!("/srv/project-{group}/database-{index}.sqlite").into(),
+                    },
+                );
+                profile.group = id;
+                saved.add_profile(profile).unwrap();
+            }
+        }
+    }
+
+    /// CPU cost of the one-window shell: the strip, the switcher, and whole frames
+    /// with several connections open. In-memory fixtures only; nothing is connected
+    /// to and no saved connection is read.
+    #[test]
+    #[ignore = "manual one-window shell CPU benchmark"]
+    fn connection_shell_frame_benchmark() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 820.0));
+        // Frame 100 follows a 30 second pause: the first interaction after idle.
+        let time = |frame: usize| frame as f64 / 120.0 + if frame >= 100 { 30.0 } else { 0.0 };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (open, groups) in [(2, 2), (12, 20)] {
+            let ctx = egui::Context::default();
+            crate::fonts::install(&ctx);
+            let mut manager = test_manager(&ctx);
+            save_many(&mut manager, groups);
+            let saved = manager.root.saved_connections().profiles.len();
+            // Every other group has an open connection, so the tiles interleave.
+            for index in 0..open {
+                let profile = &manager.root.saved_connections().profiles[index * 17 % saved];
+                let mut window = test_window();
+                window.id = egui::ViewportId::from_hash_of(("benchmark-session", index));
+                window.title = profile.name.clone();
+                window.profile = Some(profile.id);
+                manager.windows.push(window);
+            }
+            let showing = manager.windows.first().map(|window| window.id);
+            manager.active = showing;
+            let mut run = |name: &str, switcher: bool| {
+                let mut samples = Vec::new();
+                // Each run continues the context's clock: time never goes back.
+                let started = if switcher { 100.0 } else { 0.0 };
+                if switcher {
+                    manager.open_switcher();
+                }
+                for frame in 0..180 {
+                    let events = if switcher {
+                        // Walk the list, which keeps the selected row in view.
+                        vec![key(if frame % 40 < 20 {
+                            egui::Key::ArrowDown
+                        } else {
+                            egui::Key::ArrowUp
+                        })]
+                    } else {
+                        // Scroll the tiles, and point at a different one each frame.
+                        let pos = egui::pos2(34.0, 30.0 + (frame % 12) as f32 * 60.0);
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: egui::vec2(0.0, if frame % 40 < 20 { -12.0 } else { 12.0 }),
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ]
+                    };
+                    let start = std::time::Instant::now();
+                    let output = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            time: Some(started + time(frame)),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui_extras::install_image_loaders(ctx);
+                            manager.strip_frame(ctx);
+                            manager.switcher_frame(ctx);
+                        },
+                    );
+                    let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+                    if frame >= 20 {
+                        samples.push(start.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                assert_eq!(manager.switcher.is_some(), switcher);
+                manager.switcher = None;
+                samples.sort_by(f64::total_cmp);
+                crate::ui_benchmark::report(
+                    &format!("shell/{name}/{open}-open/{saved}-saved"),
+                    &samples,
+                );
+            };
+            run("strip", false);
+            run("switcher", true);
+        }
+        // Whole frames of the window, with real in-memory connections: one on screen
+        // and the rest polled off screen. Then a different one on screen each frame.
+        for count in [1, 8] {
+            let mut harness = Harness::new();
+            let ids: Vec<_> = (0..count)
+                .map(|index| harness.open_demo(&format!("Connection {index}")))
+                .collect();
+            harness.settle();
+            for switch in [false, true] {
+                if switch && count == 1 {
+                    continue;
+                }
+                let ctx = harness.ctx.clone();
+                let mut samples = Vec::new();
+                // After the frames that connected them, and after the run before.
+                let started = if switch { 2000.0 } else { 1000.0 };
+                for frame in 0..180 {
+                    if switch {
+                        harness.manager.activate(&ctx, ids[frame % count]);
+                    }
+                    let start = std::time::Instant::now();
+                    let output = harness.frame_at(vec![], Some(started + time(frame)));
+                    let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+                    if frame >= 20 {
+                        samples.push(start.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                assert_eq!(harness.ids(), ids);
+                samples.sort_by(f64::total_cmp);
+                crate::ui_benchmark::report(
+                    &format!(
+                        "shell/window/{count}-connections/{}",
+                        if switch { "switch" } else { "idle" }
+                    ),
+                    &samples,
+                );
+            }
         }
     }
 
@@ -1172,39 +1793,1053 @@ mod launcher_tests {
         assert!(!window.closed);
     }
 
-    #[test]
-    fn observed_monitor_resizes_are_saved_without_requesting_another_resize() {
-        let mut window = test_window();
-        window.size_key = Some("connection:database".into());
-        let mut saved = std::collections::HashMap::new();
-        let mut applied = window.viewport_builder();
-        // Includes fractional sizes, a Retina/non-Retina transition, and normal
-        // user resizing. None should turn an observation into a resize request.
-        for size in [
-            [1280.5, 820.5],
-            [1920.0, 1080.0],
-            [960.0, 640.0],
-            [1440.0, 900.0],
-        ] {
-            window.remember_size(size.into(), &mut saved);
-            let (commands, recreate) = applied.patch(window.viewport_builder());
-            assert!(
-                commands.is_empty(),
-                "unexpected resize feedback: {commands:?}"
+    /// Drives whole frames the way the native backend does: a Close command comes
+    /// back as a close request on the next frame, and the app exits unless that
+    /// frame cancels it.
+    struct Harness {
+        ctx: egui::Context,
+        manager: SessionWindows,
+        size: egui::Vec2,
+        close_requested: bool,
+        exited: bool,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            let manager = test_manager(&ctx);
+            Self {
+                ctx,
+                manager,
+                size: egui::vec2(1400.0, 900.0),
+                close_requested: false,
+                exited: false,
+            }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.frame_at(events, None)
+        }
+
+        fn frame_at(&mut self, events: Vec<egui::Event>, time: Option<f64>) -> egui::FullOutput {
+            use eframe::App as _;
+            let mut viewport = egui::ViewportInfo {
+                focused: Some(true),
+                ..Default::default()
+            };
+            let requested = std::mem::take(&mut self.close_requested);
+            if requested {
+                viewport.events.push(egui::ViewportEvent::Close);
+            }
+            let mut frame = eframe::Frame::_new_kittest();
+            let output = self.ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                    viewports: std::iter::once((egui::ViewportId::ROOT, viewport)).collect(),
+                    events,
+                    time,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ctx| self.manager.update(ctx, &mut frame),
             );
-            assert!(!recreate);
-            assert_eq!(saved["connection:database"], size);
+            let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+            self.exited |= requested && !commands.contains(&egui::ViewportCommand::CancelClose);
+            self.close_requested = commands.contains(&egui::ViewportCommand::Close);
+            output
         }
-        for size in [[0.0, 0.0], [f32::NAN, 820.0], [f32::INFINITY, 820.0]] {
-            window.remember_size(size.into(), &mut saved);
+
+        fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) -> egui::FullOutput {
+            self.frame(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }])
         }
-        assert_eq!(saved["connection:database"], [1440.0, 900.0]);
-        assert_eq!(window.initial_size, [1280.0, 820.0]);
-        let mut reopened = test_window();
-        reopened.initial_size = saved["connection:database"];
+
+        fn click(&mut self, pos: egui::Pos2) {
+            for pressed in [true, false] {
+                self.frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+        }
+
+        /// Open a disposable in-memory connection, as the manager's request would.
+        fn open_demo(&mut self, title: &str) -> egui::ViewportId {
+            let id = egui::ViewportId::from_hash_of(("test-session", self.manager.next_id));
+            self.manager.next_id += 1;
+            let mut window = test_window();
+            window.id = id;
+            window.title = title.into();
+            window.request = Some(WindowRequest {
+                recover_sql: false,
+                identity: None,
+                title: title.into(),
+                connection: WindowConnection::Demo,
+            });
+            self.manager.windows.push(window);
+            id
+        }
+
+        /// Run frames until every connection has finished its first load.
+        fn settle(&mut self) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                self.frame(vec![]);
+                if !self.manager.windows.iter().any(|window| {
+                    window.request.is_some() || window.apps().any(Rustable::close_work_blocked)
+                }) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "connections stayed busy"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+
+        fn ids(&self) -> Vec<egui::ViewportId> {
+            self.manager
+                .windows
+                .iter()
+                .map(|window| window.id)
+                .collect()
+        }
+    }
+
+    /// Where `value` was painted, topmost layer first: a dialog before what it covers.
+    fn painted(output: &egui::FullOutput, value: &str) -> Option<egui::Rect> {
+        fn find(shape: &egui::Shape, value: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == value => {
+                    Some(text.visual_bounding_rect())
+                }
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().rev().find_map(|shape| find(shape, value))
+                }
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|shape| find(&shape.shape, value))
+    }
+
+    #[test]
+    fn connections_share_the_window_and_the_strip_switches_between_them() {
+        let mut harness = Harness::new();
+        // With nothing open the manager has the window to itself: no strip.
+        let output = harness.frame(vec![]);
+        assert!(painted(&output, "Welcome to Rustable").is_some());
+        assert!(harness.manager.showing().is_none());
+        let first = harness.open_demo("First");
+        let second = harness.open_demo("Second");
+        let output = harness.frame(vec![]);
+        // Both connect at once, in the one window: no child viewports.
+        assert_eq!(output.viewport_output.len(), 1);
+        assert!(
+            harness
+                .manager
+                .windows
+                .iter()
+                .all(|window| window.app.is_some())
+        );
+        assert_eq!(harness.manager.showing(), Some(first));
+        assert!(painted(&output, "Welcome to Rustable").is_none());
+        let tile = painted(&output, "Second").expect("a tile for the connection off screen");
+        assert!(tile.right() < 68.0);
+        harness.click(tile.center());
+        assert_eq!(harness.manager.showing(), Some(second));
+        // The manager shortcut, and so the connection bar, opens the switcher over
+        // the workspace rather than leaving it.
+        harness.key(egui::Key::N, egui::Modifiers::COMMAND);
+        assert!(harness.manager.switcher.is_some());
+        assert_eq!(harness.manager.showing(), Some(second));
+        harness.frame(vec![]);
+        let output = harness.frame(vec![]);
+        assert!(painted(&output, "Manage connections…").is_some());
+        harness.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(harness.manager.switcher.is_none());
+        // Manage connections: the manager takes the main area, the strip stays, and
+        // a tile leads back.
+        harness.manager.open_switcher();
+        harness.frame(vec![]);
+        let output = harness.frame(vec![]);
+        harness.click(painted(&output, "Manage connections…").unwrap().center());
+        assert!(harness.manager.manager_open && harness.manager.switcher.is_none());
+        let output = harness.frame(vec![]);
+        assert!(painted(&output, "Welcome to Rustable").is_some());
+        assert_eq!(output.viewport_output.len(), 1);
+        harness.click(tile.center());
+        assert_eq!(harness.manager.showing(), Some(second));
+        assert!(!harness.exited && !harness.manager.quitting);
+    }
+
+    #[test]
+    fn close_shortcut_closes_the_connection_and_the_last_one_returns_to_the_manager() {
+        let mut harness = Harness::new();
+        let first = harness.open_demo("First");
+        let second = harness.open_demo("Second");
+        harness.settle();
+        assert_eq!(harness.manager.showing(), Some(first));
+        // The shortcut closes tabs first, as before; with none left it closes the
+        // connection where it used to close that connection's window.
+        for expected in [vec![second], vec![]] {
+            for _ in 0..8 {
+                if harness.ids() == expected {
+                    break;
+                }
+                harness.key(egui::Key::W, egui::Modifiers::COMMAND);
+                harness.frame(vec![]);
+            }
+            assert_eq!(harness.ids(), expected);
+            assert!(!harness.exited && !harness.manager.quitting);
+            assert_eq!(harness.manager.showing(), expected.first().copied());
+        }
+        let output = harness.frame(vec![]);
+        assert!(painted(&output, "Welcome to Rustable").is_some());
+        // With no connection open the manager's own shortcut still closes the app.
+        harness.key(egui::Key::W, egui::Modifiers::COMMAND);
+        harness.frame(vec![]);
+        assert!(harness.exited);
+    }
+
+    #[test]
+    fn close_shortcut_closes_a_connection_that_has_no_tabs() {
+        let mut harness = Harness::new();
+        let mut window = test_window();
+        window.app = Some(Box::new(Rustable::specialized_preview(
+            &harness.ctx,
+            "cassandra",
+            crate::document_connection::Engine::Elasticsearch,
+        )));
+        harness.manager.windows.push(window);
+        harness.frame(vec![]);
+        assert!(harness.manager.showing().is_some());
+        harness.key(egui::Key::W, egui::Modifiers::COMMAND);
+        harness.frame(vec![]);
+        assert!(harness.manager.windows.is_empty() && !harness.exited);
+    }
+
+    #[test]
+    fn manager_close_shortcut_returns_to_the_open_connection() {
+        let mut harness = Harness::new();
+        let first = harness.open_demo("First");
+        harness.settle();
+        harness.manager.open_manager(&harness.ctx.clone());
+        harness.frame(vec![]);
+        assert!(harness.manager.showing().is_none());
+        harness.key(egui::Key::W, egui::Modifiers::COMMAND);
+        harness.frame(vec![]);
+        assert_eq!(harness.manager.showing(), Some(first));
+        assert!(!harness.exited && harness.ids() == [first]);
+    }
+
+    #[test]
+    fn closing_several_keeps_the_one_with_unsaved_edits_and_asks_about_it() {
+        let mut harness = Harness::new();
+        let first = harness.open_demo("First");
+        let second = harness.open_demo("Second");
+        let third = harness.open_demo("Third");
+        harness.settle();
+        harness.manager.windows[1]
+            .app
+            .as_mut()
+            .unwrap()
+            .stage_change_for_test();
+        let ctx = harness.ctx.clone();
+        // "Close the others" from the third tile.
+        harness.manager.request_close(&ctx, &[first, second]);
+        harness.frame(vec![]);
+        assert_eq!(harness.ids(), [second, third]);
+        assert_eq!(harness.manager.showing(), Some(second));
         assert_eq!(
-            reopened.viewport_builder().inner_size,
-            Some(egui::vec2(1440.0, 900.0))
+            harness.manager.close_confirmation,
+            Some(CloseAction::Window(second))
+        );
+        let output = harness.frame(vec![]);
+        assert!(painted(&output, "Discard changes and close this connection?").is_some());
+        harness.click(painted(&output, "Cancel").unwrap().center());
+        assert_eq!(harness.manager.close_confirmation, None);
+        assert_eq!(harness.ids(), [second, third]);
+        harness.manager.request_close(&ctx, &[second]);
+        harness.frame(vec![]);
+        let output = harness.frame(vec![]);
+        harness.click(painted(&output, "Discard").unwrap().center());
+        harness.frame(vec![]);
+        assert_eq!(harness.ids(), [third]);
+        assert_eq!(harness.manager.showing(), Some(third));
+        assert!(!harness.exited);
+    }
+
+    #[test]
+    fn quitting_checks_every_open_connection() {
+        let mut harness = Harness::new();
+        let first = harness.open_demo("First");
+        let second = harness.open_demo("Second");
+        harness.settle();
+        harness.manager.windows[1]
+            .app
+            .as_mut()
+            .unwrap()
+            .stage_change_for_test();
+        assert_eq!(harness.manager.showing(), Some(first));
+        // The window's own close button: nothing in the app asked for it.
+        harness.close_requested = true;
+        harness.frame(vec![]);
+        assert!(!harness.exited && !harness.manager.quitting);
+        assert_eq!(harness.manager.close_confirmation, Some(CloseAction::Quit));
+        // The connection holding the app open comes on screen.
+        assert_eq!(harness.manager.showing(), Some(second));
+        harness.frame(vec![]);
+        let output = harness.frame(vec![]);
+        assert!(painted(&output, "Discard changes in all connections and quit?").is_some());
+        harness.click(painted(&output, "Discard").unwrap().center());
+        assert!(harness.manager.quitting);
+        harness.frame(vec![]);
+        assert!(harness.exited);
+        // With nothing unsaved the same button closes the app at once.
+        let mut harness = Harness::new();
+        harness.open_demo("First");
+        harness.settle();
+        harness.close_requested = true;
+        harness.frame(vec![]);
+        assert!(harness.exited);
+    }
+
+    #[test]
+    fn switcher_opens_saved_connections_in_group_order_and_reconnect_keeps_the_tile() {
+        use crate::connection_profiles::{ConnectionKind, Profile};
+        let mut harness = Harness::new();
+        harness.manager.root.connection_list_mut().groups_first = true;
+        let (scratch, grouped) = {
+            let saved = harness.manager.root.saved_connections_mut();
+            let group = saved.add_group("Meteor".into()).unwrap();
+            let mut ids = Vec::new();
+            for (name, group) in [("Scratch", None), ("Meteor local", Some(group))] {
+                let mut profile = Profile::draft(
+                    name.into(),
+                    ConnectionKind::SQLite {
+                        path: ":memory:".into(),
+                    },
+                );
+                profile.group = group;
+                ids.push(saved.add_profile(profile).unwrap());
+            }
+            (ids[0], ids[1])
+        };
+        let names = |harness: &mut Harness| -> Vec<String> {
+            harness
+                .manager
+                .tiles()
+                .into_iter()
+                .map(|tile| tile.name)
+                .collect()
+        };
+        // From the manager with nothing open, the switcher's search opens a saved
+        // connection on Enter.
+        harness.manager.open_switcher();
+        harness.frame(vec![]);
+        harness.frame(vec![egui::Event::Text("scratch".into())]);
+        harness.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(harness.manager.switcher.is_none());
+        harness.settle();
+        assert_eq!(names(&mut harness), ["Scratch"]);
+        let first = harness.manager.windows[0].id;
+        assert_eq!(harness.manager.showing(), Some(first));
+        assert_eq!(harness.manager.windows[0].profile_id(), Some(scratch));
+        // A grouped connection opened later still sits before the ungrouped one.
+        let ctx = harness.ctx.clone();
+        harness.manager.begin_opening(&ctx, grouped, None);
+        harness.settle();
+        assert_eq!(names(&mut harness), ["Meteor local", "Scratch"]);
+        let second = harness
+            .manager
+            .windows
+            .iter()
+            .find(|window| window.profile_id() == Some(grouped))
+            .unwrap()
+            .id;
+        assert_eq!(harness.manager.showing(), Some(second));
+        // Choosing one that is already open switches to it instead of opening it twice.
+        harness.manager.open_switcher();
+        harness.frame(vec![]);
+        harness.frame(vec![egui::Event::Text("scratch".into())]);
+        harness.key(egui::Key::Enter, egui::Modifiers::NONE);
+        harness.settle();
+        assert_eq!(harness.manager.windows.len(), 2);
+        assert_eq!(harness.manager.showing(), Some(first));
+        // Reconnect starts a fresh session in the same tile: the old one is archived
+        // and the saved connection is asked for again, in place.
+        let position = |harness: &Harness| {
+            harness
+                .manager
+                .windows
+                .iter()
+                .position(|window| window.id == first)
+                .unwrap()
+        };
+        let place = position(&harness);
+        harness.manager.request_reconnect(&ctx, first);
+        let replace = harness.manager.drive_opening(&ctx);
+        assert_eq!(replace, Some((scratch, first)));
+        assert_eq!(harness.manager.collect_requests(replace), Some(first));
+        assert_eq!(harness.manager.windows.len(), 2);
+        let window = &harness.manager.windows[place];
+        assert!(window.id == first && window.app.is_none() && window.request.is_some());
+        harness.settle();
+        assert_eq!(names(&mut harness), ["Meteor local", "Scratch"]);
+        assert_eq!(position(&harness), place);
+        assert_eq!(harness.manager.windows[place].profile_id(), Some(scratch));
+        assert_eq!(harness.manager.showing(), Some(first));
+        assert!(!harness.exited);
+    }
+
+    /// Save a SQLite profile in the root's list, as the manager's form would.
+    fn save_sqlite(
+        harness: &mut Harness,
+        name: &str,
+        path: &std::path::Path,
+    ) -> crate::connection_profiles::ProfileId {
+        use crate::connection_profiles::{ConnectionKind, Profile};
+        harness
+            .manager
+            .root
+            .saved_connections_mut()
+            .add_profile(Profile::draft(
+                name.into(),
+                ConnectionKind::SQLite { path: path.into() },
+            ))
+            .unwrap()
+    }
+
+    #[test]
+    fn edit_request_opens_the_manager_and_a_plain_request_the_switcher() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut harness = Harness::new();
+        // Its folder does not exist, so the file cannot be opened.
+        let missing = directory.path().join("missing").join("shop.db");
+        let unreachable = save_sqlite(&mut harness, "Shop", &missing);
+        let scratch = save_sqlite(&mut harness, "Scratch", std::path::Path::new(":memory:"));
+        let ctx = harness.ctx.clone();
+        harness.manager.begin_opening(&ctx, unreachable, None);
+        harness.settle();
+        let id = harness.manager.windows[0].id;
+        assert_eq!(harness.manager.showing(), Some(id));
+        // It never connected, and is still known by its saved profile.
+        let window = &harness.manager.windows[0];
+        assert!(window.app.as_ref().unwrap().active_profile_id().is_none());
+        assert_eq!(window.profile_id(), Some(unreachable));
+        // Opening another leaves that one in the manager's form.
+        harness.manager.begin_opening(&ctx, scratch, None);
+        harness.settle();
+        assert_eq!(harness.manager.root.manager_draft_id(), Some(scratch));
+        harness.manager.activate(&ctx, id);
+        let output = harness.frame(vec![]);
+        assert!(painted(&output, "Can't open Shop").is_some());
+        // The message's own button asks for the manager and for this connection.
+        harness.click(painted(&output, "Edit connection…").unwrap().center());
+        assert!(harness.manager.manager_open && harness.manager.switcher.is_none());
+        assert_eq!(harness.manager.root.manager_draft_id(), Some(unreachable));
+        let output = harness.frame(vec![]);
+        assert!(harness.manager.showing().is_none());
+        assert!(painted(&output, "Can't open Shop").is_none());
+        // The manager shortcut alone still means the switcher.
+        harness.manager.activate(&ctx, id);
+        harness.frame(vec![]);
+        harness.key(egui::Key::N, egui::Modifiers::COMMAND);
+        assert!(harness.manager.switcher.is_some() && !harness.manager.manager_open);
+        assert!(!harness.exited);
+    }
+
+    #[test]
+    fn strip_and_switcher_order_sections_as_the_manager_list_does() {
+        use crate::connection_profiles::ListSort;
+        let mut harness = Harness::new();
+        let memory = std::path::Path::new(":memory:");
+        let scratch = save_sqlite(&mut harness, "Scratch", memory);
+        let grouped = save_sqlite(&mut harness, "Meteor local", memory);
+        let other = save_sqlite(&mut harness, "Amber local", memory);
+        {
+            let saved = harness.manager.root.saved_connections_mut();
+            let meteor = saved.add_group("Meteor".into()).unwrap();
+            let amber = saved.add_group("Amber".into()).unwrap();
+            for profile in &mut saved.profiles {
+                if profile.id == grouped {
+                    profile.group = Some(meteor);
+                } else if profile.id == other {
+                    profile.group = Some(amber);
+                }
+            }
+        }
+        let ctx = harness.ctx.clone();
+        for profile in [grouped, scratch, other] {
+            harness.manager.begin_opening(&ctx, profile, None);
+            harness.settle();
+        }
+        let strip = |harness: &mut Harness| -> Vec<String> {
+            harness
+                .manager
+                .tiles()
+                .into_iter()
+                .map(|tile| tile.name)
+                .collect()
+        };
+        // What the manager list is drawn from, as the names of its sections' members.
+        let listed = |harness: &Harness| -> Vec<String> {
+            let saved = harness.manager.root.saved_connections();
+            saved
+                .list_order(harness.manager.root.connection_list())
+                .into_iter()
+                .flat_map(|(_, members)| members)
+                .map(|index| saved.profiles[index].name.clone())
+                .collect()
+        };
+        // The list's default has the connections with no group above the groups.
+        assert_eq!(
+            strip(&mut harness),
+            ["Scratch", "Meteor local", "Amber local"]
+        );
+        assert_eq!(strip(&mut harness), listed(&harness));
+        harness.manager.root.connection_list_mut().groups_first = true;
+        assert_eq!(
+            strip(&mut harness),
+            ["Meteor local", "Amber local", "Scratch"]
+        );
+        assert_eq!(strip(&mut harness), listed(&harness));
+        harness.manager.root.connection_list_mut().sort = ListSort::Name;
+        assert_eq!(
+            strip(&mut harness),
+            ["Amber local", "Meteor local", "Scratch"]
+        );
+        assert_eq!(strip(&mut harness), listed(&harness));
+        // The switcher's saved sections come in the same order.
+        harness.manager.open_switcher();
+        harness.frame(vec![]);
+        let output = harness.frame(vec![]);
+        let top = |name: &str| painted(&output, name).unwrap().top();
+        assert!(top("Amber") < top("Meteor") && top("Meteor") < top("Scratch"));
+        harness.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!harness.exited);
+    }
+
+    #[test]
+    fn opening_from_the_switcher_records_recent_use_as_the_manager_does() {
+        let mut harness = Harness::new();
+        let memory = std::path::Path::new(":memory:");
+        let first = save_sqlite(&mut harness, "First", memory);
+        let second = save_sqlite(&mut harness, "Second", memory);
+        assert!(harness.manager.root.connection_list().recent.is_empty());
+        let choose = |harness: &mut Harness, search: &str| {
+            harness.manager.open_switcher();
+            harness.frame(vec![]);
+            harness.frame(vec![egui::Event::Text(search.into())]);
+            harness.key(egui::Key::Enter, egui::Modifiers::NONE);
+            harness.settle();
+        };
+        choose(&mut harness, "second");
+        assert_eq!(harness.manager.root.connection_list().recent, [second]);
+        choose(&mut harness, "first");
+        assert_eq!(
+            harness.manager.root.connection_list().recent,
+            [first, second]
+        );
+        // Switching to one that is already open is not opening it again.
+        choose(&mut harness, "second");
+        assert_eq!(harness.manager.windows.len(), 2);
+        assert_eq!(
+            harness.manager.root.connection_list().recent,
+            [first, second]
+        );
+        assert!(!harness.exited);
+    }
+
+    /// A SQLite file the worker can open.
+    fn create_database(path: &std::path::Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute_batch("CREATE TABLE listings(id INTEGER PRIMARY KEY)")
+            .unwrap();
+    }
+
+    #[test]
+    fn strip_and_switcher_draw_from_the_order_the_manager_keeps() {
+        let mut harness = Harness::new();
+        let memory = std::path::Path::new(":memory:");
+        let first = save_sqlite(&mut harness, "First", memory);
+        let second = save_sqlite(&mut harness, "Second", memory);
+        let ctx = harness.ctx.clone();
+        for profile in [first, second] {
+            harness.manager.begin_opening(&ctx, profile, None);
+            harness.settle();
+        }
+        // How often the order was worked out over four frames.
+        let worked_out = |harness: &mut Harness| {
+            let before = harness.manager.root.connection_list_computed().0;
+            for _ in 0..4 {
+                harness.frame(vec![]);
+            }
+            harness.manager.root.connection_list_computed().0 - before
+        };
+        // Opening marked the connection as used, which the next frame takes in.
+        harness.frame(vec![]);
+        // The strip alone, then with the switcher open over the workspace.
+        assert_eq!(worked_out(&mut harness), 0);
+        harness.manager.open_switcher();
+        assert_eq!(worked_out(&mut harness), 0);
+        assert!(harness.manager.switcher.is_some());
+        // A changed option is worked out once, for the strip and the switcher alike.
+        harness.manager.root.connection_list_mut().groups_first = true;
+        assert_eq!(worked_out(&mut harness), 1);
+        assert!(!harness.exited);
+    }
+
+    fn strip_tile(harness: &mut Harness, id: egui::ViewportId) -> connection_strip::Tile {
+        harness
+            .manager
+            .tiles()
+            .into_iter()
+            .find(|tile| tile.id == id)
+            .unwrap()
+    }
+
+    #[test]
+    fn reconnect_reopens_a_failed_saved_connection_from_its_profile_as_saved_now() {
+        use crate::connection_profiles::ConnectionKind;
+        let directory = tempfile::tempdir().unwrap();
+        let mut harness = Harness::new();
+        let missing = directory.path().join("missing").join("shop.db");
+        let profile = save_sqlite(&mut harness, "Shop", &missing);
+        let other = save_sqlite(&mut harness, "Other", std::path::Path::new(":memory:"));
+        let ctx = harness.ctx.clone();
+        harness.manager.begin_opening(&ctx, profile, None);
+        harness.settle();
+        // Opening another leaves that one in the manager's form.
+        harness.manager.begin_opening(&ctx, other, None);
+        harness.settle();
+        let failed = harness.manager.windows[0].id;
+        let first = harness.manager.windows[1].id;
+        assert_eq!(harness.manager.windows[0].profile_id(), Some(profile));
+        assert!(strip_tile(&mut harness, failed).failed);
+        // Still unreachable: the tile stays where it is and fails the same way.
+        harness.manager.activate(&ctx, first);
+        harness.manager.request_reconnect(&ctx, failed);
+        assert!(harness.manager.opening.is_some());
+        harness.settle();
+        assert_eq!(harness.ids(), [failed, first]);
+        assert_eq!(harness.manager.showing(), Some(failed));
+        assert!(strip_tile(&mut harness, failed).failed);
+        // The profile is saved with a path to a database that exists, and the
+        // manager's form is left on another connection. Reconnect reads the profile
+        // as saved now; sending the old connect again would fail.
+        harness.manager.begin_opening(&ctx, other, None);
+        harness.settle();
+        let moved = directory.path().join("moved").join("shop.db");
+        create_database(&moved);
+        for saved in &mut harness.manager.root.saved_connections_mut().profiles {
+            if saved.id == profile {
+                saved.connection = ConnectionKind::SQLite {
+                    path: moved.clone(),
+                };
+            }
+        }
+        harness.manager.request_reconnect(&ctx, failed);
+        harness.settle();
+        assert_eq!(harness.ids(), [failed, first]);
+        let app = harness.manager.windows[0].app.as_ref().unwrap();
+        assert!(app.has_connection() && !app.connection_unreachable());
+        assert_eq!(app.active_profile_id(), Some(profile));
+        assert!(!strip_tile(&mut harness, failed).failed);
+        assert!(!harness.exited);
+    }
+
+    #[test]
+    fn reconnect_retries_a_failed_connection_that_has_no_saved_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut harness = Harness::new();
+        let path = directory.path().join("missing").join("notes.db");
+        let first = harness.open_demo("First");
+        let failed = harness.open_demo("notes.db");
+        harness.manager.windows[1].request = Some(WindowRequest {
+            recover_sql: false,
+            identity: None,
+            title: "notes.db".into(),
+            connection: WindowConnection::Sqlite(path.clone()),
+        });
+        harness.settle();
+        assert_eq!(harness.manager.showing(), Some(first));
+        let tile = strip_tile(&mut harness, failed);
+        assert!(tile.failed && harness.manager.windows[1].profile_id().is_none());
+        let workspace = |harness: &Harness| {
+            &**harness.manager.windows[1].app.as_ref().unwrap() as *const Rustable
+        };
+        let before = workspace(&harness);
+        let ctx = harness.ctx.clone();
+        // Nothing saved to open again: the same connect is sent from the same workspace.
+        harness.manager.request_reconnect(&ctx, failed);
+        assert!(harness.manager.opening.is_none());
+        assert_eq!(harness.manager.showing(), Some(failed));
+        harness.settle();
+        assert!(strip_tile(&mut harness, failed).failed && workspace(&harness) == before);
+        // Once the database is there, the same connect opens it.
+        create_database(&path);
+        harness.manager.request_reconnect(&ctx, failed);
+        harness.settle();
+        let window = &harness.manager.windows[1];
+        assert!(window.id == failed && workspace(&harness) == before);
+        let app = window.app.as_ref().unwrap();
+        assert!(app.has_connection() && !app.connection_unreachable());
+        assert!(!strip_tile(&mut harness, failed).failed);
+        assert_eq!(harness.manager.windows.len(), 2);
+        assert!(!harness.exited);
+    }
+
+    #[test]
+    fn opening_a_connection_that_is_still_connecting_shows_its_tile() {
+        let mut harness = Harness::new();
+        let memory = std::path::Path::new(":memory:");
+        let scratch = save_sqlite(&mut harness, "Scratch", memory);
+        let grouped = save_sqlite(&mut harness, "Meteor local", memory);
+        {
+            let saved = harness.manager.root.saved_connections_mut();
+            let meteor = saved.add_group("Meteor".into()).unwrap();
+            for profile in &mut saved.profiles {
+                if profile.id == grouped {
+                    profile.group = Some(meteor);
+                }
+            }
+        }
+        let ctx = harness.ctx.clone();
+        // What a frame does with a request from the manager, stopped before the
+        // worker's reply is read: the workspace exists and is still connecting.
+        let ask = |harness: &mut Harness, profile| {
+            harness.manager.begin_opening(&ctx, profile, None);
+            let replace = harness.manager.drive_opening(&ctx);
+            assert!(harness.manager.opening.is_none() && replace.is_none());
+            let opened = harness.manager.collect_requests(replace);
+            harness.manager.start_requests(&ctx);
+            opened.unwrap()
+        };
+        let other = ask(&mut harness, scratch);
+        let id = ask(&mut harness, grouped);
+        let window = |harness: &Harness| {
+            let windows = &harness.manager.windows;
+            windows.iter().position(|window| window.id == id).unwrap()
+        };
+        let app = harness.manager.windows[window(&harness)]
+            .app
+            .as_ref()
+            .unwrap();
+        assert!(app.active_profile_id().is_none() && app.close_work_blocked());
+        // It already answers to its profile, and so sits in its group.
+        assert_eq!(
+            harness.manager.windows[window(&harness)].profile_id(),
+            Some(grouped)
+        );
+        let tile = strip_tile(&mut harness, id);
+        assert!(tile.group.is_some() && !tile.failed);
+        harness.manager.root.connection_list_mut().groups_first = true;
+        let order: Vec<_> = harness.manager.tiles().iter().map(|tile| tile.id).collect();
+        assert_eq!(order, [id, other]);
+        // Asked for again, from the manager or the switcher: the same tile, no copy.
+        assert_eq!(ask(&mut harness, grouped), id);
+        assert_eq!(harness.manager.windows.len(), 2);
+        harness.manager.activate(&ctx, other);
+        harness.manager.open_switcher();
+        harness.frame(vec![]);
+        harness.frame(vec![egui::Event::Text("meteor".into())]);
+        // Past its row under Open and its group, to its row among the saved ones.
+        harness.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        harness.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        harness.key(egui::Key::Enter, egui::Modifiers::NONE);
+        harness.settle();
+        assert_eq!(harness.manager.windows.len(), 2);
+        assert_eq!(harness.manager.showing(), Some(id));
+        let app = harness.manager.windows[window(&harness)]
+            .app
+            .as_ref()
+            .unwrap();
+        assert_eq!(app.active_profile_id(), Some(grouped));
+        assert!(!harness.exited);
+    }
+
+    #[test]
+    fn opening_a_failed_connection_again_replaces_it_in_the_same_place() {
+        use crate::connection_profiles::ConnectionKind;
+        let directory = tempfile::tempdir().unwrap();
+        let mut harness = Harness::new();
+        let memory = std::path::Path::new(":memory:");
+        let missing = directory.path().join("missing").join("shop.db");
+        let before = save_sqlite(&mut harness, "Before", memory);
+        let shop = save_sqlite(&mut harness, "Shop", &missing);
+        let after = save_sqlite(&mut harness, "After", memory);
+        let ctx = harness.ctx.clone();
+        for profile in [before, shop, after] {
+            harness.manager.begin_opening(&ctx, profile, None);
+            harness.settle();
+        }
+        let ids = harness.ids();
+        let failed = ids[1];
+        assert_eq!(harness.manager.windows[1].profile_id(), Some(shop));
+        assert!(strip_tile(&mut harness, failed).failed);
+        // Its settings are corrected in the manager, and it is opened from there.
+        let fixed = directory.path().join("fixed").join("shop.db");
+        create_database(&fixed);
+        for saved in &mut harness.manager.root.saved_connections_mut().profiles {
+            if saved.id == shop {
+                saved.connection = ConnectionKind::SQLite {
+                    path: fixed.clone(),
+                };
+            }
+        }
+        harness.manager.open_manager(&ctx);
+        harness.manager.begin_opening(&ctx, shop, None);
+        harness.settle();
+        // The same tile in the same place. The old session could only fail again,
+        // so a connection means the new request, with the new settings, took over.
+        assert_eq!(harness.ids(), ids);
+        assert_eq!(harness.manager.showing(), Some(failed));
+        let app = harness.manager.windows[1].app.as_ref().unwrap();
+        assert!(app.has_connection() && !app.connection_unreachable());
+        assert!(!strip_tile(&mut harness, failed).failed);
+        // Open and working, it is only shown. A staged edit marks the session: it
+        // would be gone had the session been replaced.
+        harness.manager.windows[1]
+            .app
+            .as_mut()
+            .unwrap()
+            .stage_change_for_test();
+        harness.manager.activate(&ctx, ids[0]);
+        harness.manager.begin_opening(&ctx, shop, None);
+        for _ in 0..4 {
+            harness.frame(vec![]);
+        }
+        assert_eq!(harness.ids(), ids);
+        assert_eq!(harness.manager.showing(), Some(failed));
+        let app = harness.manager.windows[1].app.as_ref().unwrap();
+        assert!(app.has_pending_edits() && app.has_connection());
+        assert!(!harness.exited);
+    }
+
+    /// One request per specialized browser, each with settings its worker rejects
+    /// before it reaches the network: a real worker and a real reply, no server.
+    fn rejected_requests() -> Vec<(&'static str, WindowConnection)> {
+        vec![
+            (
+                "Redis",
+                WindowConnection::Redis {
+                    settings: Box::new(crate::redis_settings::Settings {
+                        host: String::new(),
+                        ..Default::default()
+                    }),
+                    password: String::new(),
+                    sentinel_password: String::new(),
+                },
+            ),
+            (
+                "Documents",
+                WindowConnection::Document {
+                    settings: crate::document_connection::Settings {
+                        endpoint: String::new(),
+                        ..Default::default()
+                    },
+                    credentials: Default::default(),
+                },
+            ),
+            (
+                "Cassandra",
+                WindowConnection::Cassandra {
+                    settings: crate::cassandra_connection::Settings {
+                        host: String::new(),
+                        ..Default::default()
+                    },
+                    credentials: Default::default(),
+                },
+            ),
+            (
+                "InfluxDB",
+                WindowConnection::InfluxDb {
+                    settings: crate::influx_connection::Settings {
+                        endpoint: String::new(),
+                        ..Default::default()
+                    },
+                    credentials: Default::default(),
+                },
+            ),
+            (
+                "DynamoDB",
+                WindowConnection::DynamoDb {
+                    settings: crate::aws_connection::Settings {
+                        service: crate::aws_connection::Service::Athena,
+                        ..Default::default()
+                    },
+                    credentials: Default::default(),
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn specialized_connections_off_screen_read_their_replies_and_then_stay_idle() {
+        let mut harness = Harness::new();
+        let first = harness.open_demo("First");
+        for (title, connection) in rejected_requests() {
+            harness.open_demo(title);
+            harness.manager.windows.last_mut().unwrap().request = Some(WindowRequest {
+                recover_sql: false,
+                identity: None,
+                title: title.into(),
+                connection,
+            });
+        }
+        harness.frame(vec![]);
+        assert_eq!(harness.manager.showing(), Some(first));
+        // Each has a worker and a request with it; none is ever drawn.
+        let browsers = |harness: &Harness| -> Vec<(bool, bool)> {
+            harness.manager.windows[1..]
+                .iter()
+                .map(|window| {
+                    let app = window.app.as_ref().unwrap();
+                    assert!(!app.has_query_tabs());
+                    (app.close_work_blocked(), window.failed())
+                })
+                .collect()
+        };
+        // As the native loop does: draw only when a frame was asked for. A reply
+        // must wake the window by itself, and be read although its workspace is
+        // not on screen.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut frames = 0;
+        while harness
+            .manager
+            .windows
+            .iter()
+            .any(|window| window.apps().any(Rustable::close_work_blocked))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "off screen and still busy: {:?}",
+                browsers(&harness)
+            );
+            if harness.ctx.has_requested_repaint() {
+                harness.frame(vec![]);
+                frames += 1;
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        assert_eq!(harness.manager.showing(), Some(first));
+        assert_eq!(browsers(&harness), [(false, true); 5]);
+        // The strip shows the outcome, and then nothing asks for another frame.
+        for _ in 0..20 {
+            if !harness.ctx.has_requested_repaint() {
+                break;
+            }
+            harness.frame(vec![]);
+            frames += 1;
+        }
+        assert!(frames < 200, "{frames} frames for five replies");
+        let failed = harness.manager.tiles();
+        assert!(failed[1..].iter().all(|tile| tile.failed) && !failed[0].failed);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(
+            !harness.ctx.has_requested_repaint(),
+            "idle connections keep the window repainting: {:?}",
+            harness.ctx.repaint_causes()
+        );
+        assert!(!harness.exited);
+    }
+
+    #[test]
+    fn compact_layout_follows_the_width_left_of_the_strip() {
+        let mut harness = Harness::new();
+        // Wide enough for the full layout on its own, but not beside the strip.
+        harness.size = egui::vec2(760.0, 700.0);
+        harness.frame(vec![]);
+        let ctx = harness.ctx.clone();
+        // With nothing open there is no strip, and the manager has the whole width.
+        assert_eq!(workspace_width(&ctx), 760.0);
+        harness.open_demo("First");
+        harness.settle();
+        let wide = |harness: &mut Harness| {
+            harness.frame(vec![]);
+            // The sidebar's own heading: drawn beside the grid only in the full layout.
+            painted(&harness.frame(vec![]), "Queries").is_some()
+        };
+        assert_eq!(workspace_width(&ctx), 692.0);
+        assert!(!wide(&mut harness));
+        // The narrower strip leaves more, though still not enough.
+        harness.manager.strip_icons_only = true;
+        assert!(!wide(&mut harness));
+        assert_eq!(workspace_width(&ctx), 712.0);
+        harness.size.x = 768.0;
+        assert!(wide(&mut harness));
+        assert_eq!(workspace_width(&ctx), 720.0);
+        // With the names back the strip takes the difference again.
+        harness.manager.strip_icons_only = false;
+        assert!(!wide(&mut harness));
+        harness.size.x = 788.0;
+        assert!(wide(&mut harness));
+        assert!(!harness.exited);
+        // A workspace that nothing hosts still goes by its window.
+        let alone = egui::Context::default();
+        let _ = alone.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 480.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| assert_eq!(workspace_width(ctx), 640.0),
+        );
+    }
+
+    #[test]
+    fn strip_choice_is_saved_and_restored() {
+        #[derive(Default)]
+        struct Storage(std::collections::HashMap<String, String>);
+        impl eframe::Storage for Storage {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.into(), value);
+            }
+            fn flush(&mut self) {}
+        }
+        use eframe::App as _;
+        let ctx = egui::Context::default();
+        let mut manager = test_manager(&ctx);
+        let mut storage = Storage::default();
+        manager.save(&mut storage);
+        // "Icons and text" is the default, and what settings from before the strip load as.
+        assert_eq!(
+            eframe::get_value::<bool>(&storage, STRIP_ICONS_ONLY),
+            Some(false)
+        );
+        assert_eq!(
+            eframe::get_value::<bool>(&Storage::default(), STRIP_ICONS_ONLY),
+            None
+        );
+        manager.strip_icons_only = true;
+        manager.save(&mut storage);
+        assert_eq!(
+            eframe::get_value::<bool>(&storage, STRIP_ICONS_ONLY),
+            Some(true)
         );
     }
 
@@ -1251,17 +2886,112 @@ mod launcher_tests {
         }
     }
     #[test]
-    fn launcher_geometry_fits_small_displays_and_does_not_fill_large_ones() {
-        assert_eq!(launcher_size(None), LAUNCHER_SIZE);
+    fn window_fit_keeps_the_size_it_finds_and_only_makes_room() {
+        assert_eq!(LAUNCHER_SIZE, egui::vec2(1280.0, 820.0));
+        assert_eq!(MIN_WINDOW_SIZE, egui::vec2(960.0, 640.0));
+        let display = Some(egui::vec2(1920.0, 1080.0));
+        assert_eq!(window_fit(None, None), (MIN_WINDOW_SIZE, None));
+        assert_eq!(window_fit(None, display), (MIN_WINDOW_SIZE, None));
+        // Sizes a user may already have, the launcher's old 960 by 860 among them.
+        for size in [
+            egui::vec2(960.0, 860.0),
+            egui::vec2(960.0, 640.0),
+            egui::vec2(1280.0, 820.0),
+            egui::vec2(1600.0, 1000.0),
+            egui::vec2(3000.0, 1700.0),
+        ] {
+            assert_eq!(window_fit(Some(size), display), (MIN_WINDOW_SIZE, None));
+            assert_eq!(window_fit(Some(size), None), (MIN_WINDOW_SIZE, None));
+        }
+        // Below the minimum it grows, on the short side only.
         assert_eq!(
-            launcher_size(Some(egui::vec2(1440.0, 900.0))),
-            egui::vec2(960.0, 800.0)
+            window_fit(Some(egui::vec2(760.0, 560.0)), display).1,
+            Some(MIN_WINDOW_SIZE)
         );
         assert_eq!(
-            launcher_size(Some(egui::vec2(3840.0, 2160.0))),
-            LAUNCHER_SIZE
+            window_fit(Some(egui::vec2(800.0, 900.0)), display).1,
+            Some(egui::vec2(960.0, 900.0))
         );
-        assert_eq!(launcher_size(Some(egui::Vec2::ZERO)), LAUNCHER_SIZE);
+        // A small display lowers the minimum instead of pushing the window off it.
+        assert_eq!(
+            window_fit(
+                Some(egui::vec2(900.0, 480.0)),
+                Some(egui::vec2(1024.0, 600.0))
+            ),
+            (egui::vec2(960.0, 500.0), Some(egui::vec2(960.0, 500.0)))
+        );
+        assert_eq!(
+            window_fit(Some(egui::vec2(900.0, 480.0)), Some(egui::Vec2::ZERO)).0,
+            MIN_WINDOW_SIZE
+        );
+        // Whatever it finds, it never asks for less on either side.
+        for width in [300.0, 760.0, 959.0, 960.0, 1400.0, 4000.0] {
+            for height in [200.0, 560.0, 639.0, 640.0, 900.0, 2400.0] {
+                for monitor in [None, display, Some(egui::vec2(800.0, 600.0))] {
+                    let inner = egui::vec2(width, height);
+                    if let Some(size) = window_fit(Some(inner), monitor).1 {
+                        assert!(size.x >= width && size.y >= height, "{inner} to {size}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn first_frame_grows_a_window_below_the_minimum_and_leaves_any_other_alone() {
+        use eframe::App as _;
+        let first_frames = |inner: egui::Vec2| {
+            let ctx = egui::Context::default();
+            let mut manager = test_manager(&ctx);
+            manager.fit_window = true;
+            let mut commands = Vec::new();
+            for _ in 0..2 {
+                let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, inner);
+                let viewport = egui::ViewportInfo {
+                    focused: Some(true),
+                    inner_rect: Some(rect),
+                    monitor_size: Some(egui::vec2(1920.0, 1080.0)),
+                    ..Default::default()
+                };
+                let mut frame = eframe::Frame::_new_kittest();
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(rect),
+                        viewports: std::iter::once((egui::ViewportId::ROOT, viewport)).collect(),
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |ctx| manager.update(ctx, &mut frame),
+                );
+                commands.push(
+                    output.viewport_output[&egui::ViewportId::ROOT]
+                        .commands
+                        .iter()
+                        .filter(|command| {
+                            matches!(
+                                command,
+                                egui::ViewportCommand::InnerSize(_)
+                                    | egui::ViewportCommand::MinInnerSize(_)
+                            )
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+            }
+            commands
+        };
+        // A window from before the minimum grew, restored by eframe at its old size.
+        assert_eq!(
+            first_frames(egui::vec2(760.0, 560.0)),
+            [
+                vec![egui::ViewportCommand::InnerSize(MIN_WINDOW_SIZE)],
+                vec![]
+            ]
+        );
+        // The launcher's old size and a large workspace window are both left alone.
+        for size in [egui::vec2(960.0, 860.0), egui::vec2(1800.0, 1100.0)] {
+            assert_eq!(first_frames(size), [vec![], vec![]]);
+        }
     }
 }
 

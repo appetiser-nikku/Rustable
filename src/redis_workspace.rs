@@ -958,7 +958,9 @@ impl Workspace {
         self.preview_queue.clear();
         self.pending = None;
     }
-    fn poll(&mut self) {
+    /// Read worker replies. `show()` calls this; so does the window for a
+    /// workspace that is not on screen. It never asks for another frame.
+    pub(crate) fn poll(&mut self) {
         while let Ok(reply) = self.receiver.try_recv() {
             self.busy = false;
             self.browse_busy = false;

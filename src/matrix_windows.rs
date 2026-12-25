@@ -1,5 +1,6 @@
 //! Routing is local UI state only. Never reconnect, select a database, or replay
 //! commands to find a target. A hidden/closed/revoked workspace is not a fallback.
+//! With every connection in one window, only the one on screen can be a target.
 use super::*;
 use serde_json::json;
 
@@ -14,12 +15,7 @@ impl SessionWindows {
             self.windows.push(SessionWindow {
                 id: egui::ViewportId::from_hash_of("matrix-fixture"),
                 title: "Matrix SQLite fixture".into(),
-                size_key: None,
-                initial_size: if std::env::var_os("RUSTABLE_MATRIX_NARROW").is_some() {
-                    [760.0, 760.0]
-                } else {
-                    [1280.0, 820.0]
-                },
+                profile: None,
                 request: Some(WindowRequest {
                     recover_sql: false,
                     identity: None,
@@ -48,11 +44,12 @@ impl SessionWindows {
                 .try_send(Err("Request expired before execution".into()));
             return;
         }
+        let showing = self.showing();
         if request.name == "list_workspaces" {
             let workspaces: Vec<_> = self
                 .windows
                 .iter()
-                .filter(|window| !window.closed)
+                .filter(|window| !window.closed && Some(window.id) == showing)
                 .filter_map(|window| window.app.as_ref()?.matrix_summary())
                 .take(50)
                 .collect();
@@ -74,12 +71,13 @@ impl SessionWindows {
         let id = request.arguments["workspace_id"].as_u64();
         if let Some(window) = self.windows.iter_mut().find(|window| {
             !window.closed
+                && Some(window.id) == showing
                 && id.is_some()
                 && window.app.as_ref().is_some_and(|app| app.matrix_id() == id)
         }) {
             if let Some(app) = &mut window.app {
                 app.handle_matrix(request);
-                ctx.request_repaint_of(window.id);
+                ctx.request_repaint();
             }
         } else {
             let _ = request.reply.try_send(Err("Workspace is closed, inactive, or its permission changed. Ask the user to enable the intended workspace and list it again; do not switch targets automatically.".into()));
@@ -114,8 +112,7 @@ mod tests {
         SessionWindow {
             id: egui::ViewportId::from_hash_of(id),
             title: "Fixture".into(),
-            size_key: None,
-            initial_size: [1280.0, 820.0],
+            profile: None,
             request: None,
             app: Some(workspace(ctx, enabled)),
             parked: vec![],
@@ -152,6 +149,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut manager = super::super::launcher_tests::test_manager(&ctx);
         manager.windows = (0..4).map(|id| window(&ctx, id, true)).collect();
+        manager.active = Some(manager.windows[3].id);
         let id = manager.windows[3]
             .app
             .as_ref()
@@ -191,6 +189,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut manager = super::super::launcher_tests::test_manager(&ctx);
         manager.windows = vec![window(&ctx, 1, true), window(&ctx, 2, false)];
+        manager.active = Some(manager.windows[0].id);
         let id = manager.windows[0]
             .app
             .as_ref()
@@ -258,6 +257,7 @@ mod tests {
         window.parked.push(workspace(&ctx, false));
         window.switch_workspace(0);
         assert!(window.parked[0].matrix_summary().is_none());
+        manager.active = Some(window.id);
         manager.windows.push(window);
         assert!(
             request(
@@ -294,5 +294,92 @@ mod tests {
             .unwrap()
             .grant_matrix_for_test();
         assert!(request(&mut manager, &ctx, "workspace", json!({"workspace_id":id})).is_err());
+    }
+
+    #[test]
+    fn matrix_reaches_only_the_connection_on_screen_and_pauses_the_one_left() {
+        let ctx = egui::Context::default();
+        let mut manager = super::super::launcher_tests::test_manager(&ctx);
+        manager.windows = vec![window(&ctx, 1, true), window(&ctx, 2, true)];
+        let (first, second) = (manager.windows[0].id, manager.windows[1].id);
+        let id = |manager: &SessionWindows, index: usize| {
+            manager.windows[index]
+                .app
+                .as_ref()
+                .unwrap()
+                .matrix_id()
+                .unwrap()
+        };
+        let (first_id, second_id) = (id(&manager, 0), id(&manager, 1));
+        manager.active = Some(first);
+        // Both are enabled, but only the one on screen is listed or routed to.
+        let listed = request(&mut manager, &ctx, "list_workspaces", json!({})).unwrap();
+        assert_eq!(listed["workspaces"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["workspaces"][0]["workspace_id"], first_id);
+        assert!(
+            request(
+                &mut manager,
+                &ctx,
+                "workspace",
+                json!({"workspace_id":second_id})
+            )
+            .is_err()
+        );
+        assert!(
+            request(
+                &mut manager,
+                &ctx,
+                "workspace",
+                json!({"workspace_id":first_id})
+            )
+            .is_ok()
+        );
+        // Switching pauses the connection left behind; the other keeps its own grant.
+        manager.activate(&ctx, second);
+        assert!(
+            manager.windows[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .matrix_summary()
+                .is_none()
+        );
+        let listed = request(&mut manager, &ctx, "list_workspaces", json!({})).unwrap();
+        assert_eq!(listed["workspaces"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["workspaces"][0]["workspace_id"], second_id);
+        assert!(
+            request(
+                &mut manager,
+                &ctx,
+                "workspace",
+                json!({"workspace_id":first_id})
+            )
+            .is_err()
+        );
+        // The manager taking the main area hides the workspace, so it pauses too.
+        manager.open_manager(&ctx);
+        let listed = request(&mut manager, &ctx, "list_workspaces", json!({})).unwrap();
+        assert!(listed["workspaces"].as_array().unwrap().is_empty());
+        assert!(
+            request(
+                &mut manager,
+                &ctx,
+                "workspace",
+                json!({"workspace_id":second_id})
+            )
+            .is_err()
+        );
+        // Coming back does not restore access; the user enables it again.
+        manager.activate(&ctx, second);
+        let listed = request(&mut manager, &ctx, "list_workspaces", json!({})).unwrap();
+        assert!(listed["workspaces"].as_array().unwrap().is_empty());
+        manager.windows[1]
+            .app
+            .as_mut()
+            .unwrap()
+            .grant_matrix_for_test();
+        assert_ne!(id(&manager, 1), second_id);
+        let listed = request(&mut manager, &ctx, "list_workspaces", json!({})).unwrap();
+        assert_eq!(listed["workspaces"][0]["workspace_id"], id(&manager, 1));
     }
 }

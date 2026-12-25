@@ -3,7 +3,10 @@
 import importlib.util
 import json
 from pathlib import Path
+import tempfile
+import types
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location('ui_performance', Path(__file__).with_name('ui-performance.py'))
 bench = importlib.util.module_from_spec(spec)
@@ -57,6 +60,33 @@ sidebar 2000 objects p50=0.05 p95=0.06 ms''')
         for value in [0, -1, float('nan'), float('inf')]:
             with self.assertRaises(ValueError):
                 bench.parse_output('RUSTABLE_UI_BENCH ' + json.dumps(dict(name='sidebar/20', p95=value)))
+
+
+class OneWindowWorkloadTests(unittest.TestCase):
+    def test_tab_and_list_comparisons_combine(self):
+        tabs = bench.one_window_suite(True, False)
+        lists = bench.one_window_suite(False, True)
+        self.assertEqual((len(tabs[1]), len(lists[1])), (4, 9))
+        self.assertEqual(bench.one_window_suite(True, True), (tabs[0] + lists[0], tabs[1] | lists[1]))
+        self.assertEqual(bench.one_window_suite(False, False), ((), set()))
+
+    def test_combined_run_fails_when_either_workload_loses_a_case(self):
+        benchmarks, expected = bench.one_window_suite(True, True)
+        prefixes = dict(zip(benchmarks, ('tabs/', 'connections/')))
+
+        def measure(dropped):
+            def run(command, cwd, **kwargs):
+                names = sorted(name for name in expected if name.startswith(prefixes[command[1]]) and name != dropped)
+                return types.SimpleNamespace(stdout='\n'.join(
+                    'RUSTABLE_UI_BENCH ' + json.dumps(dict(name=name, p95=0.5)) for name in names))
+            with tempfile.TemporaryDirectory() as logs, mock.patch.object(bench, 'run', run), \
+                    mock.patch.object(bench, 'BENCHMARKS', benchmarks), mock.patch.object(bench, 'EXPECTED', expected):
+                return bench.measure('tests', '.', Path(logs), 'head', 0)
+
+        self.assertEqual(set(measure(None)), expected)
+        for dropped in ('tabs/strip/300/switch', 'connections/list/2000/search'):
+            with self.assertRaises(ValueError):
+                measure(dropped)
 
 
 if __name__ == '__main__':

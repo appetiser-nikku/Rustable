@@ -13,10 +13,10 @@ No special launcher or command-line flag is needed. Windows and the browser buil
 do not yet support the local Unix-socket MCP bridge.
 
 The normal connection manager opens. Open the intended connection, choose your
-query protection mode, then open the **AI** toolbar menu and choose **Enable AI
-control** in that connection’s window. Nothing is exposed to MCP until you enable
+query protection mode, then open the toolbar's **Settings** menu and tick **Enable
+AI control** for that connection. Nothing is exposed to MCP until you enable
 it. Redis is not supported.
-Choose **AI → Connect an AI agent… → Copy configuration** to get the live MCP
+Choose **Settings → Connect an AI agent… → Copy configuration** to get the live MCP
 configuration, or use **Connect an AI agent…** in the connection manager before
 opening a database. Paste it into your AI client's MCP configuration. **Manual
 setup** also provides separate command and argument copy controls for clients
@@ -24,7 +24,7 @@ with individual fields. The transport is stdio.
 
 Opening or copying these details does not enable database access; explicitly
 choose **Enable AI** in the connector dialog to enable the current SQL workspace
-and close the dialog, or **Enable AI control** in the AI menu. **Cancel** closes
+and close the dialog, or **Enable AI control** in the Settings menu. **Cancel** closes
 the dialog without changing access. Enabling is unavailable in the connection
 manager, during a pending operation, or while a transaction needs to finish.
 Keep Rustable open and
@@ -46,7 +46,7 @@ During an AI edit or query, the connection bar becomes an animated Matrix-style
 **AI is working** indicator. The editor and results remain visible with a muted
 appearance, while background input is disabled. Click **Stop** or press **Esc** to pause AI access
 and request cancellation of an active AI query. The working bar remains until the
-query worker acknowledges cancellation. When idle, use **AI → Pause AI access**.
+query worker acknowledges cancellation. When idle, untick **Settings → Enable AI control**.
 It does not undo committed writes or automatically roll back a transaction. Finish any transaction in the normal editor. You can continue editing
 all tabs. Enabling AI again grants a fresh target after takeover; stale requests
 cannot resume automatically. Switching databases, reconnecting, or changing schema
@@ -78,7 +78,12 @@ also revokes the grant. Inactive parked databases are not available through MCP.
 
 All tools except discovery require the exact `workspace_id`. IDs change when
 access is revoked. The client must ask the user to reenable the intended target;
-it must not substitute a different connection. Closing a window invalidates it.
+it must not substitute a different connection. Closing a connection invalidates it.
+
+Connections share one window, and only the one on screen is available. Switching
+to another connection, or showing the connection manager in its place, pauses AI
+access for the connection left behind, as parking a database does. Coming back
+does not restore it; enable AI control again for a fresh target.
 
 SQL uses the connection's existing database privileges. A workspace ID routes
 commands; it is not a database ACL or SQL sandbox. Query protection uses the normal Rustable execution gate. Alert and Safe modes
@@ -147,7 +152,7 @@ Requests and complete serialized MCP responses are capped at 128 KiB; SQL at
 up to 200 objects and 50 columns per object, with truncation indicators. Text in
 result previews is clipped. Socket IO and final serialization use a background
 thread, a bounded queue and deadlines. UI admission expires after three seconds.
-Commands wake the root and selected window on demand; no permanent repaint timer.
+Commands wake the window on demand; no permanent repaint timer.
 
 Execution still follows `run_query` → `execute_query` → the existing worker on
 the same live session. Discovery and inspection read local UI state. No extra

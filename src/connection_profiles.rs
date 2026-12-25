@@ -1,7 +1,7 @@
 //! Saved connection definitions contain addresses and key paths, never credentials.
 //! Vector order is display order. A profile belongs to one group or to the root.
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{collections::HashSet, path::PathBuf};
+use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProfileId(pub u64);
@@ -282,6 +282,232 @@ impl ConnectionKind {
             }
         }
     }
+
+    /// Clears every setting that names a file on this machine to run or to use as a
+    /// credential: SSH identity files, TLS certificates and keys, the Java runtime
+    /// and the JDBC jars. A connections file written by someone else must not be able
+    /// to choose those. A database file is what the connection opens, and is kept.
+    /// Returns whether anything was cleared.
+    ///
+    /// Every settings type is taken apart field by field, without `..`, so a field
+    /// added later does not compile until it is placed on one side of that line.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn clear_machine_paths(&mut self) -> bool {
+        fn path(path: &mut Option<PathBuf>) -> bool {
+            path.take().is_some()
+        }
+        fn text(path: &mut String) -> bool {
+            !std::mem::take(path).is_empty()
+        }
+        fn ssh(ssh: &mut Option<SshOptions>) -> bool {
+            let Some(SshOptions {
+                ignore_config: _,
+                host: _,
+                port: _,
+                user: _,
+                identity_file,
+            }) = ssh
+            else {
+                return false;
+            };
+            path(identity_file)
+        }
+        fn postgres(profile: &mut PostgresProfile) -> bool {
+            let PostgresProfile {
+                host: _,
+                port: _,
+                database: _,
+                user: _,
+                tls: _,
+                ssh: tunnel,
+            } = profile;
+            ssh(tunnel)
+        }
+        // `|`, not `||`: every field is cleared, whatever the ones before it held.
+        match self {
+            Self::Jdbc(crate::jdbc_connection::Settings {
+                engine: _,
+                host: _,
+                port: _,
+                database: _,
+                schema: _,
+                username: _,
+                tls: _,
+                java_path,
+                driver_jar,
+                bridge_jar,
+            }) => text(java_path) | text(driver_jar) | text(bridge_jar),
+            Self::Cassandra(crate::cassandra_connection::Settings {
+                host: _,
+                port: _,
+                keyspace: _,
+                username: _,
+                tls: _,
+                ca_file,
+            }) => text(ca_file),
+            Self::InfluxDb(crate::influx_connection::Settings {
+                version: _,
+                endpoint: _,
+                database: _,
+                organization: _,
+                username: _,
+            }) => false,
+            Self::Warehouse(crate::cloud_warehouse_connection::Settings {
+                engine: _,
+                endpoint: _,
+                project: _,
+                database: _,
+                schema: _,
+                location: _,
+                warehouse: _,
+                role: _,
+                token_kind: _,
+                maximum_bytes_billed: _,
+            }) => false,
+            Self::PgCompatible(crate::pg_compatible::Settings {
+                engine: _,
+                connection,
+            }) => postgres(connection),
+            // The database file is the target, not a credential.
+            Self::DuckDb(crate::duckdb_connection::Settings {
+                path: _,
+                read_only: _,
+                external_access: _,
+            }) => false,
+            Self::DynamoDb(crate::aws_connection::Settings {
+                service: _,
+                authentication: _,
+                region: _,
+                endpoint: _,
+            }) => false,
+            Self::SqlServer(crate::sqlserver_connection::Settings {
+                host: _,
+                port: _,
+                database: _,
+                username: _,
+                root_certificate,
+            }) => path(root_certificate),
+            Self::Athena(crate::aws_connection::AthenaSettings {
+                aws:
+                    crate::aws_connection::Settings {
+                        service: _,
+                        authentication: _,
+                        region: _,
+                        endpoint: _,
+                    },
+                catalog: _,
+                database: _,
+                workgroup: _,
+                output_location: _,
+                reuse_minutes: _,
+            }) => false,
+            Self::Service(crate::service_connection::Settings {
+                engine: _,
+                endpoint: _,
+                database: _,
+                username: _,
+                account_id: _,
+            }) => false,
+            // A MongoDB URI can name certificate and key files among its options.
+            Self::Document(crate::document_connection::Settings {
+                engine: _,
+                endpoint,
+                database: _,
+                username: _,
+                auth_database: _,
+                authentication: _,
+            }) => strip_uri_options(endpoint, |option| option.contains("file")),
+            Self::SQLite { path: _ } => false,
+            Self::Postgres(profile) => postgres(profile),
+            Self::Mysql(profile) | Self::MariaDb(profile) | Self::SingleStore(profile) => {
+                let MysqlProfile {
+                    host: _,
+                    port: _,
+                    database: _,
+                    user: _,
+                    tls: _,
+                    root_certificate,
+                    ssh: tunnel,
+                    connect_timeout: _,
+                    read_timeout: _,
+                } = profile;
+                path(root_certificate) | ssh(tunnel)
+            }
+            Self::Redis(settings) => {
+                let crate::redis_settings::Settings {
+                    host: _,
+                    port: _,
+                    database: _,
+                    cluster: _,
+                    ssh: tunnel,
+                    cluster_seeds: _,
+                    port_forwards: _,
+                    sentinel,
+                    username: _,
+                    tls: _,
+                    verify_tls: _,
+                    root_certificate,
+                    client_certificate,
+                    client_key,
+                    connect_timeout: _,
+                    read_timeout: _,
+                } = settings.as_mut();
+                let sentinel = sentinel.as_mut().is_some_and(|sentinel| {
+                    let crate::redis_settings::Sentinel {
+                        service: _,
+                        seeds: _,
+                        username: _,
+                        tls: _,
+                        verify_tls: _,
+                        root_certificate,
+                        client_certificate,
+                        client_key,
+                        remember_password: _,
+                    } = sentinel;
+                    path(root_certificate) | path(client_certificate) | path(client_key)
+                });
+                ssh(tunnel)
+                    | path(root_certificate)
+                    | path(client_certificate)
+                    | path(client_key)
+                    | sentinel
+            }
+        }
+    }
+
+    /// Removes passwords a MongoDB URI can carry among its options, which no other
+    /// setting holds. Exported files and imported connections never keep them.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn strip_uri_passwords(&mut self) {
+        if let Self::Document(settings) = self {
+            strip_uri_options(&mut settings.endpoint, |option| {
+                option.ends_with("password")
+            });
+        }
+    }
+}
+
+/// Removes the options `remove` picks from a URI's query, by name in lower case as
+/// the MongoDB driver reads them. Returns whether any were removed.
+#[cfg(not(target_arch = "wasm32"))]
+fn strip_uri_options(endpoint: &mut String, remove: impl Fn(&str) -> bool) -> bool {
+    let Some((base, query)) = endpoint.split_once('?') else {
+        return false;
+    };
+    let name = |option: &str| option.split('=').next().unwrap_or("").to_lowercase();
+    if !query.split('&').any(|option| remove(&name(option))) {
+        return false;
+    }
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|option| !remove(&name(option)))
+        .collect();
+    *endpoint = if kept.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    };
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,11 +542,279 @@ impl Profile {
     }
 }
 
+/// Order of the saved-connection list. A view only: saved order is never rewritten.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ListSort {
+    Name,
+    Recent,
+    /// The saved order, which drag-and-drop and Move up/down edit.
+    #[default]
+    Custom,
+}
+
+/// Saved-connection list preferences. Defaults match the list before these options existed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListOptions {
+    pub sort: ListSort,
+    pub groups_first: bool,
+    pub show_address: bool,
+    /// Most recently opened first; the only per-connection usage record. Change it
+    /// through `mark_used`, which tells a cached list order to refresh.
+    pub recent: Vec<ProfileId>,
+    /// Stamp of the current `recent`. Not saved and not part of equality.
+    #[serde(skip)]
+    pub(crate) recent_revision: u64,
+}
+impl Default for ListOptions {
+    fn default() -> Self {
+        Self {
+            sort: ListSort::Custom,
+            groups_first: false,
+            show_address: true,
+            recent: Vec::new(),
+            recent_revision: 0,
+        }
+    }
+}
+impl PartialEq for ListOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.sort == other.sort
+            && self.groups_first == other.groups_first
+            && self.show_address == other.show_address
+            && self.recent == other.recent
+    }
+}
+impl Eq for ListOptions {}
+impl ListOptions {
+    /// Bounded by the saved connections: removed IDs are dropped here.
+    pub fn mark_used(&mut self, id: ProfileId, profiles: &ConnectionProfiles) {
+        self.recent
+            .retain(|recent| *recent != id && profiles.profile(*recent).is_some());
+        self.recent.insert(0, id);
+        self.recent_revision = next_stamp();
+    }
+}
+
+/// A number no other state of the saved connections or of the recently used list
+/// has. A cached view of the list compares stamps instead of rescanning every frame.
+fn next_stamp() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One section of the saved-connection list: a group with its connections, or the
+/// connections with no group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListSection {
+    pub group: Option<GroupId>,
+    /// The group's position in `groups`, which Move up and Move down edit. Zero for
+    /// the connections with no group.
+    pub group_index: usize,
+    /// Indexes into `profiles`, in display order.
+    pub members: Vec<usize>,
+}
+
+/// What a search of the saved-connection list matches.
+#[derive(Debug, Default)]
+pub struct ListMatches {
+    pub profiles: HashSet<ProfileId>,
+    /// Groups whose own name matches, so a matching group with no connections shows.
+    pub groups: HashSet<GroupId>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OrderKey {
+    revision: u64,
+    profiles: usize,
+    groups: usize,
+    sort: ListSort,
+    groups_first: bool,
+    recent_revision: u64,
+    recent: usize,
+    most_recent: Option<ProfileId>,
+}
+
+/// The saved-connection list as it is shown, kept between frames. The order and the
+/// search matches are worked out again only after the saved connections, the list
+/// options or the search text change, never once per frame.
+#[derive(Default)]
+pub struct ListView {
+    order_key: Option<OrderKey>,
+    sections: Arc<[ListSection]>,
+    /// Revision and sizes of the saved connections the matches were made from.
+    match_key: Option<(u64, usize, usize)>,
+    search: String,
+    matches: Arc<ListMatches>,
+    /// How many times the order and the matches were worked out.
+    #[cfg(test)]
+    pub(crate) computed: (usize, usize),
+}
+impl ListView {
+    /// Sections in display order, as `ConnectionProfiles::list_order` gives them.
+    pub fn sections(
+        &mut self,
+        profiles: &ConnectionProfiles,
+        options: &ListOptions,
+    ) -> Arc<[ListSection]> {
+        let key = OrderKey {
+            revision: profiles.revision,
+            profiles: profiles.profiles.len(),
+            groups: profiles.groups.len(),
+            sort: options.sort,
+            groups_first: options.groups_first,
+            recent_revision: options.recent_revision,
+            recent: options.recent.len(),
+            most_recent: options.recent.first().copied(),
+        };
+        if self.order_key != Some(key) {
+            self.sections = profiles.list_sections(options).into();
+            self.order_key = Some(key);
+            #[cfg(test)]
+            {
+                self.computed.0 += 1;
+            }
+        }
+        // Every debug test frame checks the kept order against a fresh one. Release
+        // test builds are the UI benchmarks, which must time what production runs.
+        #[cfg(all(test, debug_assertions))]
+        assert_eq!(
+            *self.sections,
+            *profiles.list_sections(options),
+            "the saved-connection list kept a stale order"
+        );
+        self.sections.clone()
+    }
+
+    /// The connections and groups `search` matches; everything when it is empty.
+    pub fn matches(&mut self, profiles: &ConnectionProfiles, search: &str) -> Arc<ListMatches> {
+        let key = (
+            profiles.revision,
+            profiles.profiles.len(),
+            profiles.groups.len(),
+        );
+        if self.match_key != Some(key) || self.search != search {
+            self.matches = Arc::new(profiles.list_matches(search));
+            self.match_key = Some(key);
+            search.clone_into(&mut self.search);
+            #[cfg(test)]
+            {
+                self.computed.1 += 1;
+            }
+        }
+        #[cfg(all(test, debug_assertions))]
+        {
+            let fresh = profiles.list_matches(search);
+            assert!(
+                self.matches.profiles == fresh.profiles && self.matches.groups == fresh.groups,
+                "the saved-connection list kept stale search matches"
+            );
+        }
+        self.matches.clone()
+    }
+}
+
+/// Name and version written to exported connection files. Like the other
+/// connection importers, files are a desktop feature.
+#[cfg(not(target_arch = "wasm32"))]
+pub const EXPORT_FORMAT: &str = "rustable-connections";
+#[cfg(not(target_arch = "wasm32"))]
+pub const EXPORT_VERSION: u32 = 1;
+/// Refuse oversized imports before parsing, like the other connection importers.
+#[cfg(not(target_arch = "wasm32"))]
+pub const EXPORT_MAX_BYTES: u64 = 8 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const NOT_AN_EXPORT: &str = "Unsupported file. Choose a connections file exported from Rustable.";
+
+/// Reuses the saved types so a new profile field is exported without further work.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Serialize, Deserialize)]
+struct ExportFile {
+    format: String,
+    version: u32,
+    #[serde(default)]
+    groups: Vec<Group>,
+    #[serde(default)]
+    profiles: Vec<Profile>,
+}
+
+/// Outcome of reading an exported file into the saved connections.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Imported {
+    pub added: usize,
+    /// Entries identical to a saved connection in the same group.
+    pub skipped: usize,
+    /// Names of the added connections that lost a file path to
+    /// `ConnectionKind::clear_machine_paths`, in the file's order.
+    pub needs_paths: Vec<String>,
+}
+
+/// An exported file, read and made safe for this machine: ready to be added to the
+/// saved connections. Building one touches no saved state, so the worker that reads
+/// the file parses it too.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub struct ImportFile {
+    groups: Vec<Group>,
+    /// Each connection, and whether a file path was cleared from it.
+    profiles: Vec<(Profile, bool)>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl ImportFile {
+    /// Nothing is accepted unless the whole file is valid.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let file: ExportFile = serde_json::from_str(text).map_err(|_| NOT_AN_EXPORT)?;
+        if file.format != EXPORT_FORMAT {
+            return Err(NOT_AN_EXPORT.into());
+        }
+        if file.version > EXPORT_VERSION {
+            return Err("This connections file was written by a newer version of Rustable.".into());
+        }
+        let mut groups = file.groups;
+        for group in &mut groups {
+            required(&group.name, "Group name")?;
+            group.name = group.name.trim().into();
+        }
+        let mut profiles = Vec::with_capacity(file.profiles.len());
+        for profile in file.profiles {
+            let (profile, cleared) = imported_form(profile);
+            profile.validate()?;
+            profiles.push((profile, cleared));
+        }
+        Ok(Self { groups, profiles })
+    }
+}
+
+/// A connection as an import adds it, and whether a file path was cleared from it.
+/// Saved connections are compared in this form too, so a file imported twice adds
+/// nothing the second time, even after its paths were chosen again here.
+#[cfg(not(target_arch = "wasm32"))]
+fn imported_form(mut profile: Profile) -> (Profile, bool) {
+    profile.id = ProfileId(0);
+    profile.name = profile.name.trim().into();
+    // The file carries no password, so nothing is in this machine's keyring.
+    profile.remember_password = false;
+    if let ConnectionKind::Redis(settings) = &mut profile.connection
+        && let Some(sentinel) = &mut settings.sentinel
+    {
+        sentinel.remember_password = false;
+    }
+    profile.connection.strip_uri_passwords();
+    let cleared = profile.connection.clear_machine_paths();
+    (profile, cleared)
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ConnectionProfiles {
     pub groups: Vec<Group>,
     pub profiles: Vec<Profile>,
     next_id: u64,
+    /// Stamp of the current groups and connections, new after every edit this type
+    /// makes. Code that adds, removes, renames, regroups or reorders entries in
+    /// place must call `touch`, or a cached list keeps showing the old state.
+    #[serde(skip)]
+    revision: u64,
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -336,6 +830,7 @@ impl<'de> Deserialize<'de> for ConnectionProfiles {
             groups: stored.groups,
             profiles: stored.profiles,
             next_id: stored.next_id,
+            revision: next_stamp(),
         };
         result.repair_ids();
         Ok(result)
@@ -451,6 +946,213 @@ impl ConnectionProfiles {
             .map(|profile| profile.id)
             .collect()
     }
+    /// Marks the groups and connections as changed for anything that caches a view.
+    pub fn touch(&mut self) {
+        self.revision = next_stamp();
+    }
+    /// Sections in display order: every group, plus the connections with no group
+    /// (`None`) before the groups or after them. Each lists indexes into `profiles`.
+    /// Sorting is stable, so equal names and never-opened connections keep saved order.
+    /// This works the order out afresh; a list drawn every frame keeps a `ListView`.
+    pub fn list_order(&self, options: &ListOptions) -> Vec<(Option<GroupId>, Vec<usize>)> {
+        self.list_sections(options)
+            .into_iter()
+            .map(|section| (section.group, section.members))
+            .collect()
+    }
+    fn list_sections(&self, options: &ListOptions) -> Vec<ListSection> {
+        let mut sections: Vec<ListSection> = self
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(group_index, group)| ListSection {
+                group: Some(group.id),
+                group_index,
+                members: Vec::new(),
+            })
+            .collect();
+        let mut root = Vec::new();
+        for (index, profile) in self.profiles.iter().enumerate() {
+            let section = profile
+                .group
+                .and_then(|id| self.groups.iter().position(|group| group.id == id));
+            match section {
+                Some(section) => sections[section].members.push(index),
+                None => root.push(index),
+            }
+        }
+        match options.sort {
+            ListSort::Custom => {}
+            ListSort::Name => {
+                sections.sort_by_cached_key(|section| {
+                    self.groups[section.group_index].name.to_lowercase()
+                });
+                for profiles in sections
+                    .iter_mut()
+                    .map(|section| &mut section.members)
+                    .chain(std::iter::once(&mut root))
+                {
+                    profiles.sort_by_cached_key(|index| self.profiles[*index].name.to_lowercase());
+                }
+            }
+            ListSort::Recent => {
+                let rank = |index: &usize| {
+                    let id = self.profiles[*index].id;
+                    options
+                        .recent
+                        .iter()
+                        .position(|recent| *recent == id)
+                        .unwrap_or(usize::MAX)
+                };
+                for profiles in sections
+                    .iter_mut()
+                    .map(|section| &mut section.members)
+                    .chain(std::iter::once(&mut root))
+                {
+                    profiles.sort_by_cached_key(rank);
+                }
+                // A group is as recent as its most recently opened connection.
+                sections
+                    .sort_by_cached_key(|section| section.members.first().map_or(usize::MAX, rank));
+            }
+        }
+        let position = if options.groups_first {
+            sections.len()
+        } else {
+            0
+        };
+        sections.insert(
+            position,
+            ListSection {
+                group: None,
+                group_index: 0,
+                members: root,
+            },
+        );
+        sections
+    }
+    fn list_matches(&self, search: &str) -> ListMatches {
+        let query = search.trim().to_lowercase();
+        ListMatches {
+            profiles: self.matching_profiles(search).into_iter().collect(),
+            groups: self
+                .groups
+                .iter()
+                .filter(|group| group.name.to_lowercase().contains(&query))
+                .map(|group| group.id)
+                .collect(),
+        }
+    }
+    /// Groups and connections in saved order as JSON, or one group and its members.
+    /// The model holds no credentials; the keyring markers are left out as well, so
+    /// the file names no password at all.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn export_json(&self, group: Option<GroupId>) -> Result<String, String> {
+        if group.is_some_and(|id| !self.groups.iter().any(|group| group.id == id)) {
+            return Err("Group no longer exists.".into());
+        }
+        let file = ExportFile {
+            format: EXPORT_FORMAT.into(),
+            version: EXPORT_VERSION,
+            groups: self
+                .groups
+                .iter()
+                .filter(|candidate| group.is_none_or(|id| candidate.id == id))
+                .cloned()
+                .collect(),
+            profiles: self
+                .profiles
+                .iter()
+                .filter(|profile| group.is_none_or(|id| profile.group == Some(id)))
+                .cloned()
+                .map(|mut profile| {
+                    profile.connection.strip_uri_passwords();
+                    profile
+                })
+                .collect(),
+        };
+        fn strip_keyring_markers(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.remove("remember_password");
+                    map.values_mut().for_each(strip_keyring_markers);
+                }
+                serde_json::Value::Array(values) => {
+                    values.iter_mut().for_each(strip_keyring_markers)
+                }
+                _ => {}
+            }
+        }
+        let mut value = serde_json::to_value(&file)
+            .map_err(|error| format!("Cannot export connections: {error}"))?;
+        strip_keyring_markers(&mut value);
+        serde_json::to_string_pretty(&value)
+            .map_err(|error| format!("Cannot export connections: {error}"))
+    }
+    /// Parses and adds in one step. The app parses on the worker that reads the file.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub fn import_json(&mut self, text: &str) -> Result<Imported, String> {
+        Ok(self.import(ImportFile::parse(text)?))
+    }
+    /// Adds a parsed file's entries under fresh IDs. A group whose name is already
+    /// saved is merged into it. This runs where the saved connections live, on the
+    /// UI thread, so its work grows with the two lists and not with their product.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn import(&mut self, file: ImportFile) -> Imported {
+        use std::collections::HashMap;
+        let mut occupied = self.occupied();
+        let mut names: HashMap<String, GroupId> = self
+            .groups
+            .iter()
+            .rev()
+            .map(|group| (group.name.clone(), group.id))
+            .collect();
+        let mut groups = HashMap::new();
+        for group in file.groups {
+            let id = match names.get(&group.name) {
+                Some(saved) => *saved,
+                None => {
+                    let id = GroupId(self.allocate_in(&mut occupied));
+                    names.insert(group.name.clone(), id);
+                    self.groups.push(Group {
+                        id,
+                        name: group.name,
+                    });
+                    id
+                }
+            };
+            groups.insert(group.id, id);
+        }
+        let mut saved: HashMap<(Option<GroupId>, String), Vec<Profile>> = HashMap::new();
+        for profile in &self.profiles {
+            let (profile, _) = imported_form(profile.clone());
+            saved
+                .entry((profile.group, profile.name.clone()))
+                .or_default()
+                .push(profile);
+        }
+        let mut result = Imported::default();
+        for (mut profile, cleared) in file.profiles {
+            // Every mapped group exists: it was found or added above.
+            profile.group = profile.group.and_then(|id| groups.get(&id).copied());
+            let same = saved
+                .entry((profile.group, profile.name.clone()))
+                .or_default();
+            if same.contains(&profile) {
+                result.skipped += 1;
+                continue;
+            }
+            same.push(profile.clone());
+            profile.id = ProfileId(self.allocate_in(&mut occupied));
+            if cleared {
+                result.needs_paths.push(profile.name.clone());
+            }
+            self.profiles.push(profile);
+            result.added += 1;
+        }
+        self.touch();
+        result
+    }
     /// Duplicate only persisted metadata: credentials are not part of this model.
     pub fn duplicate_profile(&mut self, id: ProfileId) -> Result<ProfileId, String> {
         let mut copy = self
@@ -493,6 +1195,7 @@ impl ConnectionProfiles {
             id,
             name: name.trim().into(),
         });
+        self.touch();
         Ok(id)
     }
     pub fn rename_group(&mut self, id: GroupId, name: String) -> Result<(), String> {
@@ -503,6 +1206,7 @@ impl ConnectionProfiles {
             .find(|group| group.id == id)
             .ok_or("Group no longer exists.")?;
         group.name = name.trim().into();
+        self.touch();
         Ok(())
     }
     /// Removing a group preserves its connections, moving them to the root in order.
@@ -518,6 +1222,7 @@ impl ConnectionProfiles {
                 profile.group = None;
             }
         }
+        self.touch();
         Ok(())
     }
     /// `index` is the final zero-based display position, clamped to the list's end.
@@ -529,6 +1234,7 @@ impl ConnectionProfiles {
             .ok_or("Group no longer exists.")?;
         let group = self.groups.remove(old);
         self.groups.insert(index.min(self.groups.len()), group);
+        self.touch();
         Ok(())
     }
     pub fn add_profile(&mut self, mut profile: Profile) -> Result<ProfileId, String> {
@@ -538,6 +1244,7 @@ impl ConnectionProfiles {
         profile.name = profile.name.trim().into();
         let id = profile.id;
         self.profiles.push(profile);
+        self.touch();
         Ok(id)
     }
     pub fn update_profile(&mut self, mut profile: Profile) -> Result<(), String> {
@@ -550,6 +1257,7 @@ impl ConnectionProfiles {
             .ok_or("Connection no longer exists.")?;
         profile.name = profile.name.trim().into();
         *old = profile;
+        self.touch();
         Ok(())
     }
     pub fn remove_profile(&mut self, id: ProfileId) -> Result<Profile, String> {
@@ -558,7 +1266,9 @@ impl ConnectionProfiles {
             .iter()
             .position(|profile| profile.id == id)
             .ok_or("Connection no longer exists.")?;
-        Ok(self.profiles.remove(index))
+        let removed = self.profiles.remove(index);
+        self.touch();
+        Ok(removed)
     }
     /// `index` is the final position within the destination group, excluding the moved item.
     /// Invalid IDs never mutate the collection; dropping past the last item appends.
@@ -584,6 +1294,7 @@ impl ConnectionProfiles {
             .nth(index)
             .map_or(self.profiles.len(), |(index, _)| index);
         self.profiles.insert(insert, profile);
+        self.touch();
         Ok(())
     }
     fn validate_group(&self, id: Option<GroupId>) -> Result<(), String> {
@@ -594,13 +1305,20 @@ impl ConnectionProfiles {
         }
     }
     fn allocate(&mut self) -> u64 {
-        let occupied: HashSet<u64> = self
-            .groups
+        let mut occupied = self.occupied();
+        self.allocate_in(&mut occupied)
+    }
+    fn occupied(&self) -> HashSet<u64> {
+        self.groups
             .iter()
             .map(|group| group.id.0)
             .chain(self.profiles.iter().map(|profile| profile.id.0))
-            .collect();
-        let id = free_id(&occupied, self.next_id);
+            .collect()
+    }
+    /// Allocates against a set the caller keeps, for adding many entries at once.
+    fn allocate_in(&mut self, occupied: &mut HashSet<u64>) -> u64 {
+        let id = free_id(occupied, self.next_id);
+        occupied.insert(id);
         self.next_id = id.wrapping_add(1).max(1);
         id
     }
@@ -1042,6 +1760,869 @@ mod tests {
         assert_eq!(model.remove_profile(id).unwrap().group, Some(a));
         assert!(model.remove_profile(id).is_err());
         assert!(model.profile(id).is_none());
+    }
+
+    /// Two groups saved as Beta then Alpha, with members out of name order, and a
+    /// connection outside any group.
+    fn listed() -> (ConnectionProfiles, [GroupId; 2], [ProfileId; 4]) {
+        let mut model = ConnectionProfiles::default();
+        let beta = model.add_group("Beta".into()).unwrap();
+        let alpha = model.add_group("alpha".into()).unwrap();
+        let mut add = |name: &str, group| {
+            let mut profile = draft(name);
+            profile.group = group;
+            model.add_profile(profile).unwrap()
+        };
+        let ids = [
+            add("Zed", Some(beta)),
+            add("solo", None),
+            add("amy", Some(beta)),
+            add("Mid", Some(alpha)),
+        ];
+        (model, [beta, alpha], ids)
+    }
+    fn ordered(
+        model: &ConnectionProfiles,
+        options: &ListOptions,
+    ) -> Vec<(Option<GroupId>, Vec<ProfileId>)> {
+        model
+            .list_order(options)
+            .into_iter()
+            .map(|(group, members)| {
+                (
+                    group,
+                    members
+                        .into_iter()
+                        .map(|index| model.profiles[index].id)
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn list_options_default_to_the_list_before_options_and_load_from_old_settings() {
+        let options = ListOptions::default();
+        assert_eq!(options.sort, ListSort::Custom);
+        assert!(!options.groups_first);
+        assert!(options.show_address);
+        assert!(options.recent.is_empty());
+        // Settings written before a field existed, or before the options existed at all.
+        let mut storage = Storage::default();
+        storage
+            .0
+            .insert("options".into(), "(groups_first:true)".into());
+        let partial: ListOptions = eframe::get_value(&storage, "options").unwrap();
+        assert_eq!(
+            partial,
+            ListOptions {
+                groups_first: true,
+                ..Default::default()
+            }
+        );
+        let mut changed = ListOptions {
+            sort: ListSort::Recent,
+            show_address: false,
+            ..Default::default()
+        };
+        changed.recent.push(ProfileId(7));
+        eframe::set_value(&mut storage, "options", &changed);
+        assert_eq!(
+            eframe::get_value::<ListOptions>(&storage, "options").unwrap(),
+            changed
+        );
+    }
+
+    #[test]
+    fn list_order_is_a_view_that_never_rewrites_the_saved_order() {
+        let (model, [beta, alpha], [zed, solo, amy, mid]) = listed();
+        let saved = serde_json::to_string(&model).unwrap();
+        let mut options = ListOptions::default();
+        // Custom order is the saved order, with ungrouped connections first as before.
+        assert_eq!(
+            ordered(&model, &options),
+            [
+                (None, vec![solo]),
+                (Some(beta), vec![zed, amy]),
+                (Some(alpha), vec![mid]),
+            ]
+        );
+        options.groups_first = true;
+        assert_eq!(
+            ordered(&model, &options),
+            [
+                (Some(beta), vec![zed, amy]),
+                (Some(alpha), vec![mid]),
+                (None, vec![solo]),
+            ]
+        );
+        options.sort = ListSort::Name;
+        assert_eq!(
+            ordered(&model, &options),
+            [
+                (Some(alpha), vec![mid]),
+                (Some(beta), vec![amy, zed]),
+                (None, vec![solo]),
+            ],
+            "names sort without regard to case"
+        );
+        options.sort = ListSort::Recent;
+        assert_eq!(
+            ordered(&model, &options),
+            [
+                (Some(beta), vec![zed, amy]),
+                (Some(alpha), vec![mid]),
+                (None, vec![solo]),
+            ],
+            "nothing opened yet keeps the saved order"
+        );
+        options.mark_used(amy, &model);
+        options.mark_used(mid, &model);
+        options.mark_used(ProfileId(9_999), &model);
+        options.mark_used(amy, &model);
+        assert_eq!(options.recent, [amy, mid], "one entry per saved connection");
+        options.mark_used(mid, &model);
+        assert_eq!(
+            ordered(&model, &options),
+            [
+                (Some(alpha), vec![mid]),
+                (Some(beta), vec![amy, zed]),
+                (None, vec![solo]),
+            ]
+        );
+        assert_eq!(serde_json::to_string(&model).unwrap(), saved);
+    }
+
+    #[test]
+    fn list_view_works_the_order_out_only_when_the_list_or_its_options_change() {
+        let (mut model, [beta, alpha], [zed, solo, amy, mid]) = listed();
+        let mut options = ListOptions::default();
+        let mut view = ListView::default();
+        // `sections` itself checks the kept order against a fresh one on every call.
+        let names = |view: &mut ListView, model: &ConnectionProfiles, options: &ListOptions| {
+            let before = view.computed.0;
+            let first = view.sections(model, options);
+            for _ in 0..5 {
+                assert!(Arc::ptr_eq(&first, &view.sections(model, options)));
+            }
+            let order: Vec<(Option<String>, Vec<String>)> = first
+                .iter()
+                .map(|section| {
+                    assert_eq!(
+                        section.group.map(|_| model.groups[section.group_index].id),
+                        section.group
+                    );
+                    (
+                        section
+                            .group
+                            .map(|_| model.groups[section.group_index].name.clone()),
+                        section
+                            .members
+                            .iter()
+                            .map(|index| model.profiles[*index].name.clone())
+                            .collect(),
+                    )
+                })
+                .collect();
+            (view.computed.0 - before, order)
+        };
+        let section = |group: Option<&str>, members: &[&str]| {
+            (
+                group.map(str::to_owned),
+                members
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            names(&mut view, &model, &options),
+            (
+                1,
+                vec![
+                    section(None, &["solo"]),
+                    section(Some("Beta"), &["Zed", "amy"]),
+                    section(Some("alpha"), &["Mid"]),
+                ]
+            )
+        );
+        assert_eq!(names(&mut view, &model, &options).0, 0, "nothing changed");
+
+        // An option that orders the list.
+        options.groups_first = true;
+        let (computed, order) = names(&mut view, &model, &options);
+        assert_eq!(computed, 1);
+        assert_eq!(order[2], section(None, &["solo"]));
+        options.sort = ListSort::Name;
+        assert_eq!(
+            names(&mut view, &model, &options),
+            (
+                1,
+                vec![
+                    section(Some("alpha"), &["Mid"]),
+                    section(Some("Beta"), &["amy", "Zed"]),
+                    section(None, &["solo"]),
+                ]
+            )
+        );
+        // One that does not.
+        options.show_address = false;
+        assert_eq!(names(&mut view, &model, &options).0, 0);
+
+        // Added.
+        let mut bob = draft("bob");
+        bob.group = Some(beta);
+        let bob = model.add_profile(bob).unwrap();
+        let (computed, order) = names(&mut view, &model, &options);
+        assert_eq!(computed, 1);
+        assert_eq!(order[1], section(Some("Beta"), &["amy", "bob", "Zed"]));
+        // Renamed.
+        let mut renamed = model.profile(bob).unwrap().clone();
+        renamed.name = "zoe".into();
+        model.update_profile(renamed).unwrap();
+        let (computed, order) = names(&mut view, &model, &options);
+        assert_eq!(computed, 1);
+        assert_eq!(order[1], section(Some("Beta"), &["amy", "Zed", "zoe"]));
+        model.rename_group(beta, "Aardvark".into()).unwrap();
+        let (computed, order) = names(&mut view, &model, &options);
+        assert_eq!(computed, 1);
+        assert_eq!(order[0], section(Some("Aardvark"), &["amy", "Zed", "zoe"]));
+        // Moved to another group, and within the saved order.
+        model.move_profile(bob, Some(alpha), usize::MAX).unwrap();
+        let (computed, order) = names(&mut view, &model, &options);
+        assert_eq!(computed, 1);
+        assert_eq!(order[1], section(Some("alpha"), &["Mid", "zoe"]));
+        options.sort = ListSort::Custom;
+        assert_eq!(names(&mut view, &model, &options).0, 1);
+        model.move_profile(bob, Some(alpha), 0).unwrap();
+        let (computed, order) = names(&mut view, &model, &options);
+        assert_eq!(computed, 1);
+        assert_eq!(order[1], section(Some("alpha"), &["zoe", "Mid"]));
+        model.move_group(alpha, 0).unwrap();
+        let (computed, order) = names(&mut view, &model, &options);
+        assert_eq!(computed, 1);
+        assert_eq!(order[0], section(Some("alpha"), &["zoe", "Mid"]));
+        // Removed.
+        model.remove_profile(bob).unwrap();
+        let (computed, order) = names(&mut view, &model, &options);
+        assert_eq!(computed, 1);
+        assert_eq!(order[0], section(Some("alpha"), &["Mid"]));
+        let extra = model.add_group("Extra".into()).unwrap();
+        let (computed, order) = names(&mut view, &model, &options);
+        assert_eq!(computed, 1);
+        assert_eq!(order[2], section(Some("Extra"), &[]));
+        model.remove_group(extra).unwrap();
+        assert_eq!(names(&mut view, &model, &options).0, 1);
+        model.remove_group(alpha).unwrap();
+        let (computed, order) = names(&mut view, &model, &options);
+        assert_eq!(computed, 1);
+        assert_eq!(
+            order,
+            vec![
+                section(Some("Aardvark"), &["Zed", "amy"]),
+                section(None, &["solo", "Mid"]),
+            ]
+        );
+        model.duplicate_profile(solo).unwrap();
+        let (computed, order) = names(&mut view, &model, &options);
+        assert_eq!(computed, 1);
+        assert_eq!(order[1], section(None, &["solo", "Mid", "solo copy"]));
+
+        // Opened: Recently used follows each use, and only a use that reorders.
+        options.sort = ListSort::Recent;
+        assert_eq!(names(&mut view, &model, &options).0, 1);
+        options.mark_used(mid, &model);
+        let (computed, order) = names(&mut view, &model, &options);
+        assert_eq!(computed, 1);
+        assert_eq!(order[1], section(None, &["Mid", "solo", "solo copy"]));
+        options.mark_used(amy, &model);
+        let (computed, order) = names(&mut view, &model, &options);
+        assert_eq!(computed, 1);
+        assert_eq!(order[0], section(Some("Aardvark"), &["amy", "Zed"]));
+        options.mark_used(zed, &model);
+        let (computed, order) = names(&mut view, &model, &options);
+        assert_eq!(computed, 1);
+        assert_eq!(order[0], section(Some("Aardvark"), &["Zed", "amy"]));
+
+        // Another set of saved connections of the same size, such as settings read
+        // again, is not mistaken for the one the order was made from.
+        let mut reloaded: ConnectionProfiles =
+            serde_json::from_str(&serde_json::to_string(&model).unwrap()).unwrap();
+        assert_eq!(names(&mut view, &reloaded, &options).0, 1);
+        // An edit made in place is seen once it is marked.
+        reloaded.profiles.swap(0, 1);
+        reloaded.touch();
+        assert_eq!(names(&mut view, &reloaded, &options).0, 1);
+        // A copy holds the same connections until either changes.
+        let copy = reloaded.clone();
+        assert_eq!(names(&mut view, &copy, &options).0, 0);
+        reloaded.remove_profile(zed).unwrap();
+        assert_eq!(names(&mut view, &reloaded, &options).0, 1);
+        assert_eq!(names(&mut view, &copy, &options).0, 1);
+        assert_eq!(names(&mut view, &reloaded, &options).0, 1);
+        // Failed edits change nothing.
+        assert!(reloaded.remove_profile(ProfileId(9_999)).is_err());
+        assert!(reloaded.rename_group(GroupId(9_999), "x".into()).is_err());
+        assert!(reloaded.move_profile(mid, Some(GroupId(9_999)), 0).is_err());
+        assert_eq!(names(&mut view, &reloaded, &options).0, 0);
+    }
+
+    #[test]
+    fn list_view_searches_only_when_the_text_or_the_list_changes() {
+        let (mut model, [beta, alpha], [zed, solo, amy, mid]) = listed();
+        let empty = model.add_group("Empty beta".into()).unwrap();
+        let mut view = ListView::default();
+        let all = view.matches(&model, "");
+        assert_eq!(all.profiles, [zed, solo, amy, mid].into_iter().collect());
+        assert_eq!(all.groups, [beta, alpha, empty].into_iter().collect());
+        for _ in 0..5 {
+            assert!(Arc::ptr_eq(&all, &view.matches(&model, "")));
+        }
+        assert_eq!(view.computed.1, 1);
+        let found = view.matches(&model, " BETA ");
+        assert_eq!(found.profiles, [zed, amy].into_iter().collect());
+        assert_eq!(found.groups, [beta, empty].into_iter().collect());
+        assert!(Arc::ptr_eq(&found, &view.matches(&model, " BETA ")));
+        assert_eq!(view.computed.1, 2);
+        // A change to the saved connections is searched again.
+        let mut renamed = model.profile(solo).unwrap().clone();
+        renamed.name = "alphabeta".into();
+        model.update_profile(renamed).unwrap();
+        assert_eq!(
+            view.matches(&model, " BETA ").profiles,
+            [zed, solo, amy].into_iter().collect()
+        );
+        assert_eq!(view.computed.1, 3);
+        model.rename_group(empty, "Empty".into()).unwrap();
+        assert_eq!(
+            view.matches(&model, " BETA ").groups,
+            [beta].into_iter().collect()
+        );
+        assert_eq!(view.matches(&model, "nothing").profiles.len(), 0);
+        assert_eq!(view.computed.1, 5);
+        // The order is kept apart from the search.
+        let options = ListOptions::default();
+        view.sections(&model, &options);
+        view.matches(&model, "z");
+        view.sections(&model, &options);
+        assert_eq!(view.computed.0, 1);
+    }
+
+    #[test]
+    fn export_then_import_restores_groups_and_profiles_under_fresh_ids() {
+        let (mut model, [beta, alpha], [zed, ..]) = listed();
+        let mut redis = crate::redis_settings::Settings {
+            sentinel: Some(Default::default()),
+            ..Default::default()
+        };
+        redis.sentinel.as_mut().unwrap().remember_password = true;
+        let mut cache = Profile::draft("Cache".into(), ConnectionKind::Redis(Box::new(redis)));
+        cache.group = Some(alpha);
+        cache.environment = "Production".into();
+        cache.color = [1, 2, 3];
+        cache.remember_password = true;
+        model.add_profile(cache).unwrap();
+        model
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.id == zed)
+            .unwrap()
+            .connection = ConnectionKind::Postgres(PostgresProfile {
+            ssh: Some(SshOptions {
+                host: "gateway.example".into(),
+                user: "jump".into(),
+                port: 2222,
+                identity_file: Some("/keys/id_ed25519".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let before = model.clone();
+        let json = model.export_json(None).unwrap();
+        assert_eq!(
+            serde_json::to_string(&model).unwrap(),
+            serde_json::to_string(&before).unwrap()
+        );
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["format"], EXPORT_FORMAT);
+        assert_eq!(value["version"], EXPORT_VERSION);
+        assert_eq!(value["groups"].as_array().unwrap().len(), 2);
+        assert_eq!(value["profiles"].as_array().unwrap().len(), 5);
+        assert!(
+            !json.to_lowercase().contains("password"),
+            "not even the keyring marker names a password"
+        );
+
+        // Another machine: its own IDs are taken, and it already has a group called Beta.
+        let mut other = ConnectionProfiles::default();
+        other.add_group("Unrelated".into()).unwrap();
+        let existing_beta = other.add_group("Beta".into()).unwrap();
+        other.add_profile(draft("Already here")).unwrap();
+        let imported = other.import_json(&json).unwrap();
+        assert_eq!(
+            imported,
+            Imported {
+                added: 5,
+                skipped: 0,
+                needs_paths: vec!["Zed".into()],
+            }
+        );
+        assert_eq!(
+            other
+                .groups
+                .iter()
+                .map(|group| group.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Unrelated", "Beta", "alpha"],
+            "the Beta group is merged, alpha is added"
+        );
+        let new_alpha = other.groups[2].id;
+        let mut ids = HashSet::new();
+        assert!(other.groups.iter().all(|group| ids.insert(group.id.0)));
+        assert!(
+            other
+                .profiles
+                .iter()
+                .all(|profile| ids.insert(profile.id.0))
+        );
+        for (original, restored) in model.profiles.iter().zip(&other.profiles[1..]) {
+            let mut expected = original.clone();
+            expected.id = restored.id;
+            expected.group = match original.group {
+                Some(id) if id == beta => Some(existing_beta),
+                Some(_) => Some(new_alpha),
+                None => None,
+            };
+            // The differences besides IDs: no password is in this keyring yet, and
+            // the other machine's key file is not this machine's.
+            expected.remember_password = false;
+            match &mut expected.connection {
+                ConnectionKind::Redis(settings) => {
+                    settings.sentinel.as_mut().unwrap().remember_password = false;
+                }
+                ConnectionKind::Postgres(settings) => {
+                    if let Some(ssh) = &mut settings.ssh {
+                        assert!(ssh.identity_file.take().is_some());
+                        assert_eq!(ssh.host, "gateway.example");
+                    }
+                }
+                _ => {}
+            }
+            assert_eq!(restored, &expected);
+        }
+        // A second import of the same file adds nothing, even after the key file
+        // was chosen again on this machine.
+        for profile in &mut other.profiles {
+            if let ConnectionKind::Postgres(settings) = &mut profile.connection
+                && let Some(ssh) = &mut settings.ssh
+            {
+                ssh.identity_file = Some("/home/me/.ssh/id_ed25519".into());
+            }
+        }
+        let again = other.clone();
+        assert_eq!(
+            other.import_json(&json).unwrap(),
+            Imported {
+                added: 0,
+                skipped: 5,
+                needs_paths: Vec::new(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&other).unwrap(),
+            serde_json::to_string(&again).unwrap()
+        );
+    }
+
+    /// One saved profile for every connector whose settings can name a file that is
+    /// run or used as a credential, with every such setting filled in. The second
+    /// value says how many paths that is.
+    fn machine_path_fixtures() -> Vec<(Profile, usize)> {
+        let ssh = || {
+            Some(SshOptions {
+                host: "gateway.example".into(),
+                user: "jump".into(),
+                port: 2222,
+                identity_file: Some("/machine/ssh/id_ed25519".into()),
+                ..Default::default()
+            })
+        };
+        let postgres = || PostgresProfile {
+            ssh: ssh(),
+            ..Default::default()
+        };
+        let mysql = || MysqlProfile {
+            root_certificate: Some("/machine/tls/mysql-ca.pem".into()),
+            ssh: ssh(),
+            ..Default::default()
+        };
+        // Dameng names a schema where the other two name a database.
+        let jdbc = |engine| crate::jdbc_connection::Settings {
+            database: if engine == crate::jdbc_connection::Engine::Dameng {
+                String::new()
+            } else {
+                "app".into()
+            },
+            username: "app".into(),
+            java_path: "/machine/run/java".into(),
+            driver_jar: "/machine/run/driver.jar".into(),
+            bridge_jar: "/machine/run/bridge.jar".into(),
+            ..crate::jdbc_connection::Settings::new(engine)
+        };
+        let pg = |engine| crate::pg_compatible::Settings {
+            engine,
+            connection: postgres(),
+        };
+        let mut fixtures = vec![
+            ("PostgreSQL", ConnectionKind::Postgres(postgres()), 1),
+            (
+                "Redshift",
+                ConnectionKind::PgCompatible(pg(crate::pg_compatible::Engine::Redshift)),
+                1,
+            ),
+            (
+                "CockroachDB",
+                ConnectionKind::PgCompatible(pg(crate::pg_compatible::Engine::Cockroach)),
+                1,
+            ),
+            (
+                "Greenplum",
+                ConnectionKind::PgCompatible(pg(crate::pg_compatible::Engine::Greenplum)),
+                1,
+            ),
+            ("MySQL", ConnectionKind::Mysql(mysql()), 2),
+            ("MariaDB", ConnectionKind::MariaDb(mysql()), 2),
+            ("SingleStore", ConnectionKind::SingleStore(mysql()), 2),
+            (
+                "Redis",
+                ConnectionKind::Redis(Box::new(crate::redis_settings::Settings {
+                    ssh: ssh(),
+                    root_certificate: Some("/machine/tls/redis-ca.pem".into()),
+                    client_certificate: Some("/machine/tls/redis-client.pem".into()),
+                    client_key: Some("/machine/tls/redis-client.key".into()),
+                    sentinel: Some(crate::redis_settings::Sentinel {
+                        root_certificate: Some("/machine/tls/sentinel-ca.pem".into()),
+                        client_certificate: Some("/machine/tls/sentinel-client.pem".into()),
+                        client_key: Some("/machine/tls/sentinel-client.key".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+                7,
+            ),
+            (
+                "SQL Server",
+                ConnectionKind::SqlServer(crate::sqlserver_connection::Settings {
+                    username: "sa".into(),
+                    root_certificate: Some("/machine/tls/mssql-ca.pem".into()),
+                    ..Default::default()
+                }),
+                1,
+            ),
+            (
+                "Cassandra",
+                ConnectionKind::Cassandra(crate::cassandra_connection::Settings {
+                    keyspace: "app".into(),
+                    ca_file: "/machine/tls/cassandra-ca.pem".into(),
+                    ..Default::default()
+                }),
+                1,
+            ),
+            (
+                "Oracle",
+                ConnectionKind::Jdbc(jdbc(crate::jdbc_connection::Engine::Oracle)),
+                3,
+            ),
+            (
+                "Vertica",
+                ConnectionKind::Jdbc(jdbc(crate::jdbc_connection::Engine::Vertica)),
+                3,
+            ),
+            (
+                "Dameng",
+                ConnectionKind::Jdbc(jdbc(crate::jdbc_connection::Engine::Dameng)),
+                3,
+            ),
+            (
+                "MongoDB",
+                ConnectionKind::Document(crate::document_connection::Settings {
+                    endpoint: "mongodb://db.example:27017/?tls=true&tlsCAFile=/machine/tls/mongo-ca.pem&replicaSet=rs0&TLSCertificateKeyFile=/machine/tls/mongo-client.pem".into(),
+                    ..crate::document_connection::Settings::for_engine(
+                        crate::document_connection::Engine::MongoDb,
+                    )
+                }),
+                2,
+            ),
+        ]
+        .into_iter()
+        .map(|(name, connection, paths)| (Profile::draft(name.into(), connection), paths))
+        .collect::<Vec<_>>();
+        for (profile, _) in &mut fixtures {
+            profile.validate().unwrap_or_else(|error| {
+                panic!("{} fixture must be a valid profile: {error}", profile.name)
+            });
+        }
+        fixtures
+    }
+
+    #[test]
+    fn import_clears_every_path_that_names_a_program_or_credential_on_this_machine() {
+        let fixtures = machine_path_fixtures();
+        for (profile, paths) in &fixtures {
+            let json = serde_json::to_string(profile).unwrap();
+            assert_eq!(
+                json.matches("/machine/").count(),
+                *paths,
+                "{}: the fixture fills in every such path",
+                profile.name
+            );
+            let mut cleared = profile.connection.clone();
+            assert!(cleared.clear_machine_paths(), "{}", profile.name);
+            assert!(
+                !serde_json::to_string(&cleared)
+                    .unwrap()
+                    .contains("/machine/"),
+                "{}: a path survived",
+                profile.name
+            );
+            assert!(
+                !cleared.clear_machine_paths(),
+                "{}: nothing is left to clear",
+                profile.name
+            );
+            assert!(
+                cleared.validate().is_ok(),
+                "{}: still a valid connection",
+                profile.name
+            );
+        }
+        // Everything but the paths is kept, field for field.
+        let ConnectionKind::Redis(before) = &fixtures[7].0.connection else {
+            panic!("Redis fixture")
+        };
+        let mut after = fixtures[7].0.connection.clone();
+        after.clear_machine_paths();
+        let ConnectionKind::Redis(after) = after else {
+            panic!("Redis fixture")
+        };
+        let mut expected = before.as_ref().clone();
+        expected.ssh.as_mut().unwrap().identity_file = None;
+        expected.root_certificate = None;
+        expected.client_certificate = None;
+        expected.client_key = None;
+        let sentinel = expected.sentinel.as_mut().unwrap();
+        sentinel.root_certificate = None;
+        sentinel.client_certificate = None;
+        sentinel.client_key = None;
+        assert_eq!(*after, expected);
+        let mut mongo = fixtures[13].0.connection.clone();
+        mongo.clear_machine_paths();
+        let ConnectionKind::Document(mongo) = mongo else {
+            panic!("MongoDB fixture")
+        };
+        assert_eq!(
+            mongo.endpoint,
+            "mongodb://db.example:27017/?tls=true&replicaSet=rs0"
+        );
+
+        // Through a whole export and import, into another installation.
+        let mut source: ConnectionProfiles = serde_json::from_value(serde_json::json!({
+            "profiles": fixtures.iter().map(|(profile, _)| profile).collect::<Vec<_>>(),
+        }))
+        .unwrap();
+        let sqlite = source
+            .add_profile(Profile::draft(
+                "SQLite".into(),
+                ConnectionKind::SQLite {
+                    path: "/machine/data/app.sqlite".into(),
+                },
+            ))
+            .unwrap();
+        let duck = source
+            .add_profile(Profile::draft(
+                "DuckDB".into(),
+                ConnectionKind::DuckDb(crate::duckdb_connection::Settings {
+                    path: "/machine/data/app.duckdb".into(),
+                    ..Default::default()
+                }),
+            ))
+            .unwrap();
+        source.add_profile(draft("No paths")).unwrap();
+        let json = source.export_json(None).unwrap();
+        let mut target = ConnectionProfiles::default();
+        let imported = target.import_json(&json).unwrap();
+        assert_eq!(imported.added, fixtures.len() + 3);
+        assert_eq!(imported.skipped, 0);
+        assert_eq!(
+            imported.needs_paths,
+            fixtures
+                .iter()
+                .map(|(profile, _)| profile.name.clone())
+                .collect::<Vec<_>>(),
+            "database files and connections without paths do not count"
+        );
+        let kept = serde_json::to_string(&target).unwrap();
+        assert_eq!(
+            kept.matches("/machine/").count(),
+            2,
+            "only the two database files remain"
+        );
+        for id in [sqlite, duck] {
+            let name = &source.profile(id).unwrap().name;
+            let restored = target
+                .profiles
+                .iter()
+                .find(|profile| &profile.name == name)
+                .unwrap();
+            assert_eq!(restored.connection, source.profile(id).unwrap().connection);
+        }
+        assert!(
+            target
+                .profiles
+                .iter()
+                .all(|profile| profile.validate().is_ok())
+        );
+    }
+
+    #[test]
+    fn mongodb_uri_passwords_are_left_out_of_exports_and_imports() {
+        let mut model = ConnectionProfiles::default();
+        let mongo = |endpoint: &str| {
+            Profile::draft(
+                "Mongo".into(),
+                ConnectionKind::Document(crate::document_connection::Settings {
+                    endpoint: endpoint.into(),
+                    ..crate::document_connection::Settings::for_engine(
+                        crate::document_connection::Engine::MongoDb,
+                    )
+                }),
+            )
+        };
+        let secret = "mongodb://db.example/?tls=true&proxyHost=proxy.example&proxyPassword=PROXY_SECRET&tlsCertificateKeyFilePassword=KEY_SECRET";
+        model.add_profile(mongo(secret)).unwrap();
+        let json = model.export_json(None).unwrap();
+        assert!(!json.contains("PROXY_SECRET") && !json.contains("KEY_SECRET"));
+        assert!(!json.to_lowercase().contains("password"));
+        assert!(json.contains("mongodb://db.example/?tls=true&proxyHost=proxy.example"));
+        // Exporting leaves the saved connection as it was.
+        let ConnectionKind::Document(saved) = &model.profiles[0].connection else {
+            panic!()
+        };
+        assert_eq!(saved.endpoint, secret);
+
+        // A file written by hand cannot bring one in either.
+        let file = serde_json::json!({
+            "format": EXPORT_FORMAT,
+            "version": EXPORT_VERSION,
+            "profiles": [mongo(secret)],
+        })
+        .to_string();
+        let mut target = ConnectionProfiles::default();
+        let imported = target.import_json(&file).unwrap();
+        assert_eq!(imported.added, 1);
+        assert!(imported.needs_paths.is_empty(), "a password is not a path");
+        assert!(!serde_json::to_string(&target).unwrap().contains("SECRET"));
+
+        let mut plain = "mongodb://db.example/app".to_owned();
+        assert!(!strip_uri_options(&mut plain, |_| true));
+        assert_eq!(plain, "mongodb://db.example/app");
+        let mut only = "mongodb://db.example/?tlsCAFile=/x".to_owned();
+        assert!(strip_uri_options(&mut only, |option| option == "tlscafile"));
+        assert_eq!(only, "mongodb://db.example/");
+    }
+
+    #[test]
+    fn import_parses_without_the_saved_connections_and_merges_duplicates_once() {
+        let (model, ..) = listed();
+        let json = model.export_json(None).unwrap();
+        // Parsing needs no saved state, so it can run on the thread that read the file.
+        fn sendable<T: Send + 'static>(_: &T) {}
+        let file = ImportFile::parse(&json).unwrap();
+        sendable(&file);
+        assert_eq!(file.groups.len(), 2);
+        assert_eq!(file.profiles.len(), 4);
+        for bad in ["", "[]", "{\"format\":\"other\",\"version\":1}"] {
+            assert!(ImportFile::parse(bad).is_err(), "{bad}");
+        }
+        // An entry that is not a valid connection rejects the whole file.
+        let mut invalid: serde_json::Value = serde_json::from_str(&json).unwrap();
+        invalid["profiles"][1]["name"] = "  ".into();
+        assert!(ImportFile::parse(&invalid.to_string()).is_err());
+        let mut invalid: serde_json::Value = serde_json::from_str(&json).unwrap();
+        invalid["groups"][0]["name"] = "".into();
+        assert!(ImportFile::parse(&invalid.to_string()).is_err());
+
+        // The same entry twice in one file is added once.
+        let mut doubled: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let first = doubled["profiles"][0].clone();
+        doubled["profiles"].as_array_mut().unwrap().push(first);
+        let mut target = ConnectionProfiles::default();
+        let before = target.revision;
+        let imported = target.import(ImportFile::parse(&doubled.to_string()).unwrap());
+        assert_eq!((imported.added, imported.skipped), (4, 1));
+        assert_ne!(target.revision, before, "a cached list refreshes");
+        let mut ids = HashSet::new();
+        assert!(
+            target
+                .groups
+                .iter()
+                .map(|group| group.id.0)
+                .chain(target.profiles.iter().map(|profile| profile.id.0))
+                .all(|id| id != 0 && ids.insert(id))
+        );
+        // IDs keep being allocated past the imported ones.
+        let next = target.add_profile(draft("After import")).unwrap();
+        assert!(ids.insert(next.0));
+    }
+
+    #[test]
+    fn group_export_holds_only_that_group_and_bad_files_change_nothing() {
+        let (mut model, [beta, _], _) = listed();
+        let json = model.export_json(Some(beta)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(value["groups"][0]["name"], "Beta");
+        let names: Vec<_> = value["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|profile| profile["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Zed", "amy"], "saved order");
+        assert!(model.export_json(Some(GroupId(9_999))).is_err());
+
+        let before = serde_json::to_string(&model).unwrap();
+        let newer = json.replace("\"version\": 1", "\"version\": 2");
+        assert_ne!(newer, json);
+        let mut invalid: serde_json::Value = serde_json::from_str(&json).unwrap();
+        invalid["profiles"][1]["name"] = "".into();
+        for bad in [
+            "",
+            "not json",
+            "{}",
+            r#"{"format":"something-else","version":1,"groups":[],"profiles":[]}"#,
+            r#"{"Driver":"PostgreSQL","ConnectionName":"TablePlus export"}"#,
+            newer.as_str(),
+            // The first profile is valid, the second is not: neither is added.
+            invalid.to_string().as_str(),
+        ] {
+            assert!(model.import_json(bad).is_err(), "{bad}");
+            assert_eq!(serde_json::to_string(&model).unwrap(), before, "{bad}");
+        }
+        // A profile whose group is missing from the file lands outside any group.
+        let mut orphan: serde_json::Value = serde_json::from_str(&json).unwrap();
+        orphan["groups"] = serde_json::json!([]);
+        orphan["profiles"].as_array_mut().unwrap().truncate(1);
+        assert_eq!(
+            model.import_json(&orphan.to_string()).unwrap(),
+            Imported {
+                added: 1,
+                skipped: 0,
+                needs_paths: Vec::new(),
+            }
+        );
+        assert_eq!(model.profiles.last().unwrap().group, None);
+        assert_eq!(model.groups.len(), 2);
     }
 }
 
