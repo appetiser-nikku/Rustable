@@ -1658,4 +1658,674 @@ mod tests {
         save(&mut app);
         assert_eq!(value(&observer, CUSTOMER_1), "Acme");
     }
+
+    /// Second review: a model of which tab owns which staged change, checked after
+    /// every step of random navigation against a SQLite file. After each step: the
+    /// counter equals the tabs that hold changes, no change is staged twice, no tab's
+    /// change is on screen with another tab or with a SQL editor or parked in another
+    /// tab, nothing leaves without a discard, a save or an answered prompt, the
+    /// window's close prompt agrees with what is staged, and the database holds
+    /// exactly the rows that were saved, once each.
+    ///
+    /// Ignored: they are slow and they explore. Run one with
+    /// `cargo test --lib review_model -- --ignored`.
+    /// `PROBE_FROM`/`PROBE_TO` choose the seeds of the extended run. `PROBE_PENDING`
+    /// lets a recovered query be opened while a request runs (finding 1),
+    /// `PROBE_EDITOR` also places the changes staged in a SQL editor (finding 2 and
+    /// the undo of a discarded change), and `PROBE_SKIP=ru` leaves those two out.
+    mod review_model {
+        use super::*;
+        use std::collections::{HashMap, HashSet};
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum Owner {
+            Tab(u64),
+            Editor,
+            /// Its tab was closed: the model no longer places it.
+            Gone,
+        }
+
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn below(&mut self, n: usize) -> usize {
+                (self.next() % n as u64) as usize
+            }
+        }
+
+        fn tag_of(change: &Change) -> Option<String> {
+            match change {
+                Change::InsertRow { fields, .. } => {
+                    fields.iter().find_map(|(name, value)| match value {
+                        Value::Text(text) if name == "tag" => Some(text.clone()),
+                        _ => None,
+                    })
+                }
+                Change::Cell {
+                    value: Value::Text(text),
+                    ..
+                } if text.starts_with("row") => Some(text.clone()),
+                _ => None,
+            }
+        }
+
+        struct Snapshot {
+            screen: Vec<String>,
+            parked: Vec<(u64, Vec<String>)>,
+            on_screen: Option<u64>,
+        }
+        impl Snapshot {
+            fn union(&self) -> HashSet<String> {
+                self.screen
+                    .iter()
+                    .chain(self.parked.iter().flat_map(|(_, tags)| tags))
+                    .cloned()
+                    .collect()
+            }
+        }
+
+        struct Probe {
+            ctx: egui::Context,
+            _file: tempfile::NamedTempFile,
+            observer: rusqlite::Connection,
+            app: Rustable,
+            owner: HashMap<String, Owner>,
+            saved: Vec<String>,
+            next_tag: usize,
+            trace: Vec<String>,
+            seed: u64,
+            relaxed: bool,
+            drafts: HashSet<String>,
+            table_of: HashMap<String, String>,
+            reconnecting: bool,
+            dropped: bool,
+            extended: bool,
+            pending_routes: bool,
+            editor_strict: bool,
+            skip: String,
+        }
+
+        const TABLES: usize = 4;
+
+        impl Probe {
+            fn new(seed: u64, relaxed: bool) -> Self {
+                let file = tempfile::NamedTempFile::new().unwrap();
+                let observer = rusqlite::Connection::open(file.path()).unwrap();
+                for table in 0..TABLES {
+                    observer
+                        .execute_batch(&format!(
+                            "CREATE TABLE t{table}(id INTEGER PRIMARY KEY, tag TEXT);
+                             INSERT INTO t{table}(tag) VALUES ('Acme'), ('Apex'), ('Atlas'), ('Borealis'),
+                             ('Cobalt'), ('Delta'), ('Ember'), ('Fjord');"
+                        ))
+                        .unwrap();
+                }
+                let ctx = egui::Context::default();
+                let mut app = Rustable::with_initial_connection(
+                    &ctx,
+                    Preferences::default(),
+                    Command::Open(Some(file.path().into())),
+                    None,
+                );
+                settle(&mut app);
+                app.safe = false;
+                Self {
+                    ctx,
+                    _file: file,
+                    observer,
+                    app,
+                    owner: HashMap::new(),
+                    saved: Vec::new(),
+                    next_tag: 0,
+                    trace: Vec::new(),
+                    seed,
+                    relaxed,
+                    drafts: HashSet::new(),
+                    table_of: HashMap::new(),
+                    reconnecting: false,
+                    dropped: false,
+                    extended: false,
+                    pending_routes: std::env::var("PROBE_PENDING").is_ok(),
+                    editor_strict: std::env::var("PROBE_EDITOR").is_ok(),
+                    skip: std::env::var("PROBE_SKIP").unwrap_or_default(),
+                }
+            }
+
+            fn snapshot(&self) -> Snapshot {
+                Snapshot {
+                    screen: self.app.changes.iter().filter_map(tag_of).collect(),
+                    parked: self
+                        .app
+                        .table_tabs
+                        .iter()
+                        .map(|tab| {
+                            (
+                                tab.id,
+                                tab.edits.changes.iter().filter_map(tag_of).collect(),
+                            )
+                        })
+                        .collect(),
+                    on_screen: self.app.table_tab_on_screen(),
+                }
+            }
+
+            fn fail(&self, what: String) -> ! {
+                let from = self.trace.len().saturating_sub(60);
+                panic!(
+                    "seed {}: {what}\nlast actions:\n  {}",
+                    self.seed,
+                    self.trace[from..].join("\n  ")
+                );
+            }
+
+            /// `lost` is what the step may take away; `gained` says it may bring
+            /// staged rows back (undo, redo) or add one.
+            fn check(&mut self, before: &Snapshot, lost: &HashSet<String>, gained: bool) {
+                let after = self.snapshot();
+                let counted = self
+                    .app
+                    .table_tabs
+                    .iter()
+                    .filter(|tab| tab.has_parked_edits())
+                    .count();
+                if self.app.parked_edits != counted {
+                    self.fail(format!(
+                        "counter {} but {counted} tabs hold changes",
+                        self.app.parked_edits
+                    ));
+                }
+                let mut seen = HashSet::new();
+                for tag in after
+                    .screen
+                    .iter()
+                    .chain(after.parked.iter().flat_map(|(_, tags)| tags))
+                {
+                    if !seen.insert(tag.clone()) {
+                        self.fail(format!("{tag} is staged twice"));
+                    }
+                }
+                for tag in &after.screen {
+                    match (self.owner[tag], after.on_screen) {
+                        (Owner::Gone, _) => {}
+                        (Owner::Editor, None) => {}
+                        (Owner::Editor, Some(shown)) if !self.editor_strict => {
+                            let _ = shown;
+                        }
+                        (Owner::Editor, Some(shown)) => self.fail(format!(
+                            "{tag} of the editor is on screen with table tab {shown}"
+                        )),
+                        (Owner::Tab(owner), Some(shown)) if owner == shown => {}
+                        (Owner::Tab(owner), shown) => self.fail(format!(
+                            "{tag} of tab {owner} is on screen with {shown:?} (view query: {})",
+                            self.app.view == View::Query
+                        )),
+                    }
+                }
+                for (tab, tags) in &after.parked {
+                    for tag in tags {
+                        match self.owner[tag] {
+                            Owner::Gone => {}
+                            Owner::Editor if !self.editor_strict => {}
+                            Owner::Editor => {
+                                self.fail(format!("{tag} of the editor is parked in tab {tab}"))
+                            }
+                            Owner::Tab(owner) if owner == *tab => {}
+                            Owner::Tab(owner) => {
+                                self.fail(format!("{tag} of tab {owner} is parked in tab {tab}"))
+                            }
+                        }
+                    }
+                }
+                let (was, is) = (before.union(), after.union());
+                for tag in was.difference(&is) {
+                    if !lost.contains(tag) {
+                        self.fail(format!("{tag} was dropped and nothing asked"));
+                    }
+                }
+                for tag in is.difference(&was) {
+                    if !gained && !self.drafts.remove(tag) {
+                        self.fail(format!("{tag} came back from nowhere"));
+                    }
+                }
+                if !is.is_empty() && !self.app.has_pending_edits() {
+                    self.fail("changes are staged and the window would close unasked".into());
+                }
+                if is.is_empty()
+                    && self.app.has_pending_edits()
+                    && self.app.edit.is_none()
+                    && self.app.add_column.is_none()
+                    && self.app.create_table.is_none()
+                    && !self.app.inline_rename_changed()
+                {
+                    self.fail("nothing is staged and the window would still ask".into());
+                }
+                if self.skip.contains('u') {
+                    // Undo may bring a discarded editor change back wherever it is pressed.
+                    for tag in was.difference(&is) {
+                        if self.owner[tag] == Owner::Editor {
+                            self.owner.insert(tag.clone(), Owner::Gone);
+                        }
+                    }
+                }
+                // A tab that is gone no longer owns anything the model can place.
+                if self.relaxed {
+                    let tabs: HashSet<u64> = self.app.table_tabs.iter().map(|tab| tab.id).collect();
+                    for owner in self.owner.values_mut() {
+                        if matches!(owner, Owner::Tab(id) if !tabs.contains(id)) {
+                            *owner = Owner::Gone;
+                        }
+                    }
+                }
+            }
+
+            fn database(&self) -> Vec<String> {
+                let mut tags = Vec::new();
+                for table in 0..TABLES - usize::from(self.dropped) {
+                    let mut statement = self
+                        .observer
+                        .prepare(&format!("SELECT tag FROM t{table} WHERE tag LIKE 'row%'"))
+                        .unwrap();
+                    let rows = statement
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .unwrap();
+                    tags.extend(rows.map(Result::unwrap));
+                }
+                tags.sort();
+                tags
+            }
+
+            fn answer(&mut self, rng: &mut Rng) {
+                for _ in 0..4 {
+                    if self.app.navigation_confirmation.is_some() {
+                        let discard = rng.below(2) == 0;
+                        let before = self.snapshot();
+                        self.trace
+                            .push(format!("answer navigation discard={discard}"));
+                        self.app.resolve_navigation(discard);
+                        if rng.below(8) != 0 {
+                            settle(&mut self.app);
+                        }
+                        let lost = if discard && std::mem::take(&mut self.reconnecting) {
+                            before.union()
+                        } else if discard {
+                            before.screen.iter().cloned().collect()
+                        } else {
+                            HashSet::new()
+                        };
+                        self.reconnecting = false;
+                        self.check(&before, &lost, false);
+                        if discard && self.skip.contains('u') {
+                            // Undo may bring a discarded change back wherever it is pressed.
+                            let left = self.snapshot().union();
+                            for tag in before.union().difference(&left) {
+                                self.owner.insert(tag.clone(), Owner::Gone);
+                            }
+                        }
+                    } else if let Some(id) = self.app.close_table_confirmation {
+                        let discard = rng.below(2) == 0;
+                        let before = self.snapshot();
+                        self.trace
+                            .push(format!("answer close of tab {id} discard={discard}"));
+                        self.app.resolve_table_close(id, discard);
+                        if rng.below(8) != 0 {
+                            settle(&mut self.app);
+                        }
+                        let mut lost = HashSet::new();
+                        if discard {
+                            if before.on_screen == Some(id) {
+                                lost.extend(before.screen.iter().cloned());
+                            }
+                            for (tab, tags) in &before.parked {
+                                if *tab == id {
+                                    lost.extend(tags.iter().cloned());
+                                }
+                            }
+                        }
+                        self.check(&before, &lost, false);
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            fn step(&mut self, rng: &mut Rng) {
+                let before = self.snapshot();
+                let mut lost = HashSet::new();
+                let mut gained = false;
+                let mut settle_after = rng.below(8) != 0;
+                let table_ids: Vec<u64> = self.app.table_tabs.iter().map(|tab| tab.id).collect();
+                let action = rng.below(if self.extended { 31 } else { 24 });
+                let name = match action {
+                    0..=2 => {
+                        let table = rng.below(TABLES);
+                        self.app.open_table(format!("t{table}"));
+                        format!("open table t{table}")
+                    }
+                    3..=5 if !table_ids.is_empty() => {
+                        let id = table_ids[rng.below(table_ids.len())];
+                        self.app.activate_table_tab_id(id);
+                        format!("show tab {id}")
+                    }
+                    6..=9 => {
+                        if self.app.pending.is_some() {
+                            settle(&mut self.app);
+                        }
+                        let tag = format!("row{}", self.next_tag);
+                        self.next_tag += 1;
+                        let (table, owner) = match self.app.table_tab_on_screen() {
+                            Some(id) if !self.app.browse.table.is_empty() => {
+                                (self.app.browse.table.clone(), Owner::Tab(id))
+                            }
+                            _ if self.app.view == View::Query => {
+                                (format!("t{}", rng.below(TABLES)), Owner::Editor)
+                            }
+                            _ => return,
+                        };
+                        self.app.changes.push(Change::InsertRow {
+                            id: 1000 + self.next_tag as u64,
+                            table: table.clone(),
+                            fields: vec![("tag".into(), Value::Text(tag.clone()))],
+                        });
+                        self.app.record_changes();
+                        self.owner.insert(tag.clone(), owner);
+                        self.table_of.insert(tag.clone(), table.clone());
+                        gained = true;
+                        format!("stage {tag} into {table} as {owner:?}")
+                    }
+                    10 => {
+                        self.app.new_tab();
+                        "new editor".into()
+                    }
+                    11 => {
+                        self.app.show_query();
+                        "show editor".into()
+                    }
+                    12 if !self.app.tabs.is_empty() => {
+                        let index = rng.below(self.app.tabs.len());
+                        self.app.activate_query(index);
+                        format!("show editor {index}")
+                    }
+                    13 if !self.app.tabs.is_empty() => {
+                        let index = rng.below(self.app.tabs.len());
+                        self.app.close_tab(index);
+                        format!("close editor {index}")
+                    }
+                    14 if !table_ids.is_empty() => {
+                        let id = table_ids[rng.below(table_ids.len())];
+                        self.app.close_table_tab_id(id);
+                        format!("close tab {id}")
+                    }
+                    15 => {
+                        let ctx = self.ctx.clone();
+                        self.app.close_active_tab_or_window(&ctx);
+                        "close the tab on screen".into()
+                    }
+                    16 => {
+                        if self.app.pending.is_none() {
+                            lost.extend(before.screen.iter().cloned());
+                        }
+                        self.app.discard_changes();
+                        "discard".into()
+                    }
+                    17 | 18 => {
+                        let redo = action == 18;
+                        lost.extend(before.screen.iter().cloned());
+                        gained = true;
+                        let modifiers = if redo {
+                            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
+                        } else {
+                            egui::Modifiers::COMMAND
+                        };
+                        let app = &mut self.app;
+                        let _ = self.ctx.run(
+                            egui::RawInput {
+                                events: vec![egui::Event::Key {
+                                    key: egui::Key::Z,
+                                    physical_key: None,
+                                    pressed: true,
+                                    repeat: false,
+                                    modifiers,
+                                }],
+                                ..Default::default()
+                            },
+                            |ctx| app.staged_history_shortcuts(ctx),
+                        );
+                        if redo { "redo".into() } else { "undo".into() }
+                    }
+                    19 => {
+                        settle(&mut self.app);
+                        let mut staged: Vec<String> =
+                            self.app.changes.iter().filter_map(tag_of).collect();
+                        if let Some(edit) = &self.app.edit {
+                            staged.extend(self.drafts.get(&edit.text).cloned());
+                        }
+                        self.app.error = None;
+                        self.app.confirm_changes_for_test();
+                        settle(&mut self.app);
+                        settle_after = true;
+                        let written = self.database();
+                        let still = self.snapshot().union();
+                        for tag in &staged {
+                            if written.contains(tag) && !self.saved.contains(tag) {
+                                if still.contains(tag) {
+                                    self.fail(format!("{tag} was written and is still staged"));
+                                }
+                                self.drafts.remove(tag);
+                                self.saved.push(tag.clone());
+                            }
+                        }
+                        lost.extend(staged.iter().cloned());
+                        self.saved.sort();
+                        format!("save {staged:?} error={:?}", self.app.error)
+                    }
+                    20 => {
+                        self.app.navigate_workspace_tab(rng.below(2) == 0);
+                        "next or previous tab".into()
+                    }
+                    21 if self.skip.contains('r')
+                        && self.app.view == View::Query
+                        && !self.app.changes.is_empty() =>
+                    {
+                        return;
+                    }
+                    21 => {
+                        let table = rng.below(TABLES);
+                        let key = db::foreign_keys::ForeignKey {
+                            name: "link".into(),
+                            schema: None,
+                            table: format!("t{table}"),
+                            columns: vec!["id".into()],
+                            referenced_columns: vec!["id".into()],
+                        };
+                        self.app
+                            .follow_foreign_key(&key, &["id".into()], &[Value::Integer(1)]);
+                        format!("follow a relationship to t{table}")
+                    }
+                    22 => {
+                        if rng.below(2) == 0 {
+                            self.app.refresh_current_view();
+                            "refresh view".into()
+                        } else {
+                            self.app.refresh_schema();
+                            "refresh schema".into()
+                        }
+                    }
+                    24 | 25
+                        if self.app.edit.is_some()
+                            || (self.app.pending.is_some() && !self.pending_routes) =>
+                    {
+                        return;
+                    }
+                    24 => {
+                        let index = self.app.tab;
+                        self.app.tabs[index].open = true;
+                        self.app.park_tab_edits();
+                        self.app.view = View::Query;
+                        "history window puts its query in the editor".into()
+                    }
+                    25 => {
+                        self.app.tabs.push(QueryTab::new("SELECT 1".into()));
+                        self.app.tab = self.app.tabs.len() - 1;
+                        self.app.park_tab_edits();
+                        self.app.view = View::Query;
+                        "query library opens a saved query".into()
+                    }
+                    26 | 27 => {
+                        if self.app.pending.is_some() {
+                            settle(&mut self.app);
+                        }
+                        let Some(id) = self.app.table_tab_on_screen() else {
+                            return;
+                        };
+                        if self.app.view != View::Data
+                            || !self.app.table_loaded
+                            || self.app.edit.is_some()
+                            || self.app.table.columns.len() != 2
+                        {
+                            return;
+                        }
+                        let table = self.app.browse.table.clone();
+                        let Some(row) = self.app.table.rows.iter().position(|row| {
+                            !matches!(&row[1], Value::Text(text) if text.starts_with("row"))
+                                && !self.app.changes.iter().any(|change| {
+                                    matches!(change, Change::Cell { original, table: of, .. } if original == row && *of == table)
+                                })
+                        }) else {
+                            return;
+                        };
+                        let tag = format!("row{}", self.next_tag);
+                        self.next_tag += 1;
+                        self.owner.insert(tag.clone(), Owner::Tab(id));
+                        self.table_of.insert(tag.clone(), table.clone());
+                        self.app.edit = Some(draft(&self.app, row, "tag", &tag));
+                        if action == 26 {
+                            if !self.app.finish_cell_edit() {
+                                self.fail(format!("could not stage: {:?}", self.app.error));
+                            }
+                            gained = true;
+                            format!("type {tag} into row {row} of {table} as Tab({id})")
+                        } else {
+                            self.drafts.insert(tag.clone());
+                            format!("leave {tag} typed in row {row} of {table} as Tab({id})")
+                        }
+                    }
+                    28 => {
+                        if rng.below(4) != 0 {
+                            return;
+                        }
+                        settle(&mut self.app);
+                        let path = self._file.path().to_path_buf();
+                        self.reconnecting = true;
+                        self.app
+                            .dispatch(Command::Open(Some(path)), Pending::Connect(None));
+                        if self.app.navigation_confirmation.is_none() {
+                            self.reconnecting = false;
+                            settle(&mut self.app);
+                            self.app.safe = false;
+                        }
+                        "reconnect".into()
+                    }
+                    29 => {
+                        if self.dropped || rng.below(6) != 0 {
+                            return;
+                        }
+                        self.observer.execute_batch("DROP TABLE t3").unwrap();
+                        self.dropped = true;
+                        self.saved.retain(|tag| {
+                            !self.table_of.get(tag).is_some_and(|table| table == "t3")
+                        });
+                        "t3 is dropped elsewhere".into()
+                    }
+                    _ => {
+                        if self.app.view != View::Query {
+                            let view = if self.app.view == View::Data {
+                                View::Structure
+                            } else {
+                                View::Data
+                            };
+                            self.app.change_table_view(view);
+                            "switch data and structure".into()
+                        } else {
+                            return;
+                        }
+                    }
+                };
+                self.trace.push(format!(
+                    "{name} -> view query={} on screen={:?} pending={}",
+                    self.app.view == View::Query,
+                    self.app.table_tab_on_screen(),
+                    self.app.pending.is_some()
+                ));
+                if settle_after {
+                    settle(&mut self.app);
+                }
+                self.check(&before, &lost, gained);
+                self.answer(rng);
+                // The frame that follows.
+                let before = self.snapshot();
+                self.app.remember_table_tab();
+                self.trace.push("frame".into());
+                self.check(&before, &HashSet::new(), false);
+                if self.app.pending.is_none() {
+                    let database = self.database();
+                    if database != self.saved {
+                        self.fail(format!(
+                            "the database holds {database:?}, saved were {:?}",
+                            self.saved
+                        ));
+                    }
+                }
+            }
+        }
+
+        fn run(seeds: std::ops::Range<u64>, relaxed: bool) {
+            run_with(seeds, relaxed, false);
+        }
+
+        fn run_with(seeds: std::ops::Range<u64>, relaxed: bool, extended: bool) {
+            for seed in seeds {
+                let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+                let mut probe = Probe::new(seed, relaxed);
+                probe.extended = extended;
+                for _ in 0..250 {
+                    probe.step(&mut rng);
+                }
+            }
+        }
+
+        /// Fails at seed 98 on finding 3: a closed tab's history is undone elsewhere.
+        #[test]
+        #[ignore = "exploration; fails on finding 3"]
+        fn random_navigation_strict() {
+            run(1..200, false);
+        }
+
+        /// Passes: with a closed tab's changes left out, tabs keep their own.
+        #[test]
+        #[ignore = "exploration"]
+        fn random_navigation_relaxed() {
+            run(1..400, true);
+        }
+
+        /// Adds typed cells, cells left open, the sidebar's recovered queries, a
+        /// reconnect and a table dropped elsewhere. Passes as it is.
+        #[test]
+        #[ignore = "exploration"]
+        fn random_navigation_extended() {
+            let from: u64 = std::env::var("PROBE_FROM")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
+            let to: u64 = std::env::var("PROBE_TO")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(300);
+            run_with(from..to, true, true);
+        }
+    }
 }
