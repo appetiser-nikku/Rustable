@@ -400,6 +400,11 @@ pub struct SessionWindows {
     /// Once per launch, on the first frame.
     fit_window: bool,
     update_save_error: Option<String>,
+    /// The window was made without system decorations, for the app to draw its
+    /// title bar in the toolbar's row. The preference can still turn that off.
+    own_title_bar: bool,
+    /// What the window was last told about system decorations.
+    decorated: bool,
 }
 impl SessionWindows {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -427,6 +432,8 @@ impl SessionWindows {
             native_menu_installed: false,
             update_save_error: None,
             fit_window: true,
+            own_title_bar: crate::title_bar::SUPPORTED,
+            decorated: !crate::title_bar::SUPPORTED,
         }
     }
 
@@ -944,6 +951,14 @@ impl eframe::App for SessionWindows {
         // AppKit termination is synchronous. Fail closed while UI state changes;
         // publish readiness only after every connection has updated.
         crate::native_menu::set_blocked(true);
+        // The preference is the way back to the system's title bar, and takes
+        // effect at once: the layouts ask `title_bar::own` every frame.
+        let own_title_bar = self.own_title_bar && !self.root.system_title_bar();
+        crate::title_bar::set(ctx, own_title_bar, self.own_title_bar);
+        if self.decorated == own_title_bar {
+            self.decorated = !own_title_bar;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(self.decorated));
+        }
         if std::mem::take(&mut self.fit_window) {
             // Eframe has restored the size the user left, or opened at the default.
             // That size is kept; it is only raised to the minimum where the
@@ -1118,6 +1133,11 @@ impl eframe::App for SessionWindows {
             let closes = close_commands(ctx);
             {
                 let Some(app) = window.app.as_mut() else {
+                    // Nothing of the connection is drawn yet, and the bar holds
+                    // the window's only buttons.
+                    if own_title_bar {
+                        crate::title_bar::plain(ctx, &window.title);
+                    }
                     continue;
                 };
                 app.manager_shortcut(ctx);
@@ -1327,6 +1347,15 @@ impl eframe::App for SessionWindows {
             // The new connection owns its progress and errors from here.
             self.activate(ctx, id);
         }
+        // Over everything else: the resize zones, and the bar's own buttons while
+        // a dialog has the window.
+        crate::title_bar::window_frame(ctx);
+        if crate::title_bar::take_close_request(ctx) && !self.quitting {
+            // The bar's close button is the window's, as the system's is: the same
+            // questions are asked before anything closes.
+            quit_requested = true;
+            window_close = true;
+        }
         let blocked_window = self.windows.iter().position(SessionWindow::close_blocked);
         if quit_requested {
             if self.root.close_blocked() || blocked_window.is_some() {
@@ -1390,6 +1419,10 @@ impl eframe::App for SessionWindows {
     }
     fn auto_save_interval(&self) -> std::time::Duration {
         std::time::Duration::from_secs(5)
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        crate::title_bar::release_pointer(ctx, raw_input);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -1483,6 +1516,9 @@ mod launcher_tests {
             native_menu_installed: false,
             fit_window: false,
             update_save_error: None,
+            // Today's layout on every platform, unless a test asks for the bar.
+            own_title_bar: false,
+            decorated: true,
         }
     }
 
@@ -1873,17 +1909,19 @@ mod launcher_tests {
                 viewport.events.push(egui::ViewportEvent::Close);
             }
             let mut frame = eframe::Frame::_new_kittest();
-            let output = self.ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
-                    viewports: std::iter::once((egui::ViewportId::ROOT, viewport)).collect(),
-                    events,
-                    time,
-                    focused: true,
-                    ..Default::default()
-                },
-                |ctx| self.manager.update(ctx, &mut frame),
-            );
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                viewports: std::iter::once((egui::ViewportId::ROOT, viewport)).collect(),
+                events,
+                time,
+                focused: true,
+                ..Default::default()
+            };
+            // As eframe does before every frame.
+            self.manager.raw_input_hook(&self.ctx, &mut input);
+            let output = self
+                .ctx
+                .run(input, |ctx| self.manager.update(ctx, &mut frame));
             let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
             self.exited |= requested && !commands.contains(&egui::ViewportCommand::CancelClose);
             self.close_requested = commands.contains(&egui::ViewportCommand::Close);
@@ -3402,6 +3440,490 @@ mod launcher_tests {
         for size in [egui::vec2(960.0, 860.0), egui::vec2(1800.0, 1100.0)] {
             assert_eq!(first_frames(size), [vec![], vec![]]);
         }
+    }
+
+    /// The window as it is where the app draws its title bar: made without
+    /// system decorations.
+    fn own_title_bar() -> Harness {
+        let mut harness = Harness::new();
+        harness.manager.own_title_bar = true;
+        harness.manager.decorated = false;
+        harness
+    }
+
+    /// Whether an icon is drawn with its centre here.
+    fn icon_at(output: &egui::FullOutput, center: egui::Pos2) -> bool {
+        fn find(shape: &egui::Shape, center: egui::Pos2) -> bool {
+            match shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                    mesh.calc_bounds().center().distance(center) < 0.6
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| find(shape, center)),
+                _ => false,
+            }
+        }
+        output.shapes.iter().any(|shape| find(&shape.shape, center))
+    }
+
+    /// The screen that is up has the title bar, across the top of the window to
+    /// its right edge, ending in the three window buttons. Returns the bar and
+    /// the frame that drew it.
+    fn title_bar(harness: &mut Harness, screen: &str) -> (egui::Rect, egui::FullOutput) {
+        harness.frame(vec![]);
+        let output = harness.frame(vec![]);
+        let bar = crate::title_bar::bar_rect(&harness.ctx)
+            .unwrap_or_else(|| panic!("{screen}: no title bar"));
+        assert_eq!(
+            (bar.top(), bar.right(), bar.height()),
+            (0.0, harness.size.x, crate::title_bar::HEIGHT),
+            "{screen}"
+        );
+        for button in crate::title_bar::window_buttons_at(bar) {
+            assert!(icon_at(&output, button.center()), "{screen}: {button:?}");
+        }
+        (bar, output)
+    }
+
+    /// The Settings button stands last before the window buttons in every bar.
+    fn settings_in(bar: egui::Rect) -> egui::Pos2 {
+        let minimize = crate::title_bar::window_buttons_at(bar)[0];
+        egui::pos2(minimize.left() - 16.0 - 15.0, bar.center().y)
+    }
+
+    fn commands(output: &egui::FullOutput) -> &[egui::ViewportCommand] {
+        &output.viewport_output[&egui::ViewportId::ROOT].commands
+    }
+
+    #[test]
+    fn every_screen_that_fills_the_window_has_the_title_bar_and_its_window_buttons() {
+        let mut harness = own_title_bar();
+        let ctx = harness.ctx.clone();
+        // Welcome: nothing saved, nothing open. No strip, so the bar spans the
+        // window; it names the app, and Settings stands in it.
+        let (bar, output) = title_bar(&mut harness, "welcome");
+        assert!(painted(&output, "Welcome to Rustable").is_some());
+        assert_eq!(bar.left(), 0.0);
+        let caption = painted(&output, "Rustable").expect("the app's name");
+        assert!((caption.center().x - bar.center().x).abs() < 1.0 && bar.contains_rect(caption));
+        assert!(icon_at(&output, settings_in(bar)));
+
+        // The manager with its list.
+        save_sqlite(&mut harness, "Scratch", std::path::Path::new(":memory:"));
+        let (bar, output) = title_bar(&mut harness, "manager");
+        assert!(painted(&output, "Scratch").is_some());
+        assert_eq!(bar.left(), 0.0);
+        assert!(painted(&output, "Rustable").is_some() && icon_at(&output, settings_in(bar)));
+
+        // A workspace: the bar starts beside the strip and holds the toolbar.
+        let first = harness.open_demo("First");
+        harness.settle();
+        let (bar, output) = title_bar(&mut harness, "workspace");
+        assert_eq!(harness.manager.showing(), Some(first));
+        assert!(bar.left() > 40.0, "{bar:?}");
+        assert!(painted(&output, "Rustable").is_none());
+        assert!(painted(&output, "Studio demo").is_some_and(|name| bar.contains_rect(name)));
+        assert!(icon_at(&output, settings_in(bar)));
+
+        // The manager while a connection is open: beside the strip too.
+        harness.manager.open_manager(&ctx);
+        let (manager_bar, output) = title_bar(&mut harness, "manager beside the strip");
+        assert_eq!(manager_bar, bar);
+        assert!(painted(&output, "Rustable").is_some());
+
+        // A connection that could not be opened: one message under the bar.
+        let directory = tempfile::tempdir().unwrap();
+        let failed = harness.open_demo("notes.db");
+        harness.manager.windows[1].request = Some(WindowRequest {
+            recover_sql: false,
+            identity: None,
+            title: "notes.db".into(),
+            connection: WindowConnection::Sqlite(directory.path().join("missing").join("notes.db")),
+        });
+        harness.settle();
+        harness.manager.activate(&ctx, failed);
+        let (_, output) = title_bar(&mut harness, "failure");
+        assert!(painted(&output, "Can't open notes.db").is_some());
+        assert!(painted(&output, "Not connected").is_some_and(|note| bar.contains_rect(note)));
+
+        // A connection whose workspace does not exist yet: the bar names it.
+        let mut waiting = test_window();
+        waiting.id = egui::ViewportId::from_hash_of("waiting");
+        waiting.title = "Atlas staging".into();
+        harness.manager.windows.push(waiting);
+        harness
+            .manager
+            .activate(&ctx, egui::ViewportId::from_hash_of("waiting"));
+        let (_, output) = title_bar(&mut harness, "opening");
+        assert!(painted(&output, "Atlas staging").is_some_and(|name| bar.contains_rect(name)));
+        harness.manager.windows.pop();
+
+        // The specialized browsers, from their first frame, while they are still
+        // connecting, and after: their own toolbar is under the bar.
+        for (title, connection) in rejected_requests() {
+            let id = harness.open_demo(title);
+            harness.manager.windows.last_mut().unwrap().request = Some(WindowRequest {
+                recover_sql: false,
+                identity: None,
+                title: title.into(),
+                connection,
+            });
+            harness.manager.activate(&ctx, id);
+            let (_, output) = title_bar(&mut harness, title);
+            assert!(
+                !harness
+                    .manager
+                    .windows
+                    .last()
+                    .unwrap()
+                    .apps()
+                    .any(Rustable::has_query_tabs),
+                "{title}"
+            );
+            // In the bar, whatever the browser itself says under it.
+            assert!(
+                all_painted(&output, title)
+                    .iter()
+                    .any(|name| bar.contains_rect(*name)),
+                "{title}"
+            );
+            assert!(icon_at(&output, settings_in(bar)), "{title}");
+            harness.settle();
+            title_bar(&mut harness, title);
+        }
+    }
+
+    #[test]
+    fn the_bar_s_close_button_is_the_window_s_and_asks_what_the_system_s_asks() {
+        let mut harness = own_title_bar();
+        let ctx = harness.ctx.clone();
+        let ids = ["First", "Second"].map(|title| harness.open_demo(title));
+        harness.settle();
+        let (bar, _) = title_bar(&mut harness, "workspace");
+        let close = crate::title_bar::window_buttons_at(bar)[2].center();
+        // Two connections and nothing to lose: asked once, and nothing closes.
+        harness.click(close);
+        assert_eq!(
+            harness.manager.close_confirmation,
+            Some(CloseAction::CloseAll(2))
+        );
+        assert!(!harness.manager.quitting && !harness.exited);
+        // It is the window that was asked to close, not the connection whose
+        // workspace drew the button.
+        assert_eq!(harness.ids(), ids);
+        harness.frame(vec![]);
+        let output = harness.frame(vec![]);
+        assert!(painted(&output, "Close Rustable?").is_some());
+        assert!(painted(&output, "2 connections are open.").is_some());
+        // The question does not take the window buttons away: asked again, it
+        // is the same question.
+        harness.click(close);
+        assert_eq!(
+            harness.manager.close_confirmation,
+            Some(CloseAction::CloseAll(2))
+        );
+        harness.click(painted(&output, "Cancel").unwrap().center());
+        assert_eq!(harness.manager.close_confirmation, None);
+        assert_eq!(harness.ids(), ids);
+
+        // From the manager's bar it is still the window, not a step back to the
+        // connection behind the manager.
+        harness.manager.open_manager(&ctx);
+        harness.frame(vec![]);
+        harness.click(close);
+        assert_eq!(
+            harness.manager.close_confirmation,
+            Some(CloseAction::CloseAll(2))
+        );
+        assert!(harness.manager.manager_open);
+        harness.frame(vec![]);
+        harness.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(harness.manager.close_confirmation, None);
+        harness.manager.activate(&ctx, ids[0]);
+        harness.frame(vec![]);
+
+        // Unsaved changes: the discard question, as from the system's button.
+        harness.manager.windows[1]
+            .app
+            .as_mut()
+            .unwrap()
+            .stage_change_for_test();
+        harness.click(close);
+        assert_eq!(harness.manager.close_confirmation, Some(CloseAction::Quit));
+        assert_eq!(harness.manager.showing(), Some(ids[1]));
+        harness.frame(vec![]);
+        let output = harness.frame(vec![]);
+        assert!(painted(&output, "Discard changes in all connections and quit?").is_some());
+        assert!(painted(&output, "Close Rustable?").is_none());
+        harness.click(painted(&output, "Cancel").unwrap().center());
+        assert_eq!(harness.ids(), ids);
+        assert!(!harness.manager.quitting && !harness.exited);
+
+        // One connection and nothing unsaved: the window closes at once.
+        let mut harness = own_title_bar();
+        harness.open_demo("First");
+        harness.settle();
+        let (bar, _) = title_bar(&mut harness, "workspace");
+        harness.click(crate::title_bar::window_buttons_at(bar)[2].center());
+        assert_eq!(harness.manager.close_confirmation, None);
+        assert!(harness.manager.quitting);
+        harness.frame(vec![]);
+        assert!(harness.exited);
+    }
+
+    #[test]
+    fn the_bar_moves_minimizes_maximizes_and_resizes_the_window() {
+        let mut harness = own_title_bar();
+        harness.open_demo("First");
+        harness.settle();
+        let (bar, _) = title_bar(&mut harness, "workspace");
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Every command the window was sent while the events were played, a
+        // frame for each.
+        let play = |harness: &mut Harness, events: Vec<egui::Event>| {
+            let mut sent = Vec::new();
+            for event in events {
+                sent.extend(commands(&harness.frame(vec![event])).iter().cloned());
+            }
+            sent.extend(commands(&harness.frame(vec![])).iter().cloned());
+            sent
+        };
+        let click = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                press(pos, true),
+                press(pos, false),
+            ]
+        };
+        let [minimize, maximize, _] = crate::title_bar::window_buttons_at(bar);
+        assert_eq!(
+            play(&mut harness, click(minimize.center())),
+            [egui::ViewportCommand::Minimized(true)]
+        );
+        assert_eq!(
+            play(&mut harness, click(maximize.center())),
+            [egui::ViewportCommand::Maximized(true)]
+        );
+        // The empty stretch before Safe mode: a drag moves the window.
+        let empty = egui::pos2(bar.left() + 60.0, bar.center().y);
+        let drag = vec![
+            egui::Event::PointerMoved(empty),
+            press(empty, true),
+            egui::Event::PointerMoved(empty + egui::vec2(20.0, 6.0)),
+            egui::Event::PointerMoved(empty + egui::vec2(40.0, 12.0)),
+        ];
+        assert_eq!(play(&mut harness, drag), [egui::ViewportCommand::StartDrag]);
+        // The window system keeps the button's release; the app is given one,
+        // and the pointer is free again.
+        harness.frame(vec![]);
+        assert!(!harness.ctx.input(|input| input.pointer.any_down()));
+        // A double-click there maximizes.
+        let mut twice = click(empty);
+        twice.extend([press(empty, true), press(empty, false)]);
+        assert_eq!(
+            play(&mut harness, twice),
+            [egui::ViewportCommand::Maximized(true)]
+        );
+        // A drag that starts on the pill, or on a button, moves nothing.
+        for start in [bar.center(), settings_in(bar)] {
+            let drag = vec![
+                egui::Event::PointerMoved(start),
+                press(start, true),
+                egui::Event::PointerMoved(start + egui::vec2(0.0, 30.0)),
+                egui::Event::PointerMoved(start + egui::vec2(0.0, 60.0)),
+                press(start + egui::vec2(0.0, 60.0), false),
+            ];
+            assert_eq!(play(&mut harness, drag), [], "{start:?}");
+        }
+        harness.key(egui::Key::Escape, egui::Modifiers::NONE);
+        // The window's edges and corners resize it, over the strip and the grid.
+        use egui::viewport::ResizeDirection as To;
+        let size = harness.size;
+        for (pos, direction) in [
+            (egui::pos2(2.0, size.y / 2.0), To::West),
+            (egui::pos2(size.x - 2.0, size.y / 2.0), To::East),
+            (egui::pos2(size.x / 2.0, size.y - 2.0), To::South),
+            (egui::pos2(size.x / 2.0, 2.0), To::North),
+            (egui::pos2(size.x - 2.0, size.y - 2.0), To::SouthEast),
+            (egui::pos2(2.0, 2.0), To::NorthWest),
+        ] {
+            let sent = play(
+                &mut harness,
+                vec![egui::Event::PointerMoved(pos), press(pos, true)],
+            );
+            assert_eq!(
+                sent,
+                [egui::ViewportCommand::BeginResize(direction)],
+                "{pos:?}"
+            );
+            harness.frame(vec![]);
+            assert!(!harness.ctx.input(|input| input.pointer.any_down()));
+        }
+        assert_eq!(harness.manager.windows.len(), 1);
+        assert!(!harness.manager.quitting && harness.manager.close_confirmation.is_none());
+    }
+
+    #[test]
+    fn the_system_title_bar_preference_switches_the_layout_at_once() {
+        let mut harness = own_title_bar();
+        harness.open_demo("First");
+        harness.settle();
+        // The window was made without decorations: nothing to tell it.
+        let (bar, output) = title_bar(&mut harness, "workspace");
+        assert!(
+            !commands(&output)
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::Decorations(_)))
+        );
+        // The way back is in the Settings menu, checked while it is on.
+        harness.click(settings_in(bar));
+        harness.frame(vec![]);
+        let output = harness.frame(vec![]);
+        let item = painted(&output, "Use the system title bar").expect("the menu item");
+        harness.click(item.center());
+        assert!(harness.manager.root.system_title_bar());
+        // The next frame gives the window its decorations back, once, and draws
+        // the toolbar row under them.
+        let output = harness.frame(vec![]);
+        assert_eq!(
+            commands(&output),
+            [egui::ViewportCommand::Decorations(true)]
+        );
+        let output = harness.frame(vec![]);
+        assert_eq!(commands(&output), []);
+        assert_eq!(crate::title_bar::bar_rect(&harness.ctx), None);
+        for button in crate::title_bar::window_buttons_at(bar) {
+            assert!(!icon_at(&output, button.center()));
+        }
+
+        // Exactly the layout of a window that never had the bar.
+        let texts = |output: &egui::FullOutput| {
+            fn collect(shape: &egui::Shape, texts: &mut Vec<(String, egui::Pos2)>) {
+                match shape {
+                    egui::Shape::Text(text) => {
+                        texts.push((text.galley.text().to_owned(), text.pos));
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        shapes.iter().for_each(|shape| collect(shape, texts));
+                    }
+                    _ => {}
+                }
+            }
+            let mut texts = Vec::new();
+            for shape in &output.shapes {
+                collect(&shape.shape, &mut texts);
+            }
+            // The strip, the toolbar row and what starts under it. The grid fits
+            // its columns to the rows it first showed, and the timing is each
+            // run's own.
+            texts.retain(|(text, pos)| pos.y < 80.0 && !text.ends_with(" ms"));
+            texts
+        };
+        let mut system = Harness::new();
+        system.open_demo("First");
+        system.settle();
+        system.frame(vec![]);
+        system.frame(vec![]);
+        harness.frame(vec![egui::Event::PointerGone]);
+        let (own, system_texts) = (texts(&harness.frame(vec![])), texts(&system.frame(vec![])));
+        assert!(
+            own.len() > 8 && own == system_texts,
+            "{own:?}\n{system_texts:?}"
+        );
+        assert!(
+            !commands(&system.frame(vec![]))
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::Decorations(_)))
+        );
+        assert_eq!(crate::title_bar::bar_rect(&system.ctx), None);
+
+        // And back, from the toolbar row's own Settings: the bar at once.
+        let size = harness.size;
+        harness.click(egui::pos2(size.x - 8.0 - 20.0, 4.0 + 16.0));
+        harness.frame(vec![]);
+        let output = harness.frame(vec![]);
+        let item = painted(&output, "Use the system title bar").expect("the menu item");
+        harness.click(item.center());
+        assert!(!harness.manager.root.system_title_bar());
+        let output = harness.frame(vec![]);
+        assert_eq!(
+            commands(&output),
+            [egui::ViewportCommand::Decorations(false)]
+        );
+        title_bar(&mut harness, "workspace again");
+    }
+
+    #[test]
+    fn a_saved_choice_of_the_system_title_bar_is_applied_on_the_first_frame() {
+        #[derive(Default)]
+        struct Storage(std::collections::HashMap<String, String>);
+        impl eframe::Storage for Storage {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.into(), value);
+            }
+            fn flush(&mut self) {}
+        }
+        use eframe::App as _;
+        // Chosen from the manager's bar, with nothing open.
+        let mut harness = own_title_bar();
+        let (bar, _) = title_bar(&mut harness, "welcome");
+        harness.click(settings_in(bar));
+        harness.frame(vec![]);
+        let output = harness.frame(vec![]);
+        harness.click(
+            painted(&output, "Use the system title bar")
+                .unwrap()
+                .center(),
+        );
+        assert!(harness.manager.root.system_title_bar());
+        harness.frame(vec![]);
+        // With the system's title bar the welcome screen has its own Settings
+        // button again, and the bar is gone.
+        let output = harness.frame(vec![]);
+        assert_eq!(crate::title_bar::bar_rect(&harness.ctx), None);
+        assert!(painted(&output, "Rustable").is_none());
+        // Saved, and read back by the next start.
+        let mut storage = Storage::default();
+        harness.manager.save(&mut storage);
+        let ctx = egui::Context::default();
+        let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        cc.storage = Some(&storage);
+        let mut restarted = own_title_bar();
+        restarted.ctx = ctx;
+        restarted.manager.root = Rustable::new(&cc);
+        assert!(restarted.manager.root.system_title_bar());
+        // The window is made without decorations before the preference can be
+        // read: the first frame asks for them, once.
+        let output = restarted.frame(vec![]);
+        assert!(commands(&output).contains(&egui::ViewportCommand::Decorations(true)));
+        let output = restarted.frame(vec![]);
+        assert!(!commands(&output).contains(&egui::ViewportCommand::Decorations(true)));
+        assert_eq!(crate::title_bar::bar_rect(&restarted.ctx), None);
+
+        // Where the app never draws the bar, the window is told nothing and the
+        // choice is not offered.
+        let mut elsewhere = Harness::new();
+        for _ in 0..3 {
+            let output = elsewhere.frame(vec![]);
+            assert_eq!(commands(&output), []);
+        }
+        assert_eq!(crate::title_bar::bar_rect(&elsewhere.ctx), None);
+        let settings = elsewhere
+            .ctx
+            .data(|data| data.get_temp::<egui::Rect>(egui::Id::new("connection-settings-button")))
+            .expect("the welcome screen's Settings button");
+        elsewhere.click(settings.center());
+        elsewhere.frame(vec![]);
+        let output = elsewhere.frame(vec![]);
+        assert!(painted(&output, "Settings…").is_some());
+        assert!(painted(&output, "Use the system title bar").is_none());
     }
 }
 

@@ -324,7 +324,9 @@ fn run_native_mode(#[cfg(unix)] matrix_socket: Option<std::path::PathBuf>) -> ef
                     .with_icon(application_icon())
                     .with_title("Rustable")
                     .with_inner_size(session_windows::LAUNCHER_SIZE)
-                    .with_min_inner_size(session_windows::MIN_WINDOW_SIZE),
+                    .with_min_inner_size(session_windows::MIN_WINDOW_SIZE)
+                    // Linux: the app draws the title bar, in its toolbar's row.
+                    .with_decorations(!title_bar::SUPPORTED),
             ),
             vsync: true,
             ..Default::default()
