@@ -7192,6 +7192,17 @@ impl Rustable {
                 }
             });
         }
+        // The widths set before the last fit, for the corner to put back. They are kept
+        // where those widths are: with the saved ones, under the address of their cached
+        // keys (one per scope and column set, in whichever tab shows it), or with this
+        // grid's own session widths.
+        let before_fit_id = match &prepared_widths {
+            Some(keys) => egui::Id::new(("widths-before-fit", Arc::as_ptr(keys))),
+            None => session_widths_id.with("before-fit"),
+        };
+        let before_fit = ui
+            .ctx()
+            .data(|data| data.get_temp::<Arc<Vec<Option<f32>>>>(before_fit_id));
         let previous_widths = ui
             .ctx()
             .data(|data| data.get_temp::<Vec<f32>>(restored_widths_id));
@@ -7270,12 +7281,28 @@ impl Rustable {
                 }
                 builder.header(25.0, |mut header| {
                         header.col(|ui| {
-                            paint_grid_corner(ui);
+                            paint_grid_corner_mark(ui, before_fit.is_some());
                             if ui.interact(ui.max_rect(), ui.id().with("fit-columns"), egui::Sense::click())
-                                .on_hover_text("Fit columns to visible content")
+                                .on_hover_text(grid_corner_hint(before_fit.is_some()))
                                 .clicked()
                             {
-                                ui.ctx().data_mut(|data| data.insert_temp(sizing_id, true));
+                                if let Some(before) = &before_fit {
+                                    // The grid takes its widths from these again in the next frame.
+                                    match &prepared_widths {
+                                        Some(keys) => self.shared_preferences_dirty |= self.prefs.column_widths.restore_explicit(keys, before),
+                                        None => ui.ctx().data_mut(|data| data.insert_temp(session_widths_id, before.as_ref().clone())),
+                                    }
+                                    ui.ctx().data_mut(|data| data.remove_temp::<Arc<Vec<Option<f32>>>>(before_fit_id));
+                                } else {
+                                    let before = match &prepared_widths {
+                                        Some(keys) => self.prefs.column_widths.explicit_widths(keys),
+                                        None => ui.ctx().data(|data| data.get_temp::<Vec<Option<f32>>>(session_widths_id)).unwrap_or_else(|| vec![None; grid.columns.len()]),
+                                    };
+                                    ui.ctx().data_mut(|data| {
+                                        data.insert_temp(before_fit_id, Arc::new(before));
+                                        data.insert_temp(sizing_id, true);
+                                    });
+                                }
                                 ui.ctx().request_repaint();
                             }
                         });
@@ -7821,7 +7848,14 @@ impl Rustable {
                         .is_some_and(|response| response.dragged() || response.double_clicked())
                 }).collect();
                 if !resized.is_empty() {
-                    ui.ctx().data_mut(|data| data.insert_temp(resize_intent_id, resized));
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(resize_intent_id, resized);
+                        // A column sized by hand after a fit is the new layout: the
+                        // corner fits again, and has nothing to put back.
+                        if !fit_columns {
+                            data.remove_temp::<Arc<Vec<Option<f32>>>>(before_fit_id);
+                        }
+                    });
                     ui.ctx().request_repaint();
                 }
             });
@@ -11263,6 +11297,21 @@ pub(crate) fn paint_row_number(ui: &mut egui::Ui, number: &str) {
 }
 
 pub(crate) fn paint_grid_corner(ui: &mut egui::Ui) {
+    paint_grid_corner_mark(ui, false);
+}
+
+/// What a click on the data grid's corner does, for its hover text.
+fn grid_corner_hint(restore: bool) -> &'static str {
+    if restore {
+        "Restore column widths"
+    } else {
+        "Fit columns to visible content"
+    }
+}
+
+/// Four arrows out from the centre, for fitting the columns to their content; with
+/// `restore`, four arrows in to the centre, for putting the earlier widths back.
+fn paint_grid_corner_mark(ui: &mut egui::Ui, restore: bool) {
     let center = ui.max_rect().center();
     let stroke = egui::Stroke::new(1.2_f32, MUTED);
     // Small vector expansion mark: independent of installed icon fonts.
@@ -11272,14 +11321,26 @@ pub(crate) fn paint_grid_corner(ui: &mut egui::Ui) {
         egui::vec2(0.0, -1.0),
         egui::vec2(0.0, 1.0),
     ] {
-        let tip = center + direction * 7.0;
+        // Each arrow's head is at `tip`, and `back` leads from it along the shaft.
+        let (tip, tail, back) = if restore {
+            (
+                center + direction * 2.5,
+                center + direction * 7.0,
+                direction,
+            )
+        } else {
+            (
+                center + direction * 7.0,
+                center + direction * 2.5,
+                -direction,
+            )
+        };
         let side = egui::vec2(-direction.y, direction.x) * 2.5;
+        ui.painter().line_segment([tail, tip], stroke);
         ui.painter()
-            .line_segment([center + direction * 2.5, tip], stroke);
+            .line_segment([tip + back * 2.5 + side, tip], stroke);
         ui.painter()
-            .line_segment([tip - direction * 2.5 + side, tip], stroke);
-        ui.painter()
-            .line_segment([tip - direction * 2.5 - side, tip], stroke);
+            .line_segment([tip + back * 2.5 - side, tip], stroke);
     }
 }
 
@@ -13363,6 +13424,361 @@ mod interaction_tests {
         }
         assert!(widths[6] > widths[2] + 30.0, "{widths:?}");
         assert!((widths[6] - widths[5]).abs() < 1.0, "{widths:?}");
+    }
+
+    /// One frame of the data grid: its shapes, and the widths its columns were drawn at.
+    fn fit_toggle_frame(
+        ctx: &egui::Context,
+        app: &mut Rustable,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Vec<f32>) {
+        let mut widths = Vec::new();
+        let output = ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 500.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.data_grid(ui);
+                    let grid = app.grid();
+                    let scope = app.active_profile.as_ref().map(|identity| {
+                        if app.view == View::Query {
+                            crate::column_widths::Scope::Query {
+                                profile: identity.id,
+                                columns: grid.columns.clone(),
+                            }
+                        } else {
+                            crate::column_widths::Scope::Table {
+                                profile: identity.id,
+                                table: app.browse.table.clone(),
+                            }
+                        }
+                    });
+                    let id = ui.make_persistent_id((
+                        "restored-grid-widths",
+                        &scope,
+                        &grid.columns,
+                        if app.view == View::Query {
+                            app.tabs[app.tab].id
+                        } else {
+                            app.active_table_tab.unwrap_or(0)
+                        },
+                    ));
+                    widths = ctx
+                        .data(|data| data.get_temp::<Vec<f32>>(id))
+                        .unwrap_or_default();
+                });
+            },
+        );
+        (output, widths)
+    }
+
+    /// The grid after `count` frames without input.
+    fn fit_toggle_settled(
+        ctx: &egui::Context,
+        app: &mut Rustable,
+        count: usize,
+    ) -> (egui::FullOutput, Vec<f32>) {
+        (0..count)
+            .map(|_| fit_toggle_frame(ctx, app, vec![]))
+            .last()
+            .unwrap()
+    }
+
+    /// The centre of the grid's corner mark, and whether its arrows point in to the
+    /// centre: the mark of "Restore column widths".
+    fn fit_toggle_mark(output: &egui::FullOutput) -> (egui::Pos2, bool) {
+        let points: Vec<egui::Pos2> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::LineSegment { points, stroke }
+                    if stroke.width == 1.2 && stroke.color == MUTED =>
+                {
+                    Some(*points)
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(points.len(), 24, "four arrows of three strokes");
+        let sum = points
+            .iter()
+            .fold(egui::Vec2::ZERO, |sum, point| sum + point.to_vec2());
+        let center = (sum / 24.0).to_pos2();
+        // An arrow's head has three strokes ending in it, its tail one.
+        let near = points
+            .iter()
+            .filter(|point| (point.distance(center) - 2.5).abs() < 0.1)
+            .count();
+        let far = points
+            .iter()
+            .filter(|point| (point.distance(center) - 7.0).abs() < 0.1)
+            .count();
+        assert!([(4, 12), (12, 4)].contains(&(near, far)), "{near} {far}");
+        (center, near == 12)
+    }
+
+    /// Clicks `pos` and lets the grid settle.
+    fn fit_toggle_click(
+        ctx: &egui::Context,
+        app: &mut Rustable,
+        pos: egui::Pos2,
+    ) -> (egui::FullOutput, Vec<f32>) {
+        fit_toggle_frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            fit_toggle_frame(
+                ctx,
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        fit_toggle_settled(ctx, app, 5)
+    }
+
+    /// Drags the last column's right edge by `dx` from the header, and lets the grid settle.
+    fn fit_toggle_drag(
+        ctx: &egui::Context,
+        app: &mut Rustable,
+        output: &egui::FullOutput,
+        dx: f32,
+    ) -> (egui::FullOutput, Vec<f32>) {
+        let edge = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::LineSegment { points, .. }
+                    if (points[0].x - points[1].x).abs() < 0.1
+                        && points[0].y < 25.0
+                        && points[1].y > 400.0 =>
+                {
+                    Some(points[0].x)
+                }
+                _ => None,
+            })
+            .fold(f32::MIN, f32::max);
+        let start = egui::pos2(edge, 18.0);
+        let end = start + egui::vec2(dx, 0.0);
+        fit_toggle_frame(ctx, app, vec![egui::Event::PointerMoved(start)]);
+        for (pos, pressed) in [(start, true), (end, false)] {
+            fit_toggle_frame(
+                ctx,
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            if pressed {
+                fit_toggle_frame(ctx, app, vec![egui::Event::PointerMoved(end)]);
+            }
+        }
+        fit_toggle_settled(ctx, app, 5)
+    }
+
+    fn fit_toggle_grid(label: &str) -> Arc<Grid> {
+        Arc::new(Grid {
+            columns: vec!["id".into(), "label".into(), "note".into()],
+            rows: vec![vec![
+                Value::Integer(7),
+                Value::Text(label.into()),
+                Value::Text("short".into()),
+            ]],
+            ..Default::default()
+        })
+    }
+
+    const FIT_TOGGLE_LONG: &str =
+        "a made-up label that needs far more room than a column is given to start with";
+
+    /// A table of a saved connection, whose "label" column has a width set by hand.
+    fn fit_toggle_table(
+        ctx: &egui::Context,
+    ) -> (
+        Rustable,
+        crate::column_widths::Scope,
+        crate::column_widths::Prepared,
+    ) {
+        let mut app = Rustable::with_preferences(ctx, Preferences::default());
+        app.pending = None;
+        app.active_profile = Some(ProfileIdentity {
+            id: crate::connection_profiles::ProfileId(61),
+            name: "Made-up profile".into(),
+            environment: "Local".into(),
+            color: [0, 0, 0],
+        });
+        app.view = View::Data;
+        app.browse.table = "parcels".into();
+        app.table = fit_toggle_grid(FIT_TOGGLE_LONG);
+        let scope = crate::column_widths::Scope::Table {
+            profile: crate::connection_profiles::ProfileId(61),
+            table: "parcels".into(),
+        };
+        app.prefs
+            .column_widths
+            .record(&scope, &app.table.columns, &[f32::NAN, 64.25, f32::NAN]);
+        let keys = crate::column_widths::Prepared::new(&scope, &app.table.columns);
+        (app, scope, keys)
+    }
+
+    #[test]
+    fn grid_corner_fits_the_columns_and_then_restores_the_widths_from_before() {
+        let ctx = egui::Context::default();
+        let (mut app, _, keys) = fit_toggle_table(&ctx);
+        let by_hand = [None, Some(64.25), None];
+        let (output, before) = fit_toggle_settled(&ctx, &mut app, 3);
+        assert_eq!(before[1], 64.25);
+        let (corner, restore) = fit_toggle_mark(&output);
+        assert!(!restore);
+
+        let (output, fitted) = fit_toggle_click(&ctx, &mut app, corner);
+        assert!(fitted[1] > before[1] + 100.0, "{before:?} {fitted:?}");
+        assert!(app.prefs.column_widths.explicit_widths(&keys)[1] > Some(164.0));
+        assert!(fit_toggle_mark(&output).1, "the next click restores");
+
+        app.shared_preferences_dirty = false;
+        let (output, restored) = fit_toggle_click(&ctx, &mut app, corner);
+        assert_eq!(restored, before);
+        // The hand-set width is saved again, and the other columns are automatic again.
+        assert_eq!(app.prefs.column_widths.explicit_widths(&keys), by_hand);
+        assert!(app.shared_preferences_dirty);
+        assert!(!fit_toggle_mark(&output).1, "the next click fits");
+
+        // And round again, to the same two layouts.
+        let (_, again) = fit_toggle_click(&ctx, &mut app, corner);
+        assert_eq!(again, fitted);
+        let (_, again) = fit_toggle_click(&ctx, &mut app, corner);
+        assert_eq!(again, before);
+    }
+
+    #[test]
+    fn grid_corner_fits_again_after_a_column_is_resized_by_hand() {
+        let ctx = egui::Context::default();
+        let (mut app, _, keys) = fit_toggle_table(&ctx);
+        let (output, _) = fit_toggle_settled(&ctx, &mut app, 3);
+        let corner = fit_toggle_mark(&output).0;
+        let (output, fitted) = fit_toggle_click(&ctx, &mut app, corner);
+        assert!(fit_toggle_mark(&output).1);
+
+        let (output, resized) = fit_toggle_drag(&ctx, &mut app, &output, 40.5);
+        assert_eq!(resized[..2], fitted[..2]);
+        assert!(
+            (resized[2] - fitted[2] - 40.5).abs() < 0.01,
+            "{fitted:?} {resized:?}"
+        );
+        // The resized layout is the user's own: there is nothing to restore.
+        assert!(!fit_toggle_mark(&output).1);
+        let by_hand = app.prefs.column_widths.explicit_widths(&keys);
+        assert_eq!(by_hand[2], Some(resized[2]));
+
+        // The next click fits, and the one after it returns to the resized layout.
+        let (output, refitted) = fit_toggle_click(&ctx, &mut app, corner);
+        assert!(fit_toggle_mark(&output).1);
+        assert_eq!(refitted, fitted);
+        let (output, restored) = fit_toggle_click(&ctx, &mut app, corner);
+        assert!(!fit_toggle_mark(&output).1);
+        assert_eq!(restored, resized);
+        assert_eq!(app.prefs.column_widths.explicit_widths(&keys), by_hand);
+    }
+
+    #[test]
+    fn grid_corner_keeps_each_result_grids_own_widths_across_tabs() {
+        let ctx = egui::Context::default();
+        let mut app = Rustable::with_preferences(&ctx, Preferences::default());
+        app.pending = None;
+        app.view = View::Query;
+        app.tabs = vec![
+            QueryTab::new("SELECT 'first';".into()),
+            QueryTab::new("SELECT 'second';".into()),
+        ];
+        // The same columns in both tabs, with content of different widths.
+        app.tabs[0].grid = fit_toggle_grid(FIT_TOGGLE_LONG);
+        app.tabs[1].grid = fit_toggle_grid("another made-up label, of a length of its own");
+        app.tab = 0;
+        let (output, first) = fit_toggle_settled(&ctx, &mut app, 3);
+        let corner = fit_toggle_mark(&output).0;
+        app.tab = 1;
+        let (_, second) = fit_toggle_settled(&ctx, &mut app, 3);
+
+        app.tab = 0;
+        fit_toggle_settled(&ctx, &mut app, 2);
+        let (output, first_fitted) = fit_toggle_click(&ctx, &mut app, corner);
+        assert_ne!(first_fitted, first);
+        assert!(fit_toggle_mark(&output).1);
+
+        // The other tab's grid is as it was, and its corner still fits.
+        app.tab = 1;
+        let (output, widths) = fit_toggle_settled(&ctx, &mut app, 3);
+        assert_eq!(widths, second);
+        assert!(!fit_toggle_mark(&output).1);
+        let (output, second_fitted) = fit_toggle_click(&ctx, &mut app, corner);
+        assert_ne!(second_fitted, second);
+        assert_ne!(second_fitted, first_fitted);
+        assert!(fit_toggle_mark(&output).1);
+
+        // Back in the first tab: still fitted, and restored to its own widths.
+        app.tab = 0;
+        let (output, widths) = fit_toggle_settled(&ctx, &mut app, 3);
+        assert_eq!(widths, first_fitted);
+        assert!(fit_toggle_mark(&output).1);
+        let (output, widths) = fit_toggle_click(&ctx, &mut app, corner);
+        assert_eq!(widths, first);
+        assert!(!fit_toggle_mark(&output).1);
+
+        // The second tab kept its fit and its own widths to return to.
+        app.tab = 1;
+        let (output, widths) = fit_toggle_settled(&ctx, &mut app, 3);
+        assert_eq!(widths, second_fitted);
+        assert!(fit_toggle_mark(&output).1);
+        let (_, widths) = fit_toggle_click(&ctx, &mut app, corner);
+        assert_eq!(widths, second);
+    }
+
+    #[test]
+    fn grid_corner_drops_the_widths_to_restore_when_the_columns_change() {
+        let ctx = egui::Context::default();
+        let (mut app, _, _) = fit_toggle_table(&ctx);
+        let (output, _) = fit_toggle_settled(&ctx, &mut app, 3);
+        let corner = fit_toggle_mark(&output).0;
+        let (output, _) = fit_toggle_click(&ctx, &mut app, corner);
+        assert!(fit_toggle_mark(&output).1);
+        // The table comes back with another column.
+        let mut grid = (*app.table).clone();
+        grid.columns.push("added".into());
+        grid.rows[0].push(Value::Integer(1));
+        app.table = Arc::new(grid);
+        let (output, _) = fit_toggle_settled(&ctx, &mut app, 3);
+        assert!(!fit_toggle_mark(&output).1);
+    }
+
+    #[test]
+    fn grid_corner_hover_text_and_mark_say_what_a_click_does() {
+        assert_eq!(grid_corner_hint(false), "Fit columns to visible content");
+        assert_eq!(grid_corner_hint(true), "Restore column widths");
+        // Arrows out for a fit and in for a restore, by which end has the head.
+        let ctx = egui::Context::default();
+        for restore in [false, true] {
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui(egui::vec2(38.0, 25.0), |ui| {
+                        paint_grid_corner_mark(ui, restore);
+                    });
+                });
+            });
+            assert_eq!(fit_toggle_mark(&output).1, restore);
+        }
     }
 
     #[test]

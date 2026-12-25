@@ -167,6 +167,33 @@ impl ColumnWidths {
             .collect()
     }
 
+    /// The saved width of each column, and `None` for a column that has none.
+    pub fn explicit_widths(&self, keys: &Prepared) -> Vec<Option<f32>> {
+        let widths = self.prepared_widths(keys);
+        (0..widths.len())
+            .map(|index| self.has_width(keys, index).then_some(widths[index]))
+            .collect()
+    }
+
+    /// Put `explicit_widths` back as it was read: its widths are saved again, and
+    /// a column that had none has none again.
+    pub fn restore_explicit(&mut self, keys: &Prepared, widths: &[Option<f32>]) -> bool {
+        let mut changed = false;
+        if let Some(columns) = self.0.get_mut(&keys.scope) {
+            for (key, width) in keys.columns.iter().zip(widths) {
+                changed |= width.is_none() && columns.remove(key).is_some();
+            }
+            if columns.is_empty() {
+                self.0.remove(&keys.scope);
+            }
+        }
+        let saved: Vec<f32> = widths
+            .iter()
+            .map(|width| width.unwrap_or(f32::NAN))
+            .collect();
+        self.record_prepared(keys, &saved) || changed
+    }
+
     #[cfg(test)]
     pub fn record(&mut self, scope: &Scope, columns: &[String], widths: &[f32]) -> bool {
         self.record_prepared(&Prepared::new(scope, columns), widths)
@@ -394,6 +421,25 @@ mod tests {
         eframe::set_value(&mut storage, "widths", &legacy.0);
         let restored: ColumnWidths = eframe::get_value(&storage, "widths").unwrap();
         assert_eq!(restored.widths(&scope, &columns), vec![65.0, 155.0, 310.0]);
+    }
+
+    #[test]
+    fn explicit_widths_are_put_back_and_automatic_columns_are_automatic_again() {
+        let scope = table(1, "parcels");
+        let columns = names(&["id", "label", "note"]);
+        let keys = Prepared::new(&scope, &columns);
+        let mut store = ColumnWidths::default();
+        store.record(&scope, &columns, &[f32::NAN, 210.5, f32::NAN]);
+        let before = store.explicit_widths(&keys);
+        assert_eq!(before, [None, Some(210.5), None]);
+        // A fit saves a width for every column.
+        store.record(&scope, &columns, &[48.0, 96.0, 320.0]);
+        assert!(store.restore_explicit(&keys, &before));
+        assert_eq!(store.explicit_widths(&keys), before);
+        assert!(!store.restore_explicit(&keys, &before));
+        // With no width left, the scope is not kept either.
+        assert!(store.restore_explicit(&keys, &[None, None, None]));
+        assert!(store.0.is_empty());
     }
 
     #[test]
