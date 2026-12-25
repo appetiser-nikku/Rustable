@@ -198,9 +198,23 @@ pub fn paint(
     }
 }
 pub fn button(ui: &mut egui::Ui, name: &str, size: egui::Vec2, selected: bool) -> egui::Response {
+    colored_button(ui, name, size, selected, None)
+}
+
+/// `button` in colours of the caller's choosing: a fill that is always painted, if
+/// there is one, and the colour of the icon.
+pub fn colored_button(
+    ui: &mut egui::Ui,
+    name: &str,
+    size: egui::Vec2,
+    selected: bool,
+    colors: Option<(Option<egui::Color32>, egui::Color32)>,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let visuals = ui.style().interact_selectable(&response, selected);
-    if selected || response.hovered() || response.has_focus() {
+    if let Some((Some(fill), _)) = colors {
+        ui.painter().rect_filled(rect, 12.0, fill);
+    } else if selected || response.hovered() || response.has_focus() {
         ui.painter().rect_filled(rect, 12.0, visuals.weak_bg_fill);
     }
     let label = match name {
@@ -235,7 +249,7 @@ pub fn button(ui: &mut egui::Ui, name: &str, size: egui::Vec2, selected: bool) -
         rect.center(),
         name,
         18.0,
-        visuals.fg_stroke.color,
+        colors.map_or(visuals.fg_stroke.color, |(_, icon)| icon),
     );
     response
 }

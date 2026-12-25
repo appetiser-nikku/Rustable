@@ -40,6 +40,37 @@ impl Mode {
     fn password(self) -> bool {
         matches!(self, Self::PasswordAll | Self::PasswordWrites)
     }
+    /// The colour of the mode's dot in the menu, and of the lock button under it:
+    /// red for the modes that authenticate, amber for the ones that warn. Silent has none.
+    fn accent(self, visuals: &egui::Visuals) -> Option<Color32> {
+        match self {
+            Self::Silent => None,
+            // The amber of the unsaved marks: the light theme's own warning
+            // orange is too pale for a mark this small.
+            Self::AlertAll | Self::AlertWrites => Some(workspace_tab_unsaved_color(visuals)),
+            Self::PasswordAll | Self::PasswordWrites => Some(visuals.error_fg_color),
+        }
+    }
+    /// The lock button's icon and `icons::colored_button` colours. It follows the
+    /// menu's dots: a mode with a filled dot fills the button, a mode with a ring
+    /// colours the lock alone. `safe`, the driver's read-only mode, has no dot, and
+    /// keeps the closed lock on the selected fill.
+    fn lock(
+        self,
+        safe: bool,
+        visuals: &egui::Visuals,
+    ) -> (&'static str, bool, Option<(Option<Color32>, Color32)>) {
+        if safe {
+            return ("lock", true, None);
+        }
+        match self.accent(visuals) {
+            None => ("lock-open", false, None),
+            Some(accent) if matches!(self, Self::AlertAll | Self::PasswordAll) => {
+                ("lock", false, Some((Some(accent), ink_on(accent))))
+            }
+            Some(accent) => ("lock", false, Some((None, accent))),
+        }
+    }
     fn requires(self, command: &Command, dialect: crate::sql::Dialect) -> bool {
         match command {
             Command::Query { sql, safe } => {
@@ -54,6 +85,26 @@ impl Mode {
             // Internal catalog reads, browse and planning are not user execution.
             _ => false,
         }
+    }
+}
+
+/// White where an icon in it reads on `fill` (WCAG's 3:1 for graphics), as on the
+/// reds and the darker ambers; black on a fill too pale for white, the dark theme's orange.
+fn ink_on(fill: Color32) -> Color32 {
+    let channel = |value: u8| {
+        let value = f32::from(value) / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance =
+        channel(fill.r()) * 0.2126 + channel(fill.g()) * 0.7152 + channel(fill.b()) * 0.0722;
+    if 1.05 / (luminance + 0.05) >= 3.0 {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
     }
 }
 
@@ -288,17 +339,18 @@ impl Rustable {
     }
 
     pub(super) fn protection_menu(&mut self, ui: &mut egui::Ui, width: Option<f32>) {
-        let active = self.safe || self.protection.mode != Mode::Silent;
+        let (icon, selected, colors) = self.protection.mode.lock(self.safe, ui.visuals());
         let response = ui
             .add_enabled_ui(self.has_connection() && self.pending.is_none(), |ui| {
-                crate::icons::button(
+                crate::icons::colored_button(
                     ui,
-                    if active { "lock" } else { "lock-open" },
+                    icon,
                     egui::vec2(
                         width.unwrap_or(crate::icons::TOOLBAR_BUTTON.x),
                         crate::icons::TOOLBAR_BUTTON.y,
                     ),
-                    active,
+                    selected,
+                    colors,
                 )
             })
             .inner
@@ -369,14 +421,7 @@ impl Rustable {
                         );
                     }
                     let icon = egui::pos2(rect.left() + 36.0, rect.center().y);
-                    if mode == Mode::Silent {
-                        crate::icons::paint(ui.painter(), icon, "lock-open", 17.0, color);
-                    } else {
-                        let accent = if mode.password() {
-                            ui.visuals().error_fg_color
-                        } else {
-                            ui.visuals().warn_fg_color
-                        };
+                    if let Some(accent) = mode.accent(ui.visuals()) {
                         if matches!(mode, Mode::AlertAll | Mode::PasswordAll) {
                             ui.painter().circle_filled(icon, 6.0, accent);
                         } else {
@@ -386,6 +431,8 @@ impl Rustable {
                                 egui::Stroke::new(1.6_f32, accent),
                             );
                         }
+                    } else {
+                        crate::icons::paint(ui.painter(), icon, "lock-open", 17.0, color);
                     }
                     ui.painter().galley(
                         egui::pos2(rect.left() + 54.0, rect.center().y - galley.size().y / 2.0),
@@ -1068,6 +1115,193 @@ mod rendering_tests {
             }
         }
     }
+    const APPEARANCES: [Appearance; 4] = [
+        Appearance::Light,
+        Appearance::Dark,
+        Appearance::SolarizedLight,
+        Appearance::SolarizedDark,
+    ];
+    /// A connected app in `appearance`, with every mode of the menu available.
+    fn themed(ctx: &egui::Context, appearance: Appearance) -> Rustable {
+        let mut app = Rustable::with_optional_connection(ctx, Preferences::default(), None, None);
+        apply_theme(ctx, appearance);
+        app.engine = "PostgreSQL".into();
+        app.protection.password = Zeroizing::new("made-up-password".into());
+        app
+    }
+    fn frames(ctx: &egui::Context, mut draw: impl FnMut(&mut egui::Ui)) -> egui::FullOutput {
+        let mut output = None;
+        // The icon's texture is ready from the second frame.
+        for _ in 0..3 {
+            output = Some(ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| draw(ui));
+            }));
+        }
+        output.unwrap()
+    }
+    struct LockButton {
+        fill: Option<Color32>,
+        icon: egui::TextureId,
+        icon_color: Color32,
+    }
+    fn lock_button(ctx: &egui::Context, app: &mut Rustable) -> LockButton {
+        let output = frames(ctx, |ui| app.protection_menu(ui, None));
+        let fill = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.corner_radius == egui::CornerRadius::same(12) => {
+                Some(rect.fill)
+            }
+            _ => None,
+        });
+        let (icon, icon_color) = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                    Some((mesh.texture_id, mesh.vertices[0].color))
+                }
+                _ => None,
+            })
+            .expect("the lock button's icon");
+        LockButton {
+            fill,
+            icon,
+            icon_color,
+        }
+    }
+    /// The menu's dots from the top: whether each is filled, and its colour.
+    fn menu_dots(ctx: &egui::Context, app: &mut Rustable) -> Vec<(bool, Color32)> {
+        frames(ctx, |ui| app.protection_options(ui))
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) if circle.fill != Color32::TRANSPARENT => {
+                    Some((true, circle.fill))
+                }
+                egui::Shape::Circle(circle) => Some((false, circle.stroke.color)),
+                _ => None,
+            })
+            .collect()
+    }
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let luminance = |color: Color32| {
+            let channel = |value: u8| {
+                let value = f32::from(value) / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            channel(color.r()) * 0.2126 + channel(color.g()) * 0.7152 + channel(color.b()) * 0.0722
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn lock_button_has_the_look_of_its_modes_menu_dot_in_every_theme() {
+        for appearance in APPEARANCES {
+            let ctx = egui::Context::default();
+            let mut app = themed(&ctx, appearance);
+            let visuals = ctx.style().visuals.clone();
+            let (amber, red) = match appearance {
+                Appearance::Light => (Color32::from_rgb(180, 83, 9), Color32::from_rgb(255, 0, 0)),
+                Appearance::Dark => (Color32::from_rgb(255, 143, 0), Color32::from_rgb(255, 0, 0)),
+                _ => (crate::solarized::YELLOW, crate::solarized::RED),
+            };
+            let dots = menu_dots(&ctx, &mut app);
+            assert_eq!(
+                dots,
+                [(true, amber), (false, amber), (true, red), (false, red)],
+                "{appearance:?}"
+            );
+            // The staged-changes count and the unsaved dot have the same amber.
+            assert_eq!(amber, workspace_tab_unsaved_color(&visuals));
+
+            app.protection.mode = Mode::Silent;
+            assert_eq!(Mode::Silent.lock(false, &visuals).0, "lock-open");
+            let open = lock_button(&ctx, &mut app);
+            assert_eq!(open.fill, None, "{appearance:?}");
+            assert_eq!(open.icon_color, visuals.widgets.inactive.fg_stroke.color);
+
+            let mut closed = None;
+            for (mode, (filled, dot)) in Mode::ALL[1..].iter().zip(dots) {
+                app.protection.mode = *mode;
+                assert_eq!(mode.lock(false, &visuals).0, "lock");
+                let button = lock_button(&ctx, &mut app);
+                assert_ne!(button.icon, open.icon, "{appearance:?} {mode:?}");
+                assert_eq!(*closed.get_or_insert(button.icon), button.icon);
+                if filled {
+                    // A filled dot: the button is filled with its colour.
+                    assert_eq!(button.fill, Some(dot), "{appearance:?} {mode:?}");
+                    let ratio = contrast(button.icon_color, dot);
+                    assert!(ratio >= 3.0, "{appearance:?} {mode:?}: {ratio}");
+                } else {
+                    // A ring: the lock alone has its colour.
+                    assert_eq!(button.fill, None, "{appearance:?} {mode:?}");
+                    assert_eq!(button.icon_color, dot, "{appearance:?} {mode:?}");
+                    // Solarized keeps its own yellow, as its palette is the canonical one.
+                    if dot != crate::solarized::YELLOW {
+                        let ratio = contrast(dot, visuals.panel_fill);
+                        assert!(ratio >= 3.0, "{appearance:?} {mode:?}: {ratio}");
+                    }
+                }
+            }
+            // Only the dark theme's orange is too pale a fill for a white lock.
+            assert_eq!(
+                ink_on(amber),
+                if appearance == Appearance::Dark {
+                    Color32::BLACK
+                } else {
+                    Color32::WHITE
+                }
+            );
+            assert_eq!(ink_on(red), Color32::WHITE);
+        }
+    }
+
+    #[test]
+    fn lock_button_stays_closed_on_the_selected_fill_in_the_read_only_mode() {
+        for appearance in APPEARANCES {
+            let ctx = egui::Context::default();
+            let mut app = themed(&ctx, appearance);
+            let selection = ctx.style().visuals.selection;
+            app.protection.mode = Mode::AlertWrites;
+            let closed = lock_button(&ctx, &mut app).icon;
+            app.safe = true;
+            for mode in Mode::ALL {
+                app.protection.mode = mode;
+                let button = lock_button(&ctx, &mut app);
+                assert_eq!(button.icon, closed, "{appearance:?} {mode:?}");
+                assert_eq!(button.fill, Some(selection.bg_fill));
+                assert_eq!(button.icon_color, selection.stroke.color);
+            }
+        }
+    }
+
+    #[test]
+    fn lock_button_is_faded_while_there_is_no_connection() {
+        for appearance in APPEARANCES {
+            let ctx = egui::Context::default();
+            let mut app = themed(&ctx, appearance);
+            for mode in [Mode::AlertAll, Mode::PasswordAll, Mode::PasswordWrites] {
+                app.protection.mode = mode;
+                app.engine = "PostgreSQL".into();
+                let connected = lock_button(&ctx, &mut app);
+                app.engine.clear();
+                let disabled = lock_button(&ctx, &mut app);
+                assert_eq!(disabled.icon, connected.icon);
+                let faded = |color: Color32| color.a() < 255;
+                assert!(faded(disabled.icon_color) && !faded(connected.icon_color));
+                assert_eq!(
+                    disabled.fill.map(faded),
+                    connected.fill.map(|_| true),
+                    "{appearance:?} {mode:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn password_validation_is_exact_and_clears_on_cancellation() {
         let mut protection = Protection::default();
