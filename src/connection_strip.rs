@@ -39,7 +39,6 @@ pub(super) enum Action {
     Move(usize, usize),
     Close(egui::ViewportId),
     CloseOthers(egui::ViewportId),
-    CloseGroup(GroupId),
     IconsOnly(bool),
 }
 
@@ -254,11 +253,6 @@ fn menu(
         .clicked()
     {
         choose(ui, Action::CloseOthers(tile.id));
-    }
-    if let Some(group) = tile.group
-        && ui.button(format!("Close all in {}", tile.label)).clicked()
-    {
-        choose(ui, Action::CloseGroup(group));
     }
     ui.separator();
     crate::controls::section_label(ui, "SHOW");
@@ -978,12 +972,13 @@ mod tests {
             "Move down",
             "Close",
             "Close the others",
-            "Close all in Amber",
             "Icons and text",
             "Icons only",
         ] {
             assert!(painted(&output, item).is_some(), "missing menu item {item}");
         }
+        // Closing a whole group at once is not offered.
+        assert!(painted(&output, "Close all in Amber").is_none());
         // The menu's headings are section labels, at the size shared with the lists.
         let headings: Vec<_> = clipped_shapes(&output)
             .into_iter()

@@ -800,14 +800,6 @@ impl SessionWindows {
                     .collect();
                 self.request_close(ctx, &others);
             }
-            Action::CloseGroup(group) => {
-                let members: Vec<_> = tiles
-                    .iter()
-                    .filter(|tile| tile.group == Some(group))
-                    .map(|tile| tile.id)
-                    .collect();
-                self.request_close(ctx, &members);
-            }
             Action::IconsOnly(icons_only) => self.strip_icons_only = icons_only,
         }
     }
