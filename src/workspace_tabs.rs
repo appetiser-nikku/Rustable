@@ -4434,7 +4434,7 @@ mod tests {
             WORKSPACE_TAB_UNSAVED_SPACE <= bullet,
             "{bullet} for the bullet"
         );
-        assert!(2.0 * WORKSPACE_TAB_UNSAVED_DOT_RADIUS < WORKSPACE_TAB_UNSAVED_SPACE);
+        const { assert!(2.0 * WORKSPACE_TAB_UNSAVED_DOT_RADIUS < WORKSPACE_TAB_UNSAVED_SPACE) };
     }
 
     #[test]
